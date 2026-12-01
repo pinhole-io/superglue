@@ -14,6 +14,7 @@ members = [
 version = "1.6.0"
 edition = "2024"
 license = "MIT"
+rust-version = "1.100"
 
 [profile.release]
 lto = true
@@ -24,6 +25,7 @@ name = "superglue"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 description = "Superglue library and CLI"
 
 [features]
@@ -160,3 +162,5 @@ required-features = ["code"]
 name = "context_optimization"
 harness = false
 required-features = ["code"]
+
+[lints]
