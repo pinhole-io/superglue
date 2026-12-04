@@ -407,7 +407,7 @@ The full parity table is in [examples/README.md](examples/README.md).
 | Python cannot import `superglue` | Run `./dev.sh` inside `superglue-py` after `uv venv --python 3.14t`. |
 | Node `Cannot find module` | Run `npm run build` in `superglue-js`. The facade import also needs `npm run build:ts`. |
 | A secret appears in a log | Keep the default scrub mode `redact`. `--scrub-mode allow` prints sensitive log fields. Use it only on a local machine. OpenInference still redacts tool-call arguments and `tool` role text. |
-| Port 9090 is open | You built with `prometheus`. `init_metrics` listens on `0.0.0.0:9090/metrics`. Use a firewall, or serve metrics from your own process with `install_recorder`. |
+| Port 9090 is open | You built with `prometheus`. `init_metrics` listens on `127.0.0.1:9090/metrics`. Restrict firewall access if bound to a public interface via `init_metrics_with_addr`, or serve metrics from your own process with `install_recorder`. |
 | Gateway admin page is empty | Build [gateway-admin](gateway-admin/README.md), then rebuild the `gateway` feature. The binary embeds `dist/`. |
 
 ## Development

@@ -11,7 +11,10 @@ pub mod router;
 pub mod types;
 
 #[cfg(feature = "code")]
-pub use code::{CodeLimits, execute_code, execute_code_with_cancel, source_from_arguments};
+pub use code::{
+    CodeInvokeError, CodeToolInvoker, execute_code, execute_code_with_cancel,
+    execute_code_with_invoker, source_from_arguments,
+};
 pub use error::ToolInvokeError;
 pub use harness::{PlanStep, RunEvent, run_plan};
 pub use registry::{Tool, ToolRegistry};
@@ -20,4 +23,9 @@ pub use router::{
     build_code_tool_spec, build_router_tool_spec, is_code_call, is_router_call,
     router_call_id_from_calls, router_query_from_calls,
 };
-pub use types::{OnToolError, ToolContextPolicy, ToolInvocation, ToolRetryPolicy, ToolSpec};
+pub use types::{
+    CodeLimits, DEFAULT_CODE_TIMEOUT, DEFAULT_MAX_LOG_CHARS, DEFAULT_MAX_LOG_ENTRIES,
+    DEFAULT_MAX_LOOP_ITERATIONS, DEFAULT_MAX_NESTED_CALLS, DEFAULT_MAX_OUTPUT_CHARS,
+    DEFAULT_MAX_RECURSION_DEPTH, DEFAULT_MAX_STACK_SIZE, OnToolError, ToolContextPolicy,
+    ToolInvocation, ToolRetryPolicy, ToolSpec,
+};

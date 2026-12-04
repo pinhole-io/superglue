@@ -74,6 +74,22 @@ enum Command {
         /// Default model name.
         #[arg(long, default_value = "gpt-5.4-nano-2026-03-17-mini")]
         model: String,
+
+        /// Optional bearer token required on inbound gRPC requests.
+        #[arg(long, env = "SUPERGLUE_GRPC_TOKEN")]
+        auth_token: Option<String>,
+
+        /// PEM certificate chain file for inbound gRPC TLS (requires --tls-key).
+        #[arg(long, env = "SUPERGLUE_GRPC_TLS_CERT")]
+        tls_cert: Option<std::path::PathBuf>,
+
+        /// PEM private key file for inbound gRPC TLS (requires --tls-cert).
+        #[arg(long, env = "SUPERGLUE_GRPC_TLS_KEY")]
+        tls_key: Option<std::path::PathBuf>,
+
+        /// Optional PEM client CA bundle to require mTLS client certificates.
+        #[arg(long, env = "SUPERGLUE_GRPC_TLS_CLIENT_CA")]
+        tls_client_ca: Option<std::path::PathBuf>,
     },
     /// LLM gateway commands (requires `--features gateway`).
     #[cfg(feature = "gateway")]
@@ -107,8 +123,6 @@ async fn main() -> std::process::ExitCode {
         );
     }
 
-    superglue::telemetry::metrics::init_metrics();
-
     match cli.command {
         Command::Version => {
             println!("{}", superglue::version());
@@ -122,13 +136,50 @@ async fn main() -> std::process::ExitCode {
             api_key,
             base_url,
             model,
+            auth_token,
+            tls_cert,
+            tls_key,
+            tls_client_ca,
         } => {
+            use secrecy::SecretString;
             use std::sync::Arc;
             use superglue::chat::ChatOptions;
+            use superglue::grpc::GrpcAuthConfig;
             use superglue::guardrails::GuardrailRegistry;
             use superglue::hooks::HookRegistry;
             use superglue::http::{ClientConfig, HttpClient};
             use superglue::tools::ToolRegistry;
+
+            superglue::telemetry::metrics::init_metrics();
+
+            let tls_pair = match (tls_cert, tls_key) {
+                (Some(cert), Some(key)) => Some((cert, key)),
+                (None, None) => None,
+                _ => {
+                    eprintln!("error: both --tls-cert and --tls-key are required for gRPC TLS");
+                    return std::process::ExitCode::FAILURE;
+                }
+            };
+            if tls_client_ca.is_some() && tls_pair.is_none() {
+                eprintln!("error: --tls-client-ca requires --tls-cert and --tls-key");
+                return std::process::ExitCode::FAILURE;
+            }
+
+            let client_ca_pem = match tls_client_ca {
+                Some(path) => match std::fs::read(&path) {
+                    Ok(bytes) => Some(bytes),
+                    Err(e) => {
+                        eprintln!("error: read gRPC client CA {}: {e}", path.display());
+                        return std::process::ExitCode::FAILURE;
+                    }
+                },
+                None => None,
+            };
+
+            let auth = GrpcAuthConfig {
+                bearer_token: auth_token.filter(|t| !t.is_empty()).map(SecretString::from),
+                client_ca_pem,
+            };
 
             let http = Arc::new(
                 HttpClient::new(ClientConfig::default()).expect("failed to build HttpClient"),
@@ -140,13 +191,42 @@ async fn main() -> std::process::ExitCode {
             // Validate that base_url + api_key + model are parseable.
             let _opts = ChatOptions::new(&base_url, &api_key, &model);
 
-            if let Err(e) = superglue::grpc::serve(&addr, http, tools, hooks, guardrails).await {
+            let res = match tls_pair {
+                Some((cert_path, key_path)) => {
+                    let cert_pem = match std::fs::read(&cert_path) {
+                        Ok(bytes) => bytes,
+                        Err(e) => {
+                            eprintln!("error: read gRPC TLS cert {}: {e}", cert_path.display());
+                            return std::process::ExitCode::FAILURE;
+                        }
+                    };
+                    let key_pem = match std::fs::read(&key_path) {
+                        Ok(bytes) => bytes,
+                        Err(e) => {
+                            eprintln!("error: read gRPC TLS key {}: {e}", key_path.display());
+                            return std::process::ExitCode::FAILURE;
+                        }
+                    };
+                    superglue::grpc::serve_tls_with_auth(
+                        &addr, &cert_pem, &key_pem, auth, http, tools, hooks, guardrails,
+                    )
+                    .await
+                }
+                None => {
+                    superglue::grpc::serve_with_auth(&addr, auth, http, tools, hooks, guardrails)
+                        .await
+                }
+            };
+            if let Err(e) = res {
                 tracing::error!(error = %e, "gRPC server error");
                 return std::process::ExitCode::FAILURE;
             }
         }
         #[cfg(feature = "gateway")]
         Command::Gateway { db, command } => {
+            if matches!(command, superglue::gateway::GatewayCommand::Serve { .. }) {
+                superglue::telemetry::metrics::init_metrics();
+            }
             if let Err(e) = superglue::gateway::cli::execute(&db, command).await {
                 eprintln!("error: {e}");
                 return std::process::ExitCode::FAILURE;

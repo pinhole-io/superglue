@@ -54,17 +54,43 @@ export declare class Client {
    */
   voiceConnect(config: Record<string, unknown>, onEvent: ((err: Error | null, arg: VoiceEventJs) => void)): Promise<VoiceSession>
   systemOne(state: unknown, questions: Record<string, unknown>, model?: string | undefined | null): Promise<any>
-  /** Evaluate `input` with the OpenAI Decisions API. A question type is `predicate`, `choice`, or `score`. */
+  /**
+   * Evaluate `input` with the OpenAI Decisions API.
+   *
+   * `questions` is a list of `{ type, name, instructions }`.
+   * A question type is `predicate`, `choice`, or `score`.
+   */
   decisions(input: unknown, questions: Array<Record<string, unknown>>, model?: string | undefined | null): Promise<any>
-  /** Run a judge config and return the mapped verdict. */
+  /**
+   * Run a judge config and return the mapped verdict.
+   *
+   * `config` names the questions, the thresholds, and each output value.
+   * `items` supplies `{ id, options?, levels? }` for a repeat template.
+   */
   judge(config: Record<string, unknown>, state: unknown, items?: Array<Record<string, unknown>> | undefined | null): Promise<any>
   /** Run a graph spec and return the JSON value at the output path. */
   runGraph(spec: Record<string, unknown>, input: Record<string, unknown>): Promise<any>
-  /** Run a graph and return `{ value, mermaid }`. The flowchart does not include prompts or written values. */
+  /**
+   * Run a graph and return `{ value, mermaid }`.
+   *
+   * `mermaid` is a flowchart of this run. A solid arrow was followed.
+   * A dotted arrow was not. The text does not include prompts or written values.
+   */
   runGraphTraced(spec: Record<string, unknown>, input: Record<string, unknown>): Promise<any>
-  /** Transcribe audio bytes. `provider` is `xai`, `openai`, or `groq`. The key comes from that provider's environment variable. */
+  /**
+   * Transcribe audio bytes. The key comes from the provider environment variable.
+   *
+   * `filename` is a plain file name. A path is rejected.
+   * `provider` is `xai` (default), `openai`, or `groq`.
+   * The result is `{provider, model, text, words}`.
+   */
   transcribe(filename: string, audio: Buffer, provider?: string | undefined | null): Promise<any>
-  /** Complete one turn and return a JSON object that matches `schema` (`{ name, schema }`). A bad object retries once. */
+  /**
+   * Complete one turn and return a JSON object that matches `schema`.
+   *
+   * `schema` is `{ name, schema, description?, strict? }`.
+   * A bad schema fails before any provider call. A bad object retries once.
+   */
   completeObject(userMessage: string, schema: Record<string, unknown>, timeoutSecs?: number | undefined | null, connectTimeoutSecs?: number | undefined | null, requestId?: string | undefined | null, reasoningEffort?: string | undefined | null): Promise<any>
   addTypesafeGuardrail(policy: Record<string, unknown>, stage?: string | undefined | null, name?: string | undefined | null): Promise<void>
   runAgent(spec: AgentSpecJs, userMessage: string, timeoutSecs?: number | undefined | null, connectTimeoutSecs?: number | undefined | null, requestId?: string | undefined | null): Promise<CompletionOutcomeJs>

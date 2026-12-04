@@ -1,8 +1,10 @@
 //! Dynamic tool routing — GlueLLM-compatible `request_tools` meta-tool.
 
+use std::collections::HashSet;
+
 use serde_json::json;
 
-use crate::openai::{ChatTool, ToolCall};
+use crate::openai::{ChatMessage, ChatTool, ToolCall};
 
 use super::types::ToolSpec;
 
@@ -97,6 +99,33 @@ impl ActiveToolSet {
             .cloned()
             .collect();
 
+        if dynamic_specs.is_empty() {
+            if mode == ToolMode::Code {
+                let mut active_specs = vec![build_code_tool_spec()];
+                active_specs.extend(static_specs.clone());
+                return Self {
+                    mode,
+                    static_specs: static_specs.clone(),
+                    dynamic_specs,
+                    active_specs: active_specs.clone(),
+                    callable_specs: static_specs,
+                    llm_chat_tools: build_llm_chat_tools(&active_specs),
+                    router_spec: None,
+                    routed: true,
+                };
+            }
+            return Self {
+                mode,
+                static_specs: static_specs.clone(),
+                dynamic_specs,
+                active_specs: static_specs.clone(),
+                callable_specs: Vec::new(),
+                llm_chat_tools: build_llm_chat_tools(&static_specs),
+                router_spec: None,
+                routed: true,
+            };
+        }
+
         let router_spec = Some(match mode {
             ToolMode::Code => build_code_router_tool_spec(&dynamic_specs),
             _ => build_router_tool_spec(&dynamic_specs),
@@ -151,14 +180,108 @@ impl ActiveToolSet {
     }
 
     /// After routing in [`ToolMode::Code`], expose only `code` (+ static tools).
+    /// Merges newly matched tools with any previously routed callable tools.
     pub fn apply_code_route(&mut self, matched: Vec<ToolSpec>) {
-        self.callable_specs = matched;
-        self.callable_specs.extend(self.static_specs.clone());
+        let mut seen: HashSet<String> = self
+            .callable_specs
+            .iter()
+            .filter(|s| !s.static_tool)
+            .map(|s| s.name.clone())
+            .collect();
+        let mut merged: Vec<ToolSpec> = self
+            .callable_specs
+            .iter()
+            .filter(|s| !s.static_tool)
+            .cloned()
+            .collect();
+        for spec in matched {
+            if !spec.static_tool && seen.insert(spec.name.clone()) {
+                merged.push(spec);
+            }
+        }
+        merged.extend(self.static_specs.clone());
+        self.callable_specs = merged;
         let mut active_specs = vec![build_code_tool_spec()];
         active_specs.extend(self.static_specs.clone());
         self.active_specs = active_specs;
         self.llm_chat_tools = build_llm_chat_tools(&self.active_specs);
         self.router_spec = None;
+        self.routed = true;
+    }
+
+    /// Restore previously routed dynamic tools from prior `request_tools` catalog messages
+    /// so multi-turn conversations can call `code` directly without re-routing, while keeping
+    /// `request_tools` available for discovering additional tools.
+    pub fn restore_routed_from_messages(&mut self, messages: &[ChatMessage]) {
+        if self.mode != ToolMode::Code || self.dynamic_specs.is_empty() {
+            return;
+        }
+        let mut prior_names = HashSet::new();
+        let mut saw_catalog = false;
+        for msg in messages {
+            if msg.role != "tool" || msg.name.as_deref() != Some(ROUTER_TOOL_NAME) {
+                continue;
+            }
+            let Some(text) = msg.content.as_ref().and_then(|c| c.as_text()) else {
+                continue;
+            };
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(text) else {
+                continue;
+            };
+            if let Some(tools) = val.get("tools").and_then(|v| v.as_array()) {
+                saw_catalog = true;
+                for entry in tools {
+                    if let Some(name) = entry.get("name").and_then(|n| n.as_str()) {
+                        prior_names.insert(name.to_string());
+                    }
+                }
+            }
+        }
+        if !saw_catalog {
+            return;
+        }
+        let mut callable: Vec<ToolSpec> = self
+            .dynamic_specs
+            .iter()
+            .filter(|s| prior_names.contains(&s.name))
+            .cloned()
+            .collect();
+        callable.extend(self.static_specs.clone());
+        self.callable_specs = callable;
+        let mut active_specs = vec![build_code_tool_spec()];
+        if let Some(ref router) = self.router_spec {
+            active_specs.push(router.clone());
+        }
+        active_specs.extend(self.static_specs.clone());
+        self.active_specs = active_specs;
+        self.llm_chat_tools = build_llm_chat_tools(&self.active_specs);
+        self.routed = true;
+    }
+
+    /// Preserve any previously routed dynamic tool names after refreshing registry specs.
+    pub fn restore_routed_names(&mut self, routed_names: &HashSet<String>, keep_router: bool) {
+        if self.mode != ToolMode::Code || self.dynamic_specs.is_empty() {
+            return;
+        }
+        let mut callable: Vec<ToolSpec> = self
+            .dynamic_specs
+            .iter()
+            .filter(|s| routed_names.contains(&s.name))
+            .cloned()
+            .collect();
+        callable.extend(self.static_specs.clone());
+        self.callable_specs = callable;
+        let mut active_specs = vec![build_code_tool_spec()];
+        if keep_router {
+            if let Some(ref router) = self.router_spec {
+                active_specs.push(router.clone());
+            }
+        } else {
+            self.router_spec = None;
+        }
+        active_specs.extend(self.static_specs.clone());
+        self.active_specs = active_specs;
+        self.llm_chat_tools = build_llm_chat_tools(&self.active_specs);
         self.routed = true;
     }
 
@@ -201,12 +324,13 @@ pub fn build_code_tool_spec() -> ToolSpec {
     ToolSpec {
         name: CODE_TOOL_NAME.to_string(),
         description: Some(
-            "Run JavaScript that calls the routed tools. Use `tools.<name>(args)` \
-             synchronously (or `tools.call(name, args)`). The call returns a JSON \
-             value immediately — do not use await, async, or Promise. Example: \
-             const w = tools.get_weather({city:\"Paris\"}); return {temp_f: w.temp_f}; \
-             Return the reduced JSON the user needs — do not dump raw tool payloads \
-             unless required. `code` and `request_tools` cannot be called from the script."
+            "Run async JavaScript that calls the routed tools. Use `await tools.<name>(args)` \
+             (or `await tools.call(name, args)`). Each tool call returns a Promise — use \
+             `await` for sequential calls and `await Promise.all([...])` for parallel calls. \
+             Example: const w = await tools.get_weather({city:\"Paris\"}); return {temp_f: w.temp_f}; \
+             Use `console.log(...)` for brief diagnostics if needed. Return the reduced JSON \
+             the user needs — do not dump raw tool payloads unless required. `code` and \
+             `request_tools` cannot be called from the script."
                 .into(),
         ),
         parameters_schema: json!({
@@ -214,7 +338,7 @@ pub fn build_code_tool_spec() -> ToolSpec {
             "properties": {
                 "source": {
                     "type": "string",
-                    "description": "Synchronous JavaScript. Call tools.<name>({...}) and `return` a JSON value. No await/async/Promise."
+                    "description": "Async JavaScript body. Call `await tools.<name>({...})` (or `await Promise.all([...])`) and `return` a JSON value."
                 }
             },
             "required": ["source"]
@@ -236,7 +360,7 @@ pub fn build_route_catalog(matched: &[ToolSpec], static_tools: &[ToolSpec]) -> s
     json!({
         "tools": matched.iter().map(spec_entry).collect::<Vec<_>>(),
         "static_tools": static_tools.iter().map(spec_entry).collect::<Vec<_>>(),
-        "invoke": "Call the `code` tool next with JavaScript. Use tools.<name>(args) synchronously and return a JSON value. Do not use await, async, or Promise. Example: const w = tools.get_weather({city:\"Paris\"}); return {temp_f: w.temp_f}; Do not call request_tools again. Do not call static tools such as get_time unless the user asked for the time."
+        "invoke": "Call the `code` tool next with async JavaScript. Use `await tools.<name>(args)` (or `await Promise.all([...])`) and return a JSON value. Example: const w = await tools.get_weather({city:\"Paris\"}); return {temp_f: w.temp_f}; Do not call request_tools again. Do not call static tools such as get_time unless the user asked for the time."
     })
 }
 
@@ -251,8 +375,8 @@ pub fn build_code_router_tool_spec(dynamic_tools: &[ToolSpec]) -> ToolSpec {
             "Call this first to discover which tools are needed for the user's request. \
              Available tools: {names_str}. Pass the user's query (or a short summary) as the 'query' argument. \
              You will receive each matched tool's name, description, and argument schema, \
-             plus a `code` tool (static tools may still be listed). Write JavaScript that \
-             calls tools.<name>(args) instead of invoking matched tools directly. After \
+             plus a `code` tool (static tools may still be listed). Write async JavaScript that \
+             calls `await tools.<name>(args)` instead of invoking matched tools directly. After \
              this catalog result, call `code` — do not stop with a plain-text reply."
         )),
         parameters_schema: json!({
@@ -475,17 +599,95 @@ mod tests {
         assert_eq!(catalog["tools"][0]["name"], "get_weather");
         assert_eq!(catalog["static_tools"][0]["name"], "pinned");
         let invoke = catalog["invoke"].as_str().unwrap();
-        assert!(invoke.contains("synchronously"));
-        assert!(invoke.contains("await"));
+        assert!(invoke.contains("async JavaScript"));
+        assert!(invoke.contains("await tools."));
+        assert!(invoke.contains("Promise.all"));
         assert!(invoke.contains("Do not call request_tools again"));
     }
 
     #[test]
-    fn code_tool_spec_forbids_await() {
+    fn code_tool_spec_teaches_async_await() {
         let spec = build_code_tool_spec();
         let desc = spec.description.unwrap();
-        assert!(desc.contains("synchronously"));
-        assert!(desc.contains("await"));
+        assert!(desc.contains("async JavaScript"));
+        assert!(desc.contains("await tools."));
+        assert!(desc.contains("Promise.all"));
         assert!(desc.contains("temp_f"));
+    }
+
+    #[test]
+    fn all_static_tools_in_code_mode_skip_router_and_expose_code() {
+        let specs = vec![ToolSpec {
+            name: "pinned".into(),
+            description: None,
+            parameters_schema: json!({}),
+            static_tool: true,
+        }];
+        let set = ActiveToolSet::new(specs, ToolMode::Code);
+        assert!(!set.has_router());
+        assert!(set.routed);
+        let names: Vec<_> = set
+            .specs_for_llm()
+            .unwrap()
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect();
+        assert_eq!(names, vec![CODE_TOOL_NAME, "pinned"]);
+        assert!(set.code_allowlist().contains("pinned"));
+    }
+
+    #[test]
+    fn restore_routed_from_messages_keeps_prior_allowlist_and_merges_new_routes() {
+        let specs = vec![
+            ToolSpec {
+                name: "pinned".into(),
+                description: None,
+                parameters_schema: json!({}),
+                static_tool: true,
+            },
+            ToolSpec {
+                name: "get_weather".into(),
+                description: None,
+                parameters_schema: json!({}),
+                static_tool: false,
+            },
+            ToolSpec {
+                name: "calculate".into(),
+                description: None,
+                parameters_schema: json!({}),
+                static_tool: false,
+            },
+        ];
+        let prior_messages = vec![ChatMessage {
+            role: "tool".into(),
+            content: Some(crate::openai::MessageContent::Text(
+                json!({"tools": [{"name": "get_weather"}], "static_tools": []}).to_string(),
+            )),
+            tool_calls: None,
+            tool_call_id: Some("call_router".into()),
+            name: Some(ROUTER_TOOL_NAME.into()),
+            refusal: None,
+            provider_blocks: None,
+        }];
+        let mut set = ActiveToolSet::new(specs.clone(), ToolMode::Code);
+        set.restore_routed_from_messages(&prior_messages);
+        assert!(set.routed);
+        assert!(set.has_router());
+        assert!(set.code_allowlist().contains("get_weather"));
+        assert!(set.code_allowlist().contains("pinned"));
+        assert!(!set.code_allowlist().contains("calculate"));
+        let names: Vec<_> = set
+            .specs_for_llm()
+            .unwrap()
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect();
+        assert!(names.contains(&CODE_TOOL_NAME));
+        assert!(names.contains(&ROUTER_TOOL_NAME));
+
+        set.apply_route(vec![specs[2].clone()]);
+        assert!(set.code_allowlist().contains("get_weather"));
+        assert!(set.code_allowlist().contains("calculate"));
+        assert!(!set.has_router());
     }
 }

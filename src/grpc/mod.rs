@@ -25,11 +25,16 @@
 //! # }
 //! ```
 
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use secrecy::{ExposeSecret, SecretString};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
+use tonic::service::Interceptor;
 use tonic::{Request, Response, Status};
 use tracing::{error, info};
 
@@ -399,37 +404,154 @@ fn last_user_message(messages: &[proto::ChatMessage]) -> Option<String> {
 // Server entry point
 // ---------------------------------------------------------------------------
 
-/// Start the tonic gRPC server on `addr`.
-///
-/// This function blocks until the server shuts down.
+/// Errors from starting or serving the gRPC server.
+#[derive(Debug, thiserror::Error)]
+pub enum GrpcServeError {
+    #[error("invalid gRPC listen address: {0}")]
+    InvalidAddress(String),
+    #[error(
+        "refusing non-loopback gRPC bind without authentication (configure bearer token or mTLS client CA)"
+    )]
+    NonLoopbackWithoutAuth,
+    #[error("invalid gRPC TLS configuration: {0}")]
+    InvalidTlsConfig(String),
+    #[error(transparent)]
+    Transport(#[from] tonic::transport::Error),
+}
+
+/// Authentication and mTLS settings for the gRPC server.
+#[derive(Clone, Default)]
+pub struct GrpcAuthConfig {
+    /// Expected bearer token checked against `authorization: Bearer <token>`.
+    pub bearer_token: Option<SecretString>,
+    /// Optional PEM-encoded client CA bundle for mTLS verification.
+    pub client_ca_pem: Option<Vec<u8>>,
+}
+
+impl GrpcAuthConfig {
+    #[must_use]
+    pub fn has_auth(&self) -> bool {
+        self.bearer_token
+            .as_ref()
+            .is_some_and(|t| !t.expose_secret().is_empty())
+            || self
+                .client_ca_pem
+                .as_ref()
+                .is_some_and(|pem| !pem.is_empty())
+    }
+}
+
+/// Refuse binding a gRPC listener to a non-loopback address without auth.
+pub fn ensure_grpc_bind_policy(addr: SocketAddr, has_auth: bool) -> Result<(), GrpcServeError> {
+    if !addr.ip().is_loopback() && !has_auth {
+        return Err(GrpcServeError::NonLoopbackWithoutAuth);
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+struct BearerAuthInterceptor {
+    expected_hash: Option<[u8; 32]>,
+}
+
+impl BearerAuthInterceptor {
+    fn new(token: Option<&SecretString>) -> Result<Self, GrpcServeError> {
+        let expected_hash = match token {
+            Some(secret) => {
+                let raw = secret.expose_secret();
+                if raw.is_empty() {
+                    return Err(GrpcServeError::InvalidTlsConfig(
+                        "gRPC bearer token must not be empty".to_string(),
+                    ));
+                }
+                let digest = Sha256::digest(raw.as_bytes());
+                Some(digest.into())
+            }
+            None => None,
+        };
+        Ok(Self { expected_hash })
+    }
+}
+
+impl Interceptor for BearerAuthInterceptor {
+    fn call(&mut self, request: Request<()>) -> Result<Request<()>, Status> {
+        let Some(expected) = &self.expected_hash else {
+            return Ok(request);
+        };
+        let header = request
+            .metadata()
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| Status::unauthenticated("missing bearer token"))?;
+        let trimmed = header.trim();
+        let token = trimmed
+            .strip_prefix("Bearer ")
+            .or_else(|| trimmed.strip_prefix("bearer "))
+            .map(str::trim)
+            .ok_or_else(|| Status::unauthenticated("invalid authorization header"))?;
+        let presented: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+        if !bool::from(presented.ct_eq(expected)) {
+            return Err(Status::unauthenticated("invalid bearer token"));
+        }
+        Ok(request)
+    }
+}
+
+/// Start the tonic gRPC server on a loopback `addr`.
 ///
 /// # Errors
 ///
-/// Returns a `tonic::transport::Error` if the server fails to bind or run.
+/// Returns [`GrpcServeError`] if `addr` is invalid, non-loopback without auth,
+/// or fails to bind/run.
 pub async fn serve(
     addr: &str,
     http: Arc<HttpClient>,
     tools: Arc<ToolRegistry>,
     hooks: Arc<HookRegistry>,
     guardrails: Arc<GuardrailRegistry>,
-) -> Result<(), tonic::transport::Error> {
-    let addr = addr.parse().expect("invalid gRPC listen address");
+) -> Result<(), GrpcServeError> {
+    serve_with_auth(
+        addr,
+        GrpcAuthConfig::default(),
+        http,
+        tools,
+        hooks,
+        guardrails,
+    )
+    .await
+}
+
+/// Start the tonic gRPC server on `addr` with bearer authentication.
+pub async fn serve_with_auth(
+    addr: &str,
+    auth: GrpcAuthConfig,
+    http: Arc<HttpClient>,
+    tools: Arc<ToolRegistry>,
+    hooks: Arc<HookRegistry>,
+    guardrails: Arc<GuardrailRegistry>,
+) -> Result<(), GrpcServeError> {
+    if auth.client_ca_pem.is_some() {
+        return Err(GrpcServeError::InvalidTlsConfig(
+            "mTLS client CA requires server TLS".to_string(),
+        ));
+    }
+    let addr: SocketAddr = addr
+        .parse()
+        .map_err(|e| GrpcServeError::InvalidAddress(format!("{addr}: {e}")))?;
+    ensure_grpc_bind_policy(addr, auth.has_auth())?;
+    let interceptor = BearerAuthInterceptor::new(auth.bearer_token.as_ref())?;
     let svc = SuperglueGrpcService::new(http, tools, hooks, guardrails);
 
     tracing::info!(%addr, "superglue gRPC server starting");
 
     tonic::transport::Server::builder()
-        .add_service(SuperglueServiceServer::new(svc))
+        .add_service(SuperglueServiceServer::with_interceptor(svc, interceptor))
         .serve(addr)
-        .await
+        .await?;
+    Ok(())
 }
 
-/// Start the tonic gRPC server on `addr` with server-side TLS (`aws-lc-rs`).
-///
-/// # Errors
-///
-/// Returns a `tonic::transport::Error` if the TLS configuration is invalid or
-/// if the server fails to bind or run.
+/// Start the tonic gRPC server on a loopback `addr` with server-side TLS (`aws-lc-rs`).
 pub async fn serve_tls(
     addr: &str,
     cert_pem: &[u8],
@@ -438,17 +560,122 @@ pub async fn serve_tls(
     tools: Arc<ToolRegistry>,
     hooks: Arc<HookRegistry>,
     guardrails: Arc<GuardrailRegistry>,
-) -> Result<(), tonic::transport::Error> {
-    let addr = addr.parse().expect("invalid gRPC listen address");
+) -> Result<(), GrpcServeError> {
+    serve_tls_with_auth(
+        addr,
+        cert_pem,
+        key_pem,
+        GrpcAuthConfig::default(),
+        http,
+        tools,
+        hooks,
+        guardrails,
+    )
+    .await
+}
+
+/// Start the tonic gRPC server on `addr` with server-side TLS (`aws-lc-rs`),
+/// optional bearer token enforcement, and optional mTLS client CA verification.
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_tls_with_auth(
+    addr: &str,
+    cert_pem: &[u8],
+    key_pem: &[u8],
+    auth: GrpcAuthConfig,
+    http: Arc<HttpClient>,
+    tools: Arc<ToolRegistry>,
+    hooks: Arc<HookRegistry>,
+    guardrails: Arc<GuardrailRegistry>,
+) -> Result<(), GrpcServeError> {
+    let addr: SocketAddr = addr
+        .parse()
+        .map_err(|e| GrpcServeError::InvalidAddress(format!("{addr}: {e}")))?;
+    ensure_grpc_bind_policy(addr, auth.has_auth())?;
+    if cert_pem.is_empty() || key_pem.is_empty() {
+        return Err(GrpcServeError::InvalidTlsConfig(
+            "TLS certificate and private key must not be empty".to_string(),
+        ));
+    }
+    let interceptor = BearerAuthInterceptor::new(auth.bearer_token.as_ref())?;
     let svc = SuperglueGrpcService::new(http, tools, hooks, guardrails);
     let identity = tonic::transport::Identity::from_pem(cert_pem, key_pem);
-    let tls = tonic::transport::ServerTlsConfig::new().identity(identity);
+    let mut tls = tonic::transport::ServerTlsConfig::new().identity(identity);
+    if let Some(ca_pem) = auth.client_ca_pem {
+        if ca_pem.is_empty() {
+            return Err(GrpcServeError::InvalidTlsConfig(
+                "client CA PEM must not be empty".to_string(),
+            ));
+        }
+        tls = tls.client_ca_root(tonic::transport::Certificate::from_pem(ca_pem));
+    }
 
     tracing::info!(%addr, "superglue gRPC TLS server starting");
 
     tonic::transport::Server::builder()
         .tls_config(tls)?
-        .add_service(SuperglueServiceServer::new(svc))
+        .add_service(SuperglueServiceServer::with_interceptor(svc, interceptor))
         .serve(addr)
-        .await
+        .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_loopback_bind_requires_auth() {
+        let public_addr: SocketAddr = "0.0.0.0:50051".parse().expect("valid addr");
+        let loopback_addr: SocketAddr = "127.0.0.1:50051".parse().expect("valid addr");
+
+        assert!(matches!(
+            ensure_grpc_bind_policy(public_addr, false),
+            Err(GrpcServeError::NonLoopbackWithoutAuth)
+        ));
+        assert!(ensure_grpc_bind_policy(public_addr, true).is_ok());
+        assert!(ensure_grpc_bind_policy(loopback_addr, false).is_ok());
+    }
+
+    #[test]
+    fn bearer_interceptor_validates_token_in_constant_time() {
+        let secret = SecretString::from("grpc-secret-token");
+        let mut interceptor = BearerAuthInterceptor::new(Some(&secret)).expect("interceptor");
+
+        let mut ok_req = Request::new(());
+        ok_req.metadata_mut().insert(
+            "authorization",
+            "Bearer grpc-secret-token".parse().expect("header"),
+        );
+        assert!(interceptor.call(ok_req).is_ok());
+
+        let mut bad_req = Request::new(());
+        bad_req
+            .metadata_mut()
+            .insert("authorization", "Bearer wrong".parse().expect("header"));
+        let err = interceptor.call(bad_req).expect_err("wrong token");
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+
+        let missing_req = Request::new(());
+        let err = interceptor.call(missing_req).expect_err("missing token");
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+    }
+
+    #[test]
+    fn auth_config_counts_bearer_or_client_ca() {
+        assert!(!GrpcAuthConfig::default().has_auth());
+        assert!(
+            GrpcAuthConfig {
+                bearer_token: Some(SecretString::from("tok")),
+                client_ca_pem: None,
+            }
+            .has_auth()
+        );
+        assert!(
+            GrpcAuthConfig {
+                bearer_token: None,
+                client_ca_pem: Some(b"---PEM---".to_vec()),
+            }
+            .has_auth()
+        );
+    }
 }

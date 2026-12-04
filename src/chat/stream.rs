@@ -19,8 +19,6 @@ use crate::http::{
 };
 use crate::openai::{ChatCompletionChunk, ChatMessage, MessageContent, ToolCall};
 use crate::proto;
-#[cfg(feature = "code")]
-use crate::tools::{CodeLimits, source_from_arguments};
 
 use super::dispatch::*;
 use super::error::*;

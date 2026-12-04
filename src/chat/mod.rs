@@ -18,7 +18,8 @@ pub(crate) mod transition;
 pub(crate) use loop_guard::{SharedToolLoopGuard, new_tool_loop_guard};
 
 pub(crate) use context_ops::{
-    condense_tool_round, estimate_context_chars, maybe_summarize_messages,
+    condense_tool_round, estimate_context_chars, maybe_summarize_messages, resolve_tool_route,
+    user_context_for_route,
 };
 
 pub use complete::*;
@@ -35,7 +36,6 @@ pub(crate) use dispatch::{DispatchCtx, chat_error_class, dispatch_one};
 pub(crate) use error::{resolve_chat_provider, should_retry_stalled_stream_round};
 #[cfg(test)]
 pub(crate) use options::has_system_prompt;
-#[cfg(feature = "code")]
 pub(crate) use options::refresh_available_tools;
 pub(crate) use options::{
     effective_system_prompt, injected_system_prefix_count, log_prefix_guard,
@@ -471,6 +471,7 @@ mod dispatch_freshness_tests {
             loop_guard: Some(&loop_guard),
             cancel: None,
             code_allowlist: None,
+            code_limits: Default::default(),
         };
 
         let first_read = dispatch_one(
@@ -542,6 +543,7 @@ mod dispatch_freshness_tests {
             loop_guard: None,
             cancel: None,
             code_allowlist: None,
+            code_limits: Default::default(),
         };
         let args = json!({"path": "src/foo.rs"}).to_string();
         dispatch_one(&tool_call("1", "read", json!({"path": "src/foo.rs"})), ctx)

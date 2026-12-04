@@ -15,9 +15,7 @@ use crate::context::SummarizeContextConfig;
 use crate::events::StatusEmitter;
 use crate::openai::{ChatMessage, MessageContent, ResponseFormat, StopSequence, ToolChoice};
 use crate::proto;
-use crate::tools::{ActiveToolSet, ToolMode, ToolRegistry, ToolSpec};
-#[cfg(feature = "code")]
-use crate::tools::{CodeLimits, source_from_arguments};
+use crate::tools::{ActiveToolSet, CodeLimits, ToolMode, ToolRegistry, ToolSpec};
 
 pub(crate) async fn refresh_available_tools(
     registry: &ToolRegistry,
@@ -30,8 +28,18 @@ pub(crate) async fn refresh_available_tools(
         return false;
     }
 
+    let was_routed = active_set.routed;
+    let keep_router = active_set.has_router();
+    let prior_allowlist = if was_routed {
+        Some(active_set.code_allowlist())
+    } else {
+        None
+    };
     *known_specs = available_specs.clone();
     *active_set = ActiveToolSet::new(available_specs, mode);
+    if let Some(allowlist) = prior_allowlist {
+        active_set.restore_routed_names(&allowlist, keep_router);
+    }
     true
 }
 
@@ -387,6 +395,7 @@ pub struct ChatOptions {
     // --- Context optimization (GlueLLM parity) ---
     pub tool_mode: ToolMode,
     pub tool_route_model: Option<String>,
+    pub code_limits: CodeLimits,
     pub condense_tool_messages: bool,
     /// Warning: when true, tool-round condensing may rewrite the leading system
     /// row and destroy the prompt-cache prefix. Keep off unless you accept a miss.
@@ -445,6 +454,7 @@ impl Default for ChatOptions {
             provider_credentials: None,
             tool_mode: ToolMode::default(),
             tool_route_model: None,
+            code_limits: CodeLimits::default(),
             condense_tool_messages: false,
             aaak_tool_condensing: false,
             summarize_context: SummarizeContextConfig::default(),
@@ -532,6 +542,7 @@ impl From<proto::ChatOptions> for ChatOptions {
             provider_credentials: None,
             tool_mode: parse_tool_mode(p.tool_mode.as_deref()),
             tool_route_model: p.tool_route_model,
+            code_limits: CodeLimits::default(),
             condense_tool_messages: p.condense_tool_messages.unwrap_or(false),
             aaak_tool_condensing: p.aaak_tool_condensing.unwrap_or(false),
             summarize_context: SummarizeContextConfig {

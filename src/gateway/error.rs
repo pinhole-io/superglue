@@ -86,6 +86,15 @@ impl GatewayError {
     }
 
     #[must_use]
+    pub fn rate_limited(message: impl Into<String>) -> Self {
+        Self::WithStatus {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            kind: "rate_limit_error".into(),
+            message: message.into(),
+        }
+    }
+
+    #[must_use]
     pub fn payload_too_large(message: impl Into<String>) -> Self {
         Self::WithStatus {
             status: StatusCode::PAYLOAD_TOO_LARGE,

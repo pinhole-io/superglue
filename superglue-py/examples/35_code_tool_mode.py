@@ -33,7 +33,7 @@ client = superglue.Client(
     model=os.environ.get("OPENAI_MODEL", "gpt-6-luna"),
     system_prompt=(
         "You are a helpful assistant. Call request_tools first, then use the code "
-        "tool to invoke matched tools from JavaScript (tools.<name>(args))."
+        "tool to invoke matched tools from async JavaScript (await tools.<name>(args))."
     ),
     tool_mode="code",
 )

@@ -36,7 +36,7 @@ use crate::responses::{
     stream_complete_with_tools as stream_responses_with_tools,
     stream_response as stream_response_api,
 };
-use crate::tools::{Tool, ToolInvokeError, ToolMode, ToolRegistry};
+use crate::tools::{CodeLimits, Tool, ToolInvokeError, ToolMode, ToolRegistry};
 use serde_json::Value;
 
 pub use bootstrap::{
@@ -115,6 +115,7 @@ pub struct ClientBuilder {
     max_upload_bytes: usize,
     tool_mode: ToolMode,
     tool_route_model: Option<String>,
+    code_limits: CodeLimits,
     condense_tool_messages: bool,
     aaak_tool_condensing: bool,
     summarize_context: SummarizeContextConfig,
@@ -150,6 +151,7 @@ impl Default for ClientBuilder {
             max_upload_bytes: crate::files::default_max_upload_bytes(),
             tool_mode: ToolMode::default(),
             tool_route_model: None,
+            code_limits: CodeLimits::default(),
             condense_tool_messages: false,
             aaak_tool_condensing: false,
             summarize_context: SummarizeContextConfig::default(),
@@ -316,6 +318,11 @@ impl ClientBuilder {
         self
     }
 
+    pub fn code_limits(mut self, limits: CodeLimits) -> Self {
+        self.code_limits = limits;
+        self
+    }
+
     pub fn condense_tool_messages(mut self, enabled: bool) -> Self {
         self.condense_tool_messages = enabled;
         self
@@ -404,6 +411,7 @@ impl ClientBuilder {
         let mut options = bootstrap.options;
         options.tool_mode = self.tool_mode;
         options.tool_route_model = self.tool_route_model;
+        options.code_limits = self.code_limits;
         options.condense_tool_messages = self.condense_tool_messages;
         options.aaak_tool_condensing = self.aaak_tool_condensing;
         options.summarize_context = self.summarize_context;

@@ -30,8 +30,6 @@ use crate::tools::{
     ActiveToolSet, DEFAULT_TOOL_ROUTE_MODEL, ToolMode, ToolRegistry, is_router_call,
     router_call_id_from_calls, router_query_from_calls,
 };
-#[cfg(feature = "code")]
-use crate::tools::{CodeLimits, source_from_arguments};
 
 use super::dispatch::*;
 use super::error::*;
@@ -192,8 +190,11 @@ where
 
     let mut all_specs = registry.list_specs().await;
     let mut active_set = ActiveToolSet::new(all_specs.clone(), options.tool_mode);
+    active_set.restore_routed_from_messages(&messages);
     let mut closing = false;
-    let mut stream_code_allowlist: Option<Arc<HashSet<String>>> = None;
+    let mut stream_code_allowlist: Option<Arc<HashSet<String>>> =
+        (active_set.mode() == ToolMode::Code && active_set.routed)
+            .then(|| Arc::new(active_set.code_allowlist()));
     let route_model = options
         .tool_route_model
         .as_deref()
@@ -260,7 +261,8 @@ where
         if refresh_available_tools(registry, &mut all_specs, &mut active_set, options.tool_mode)
             .await
         {
-            stream_code_allowlist = None;
+            stream_code_allowlist = (active_set.mode() == ToolMode::Code && active_set.routed)
+                .then(|| Arc::new(active_set.code_allowlist()));
         }
         let tool_specs = if closing {
             None
@@ -347,6 +349,7 @@ where
             loop_guard: Some(&loop_guard),
             cancel: options.cancel.as_ref(),
             code_allowlist: stream_code_allowlist.clone(),
+            code_limits: options.code_limits.clone(),
         };
         let mut anthropic_acc =
             crate::providers::anthropic_stream::AnthropicStreamAccumulator::new();
@@ -538,13 +541,15 @@ where
                             if round_content.len() > prev_len {
                                 on_delta(round_content[prev_len..].to_string());
                             }
-                            for tc in ready {
-                                push_early_stream_tool(
-                                    tc,
-                                    &mut in_flight,
-                                    &mut dispatched_tool_ids,
-                                    dispatch_ctx.clone(),
-                                );
+                            if !active_set.has_router() {
+                                for tc in ready {
+                                    push_early_stream_tool(
+                                        tc,
+                                        &mut in_flight,
+                                        &mut dispatched_tool_ids,
+                                        dispatch_ctx.clone(),
+                                    );
+                                }
                             }
                         }
                     }
@@ -565,7 +570,7 @@ where
             continue;
         }
 
-        if !is_anthropic {
+        if !is_anthropic && !active_set.has_router() {
             for tc in tool_dispatch.drain_at_round_end() {
                 push_early_stream_tool(
                     tc,

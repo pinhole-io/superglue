@@ -16,8 +16,8 @@ use crate::chat::{
     conversation_messages_for_client, credentials_for, dispatch_one, effective_system_prompt,
     estimate_context_chars, fail_partial, injected_system_prefix_count, log_prefix_guard,
     maybe_summarize_messages, messages_with_volatile_suffix, new_tool_loop_guard,
-    notify_llm_payload, observation_hook_ctx, prepend_system_messages,
-    should_retry_stalled_stream_round, stream_tools,
+    notify_llm_payload, observation_hook_ctx, prepend_system_messages, refresh_available_tools,
+    resolve_tool_route, should_retry_stalled_stream_round, stream_tools, user_context_for_route,
 };
 use crate::costing::apply_resolved_cost_usd;
 use crate::events::{ProcessEvent, ProcessEventKind, StatusEmitter, emit_safe};
@@ -32,7 +32,10 @@ use crate::openai::{
     ChatMessage, ContentPart, FunctionCall, ImageDetail, MessageContent, ToolCall, ToolChoice,
 };
 use crate::proto;
-use crate::tools::{ToolRegistry, ToolSpec};
+use crate::tools::{
+    ActiveToolSet, DEFAULT_TOOL_ROUTE_MODEL, ROUTER_TOOL_NAME, ToolMode, ToolRegistry, ToolSpec,
+    is_router_call, router_query_from_calls,
+};
 
 impl From<ResponseError> for ChatError {
     fn from(e: ResponseError) -> Self {
@@ -831,12 +834,13 @@ async fn responses_tool_loop(
         }
     }
 
-    let specs = registry.list_specs().await;
-    let tools_owned = if specs.is_empty() {
-        None
-    } else {
-        Some(tools_from_registry(&specs))
-    };
+    let mut all_specs = registry.list_specs().await;
+    let mut active_set = ActiveToolSet::new(all_specs.clone(), options.tool_mode);
+    active_set.restore_routed_from_messages(&messages);
+    let route_model = options
+        .tool_route_model
+        .as_deref()
+        .unwrap_or(DEFAULT_TOOL_ROUTE_MODEL);
 
     let mut api_calls = 0u32;
     let mut model_used;
@@ -887,16 +891,11 @@ async fn responses_tool_loop(
         })
         .await;
 
+        refresh_available_tools(registry, &mut all_specs, &mut active_set, options.tool_mode).await;
+        let active_specs = active_set.specs_for_llm();
+        let tools_owned = active_specs.map(tools_from_registry);
         let request_messages = messages_with_volatile_suffix(options, &messages);
-        log_prefix_guard(
-            options,
-            if specs.is_empty() {
-                None
-            } else {
-                Some(specs.as_slice())
-            },
-            &mut last_prefix_hash,
-        );
+        log_prefix_guard(options, active_specs, &mut last_prefix_hash);
         notify_llm_payload(options, api_calls, &request_id, &request_messages);
 
         let provider = crate::chat::resolve_chat_provider(
@@ -934,11 +933,7 @@ async fn responses_tool_loop(
             http,
             &credentials,
             &messages,
-            if specs.is_empty() {
-                None
-            } else {
-                Some(specs.as_slice())
-            },
+            active_specs,
             &body,
             options,
             &request_id,
@@ -978,6 +973,42 @@ async fn responses_tool_loop(
                     },
                 })
                 .collect();
+            if active_set.has_router() && is_router_call(&tool_calls) {
+                let round_start = messages.len();
+                let outputs = handle_responses_router_round(
+                    http,
+                    &credentials,
+                    &mut messages,
+                    &mut active_set,
+                    &tool_calls,
+                    resp.provider_blocks.clone(),
+                    None,
+                    route_model,
+                    options,
+                    &request_id,
+                    api_calls,
+                    &mut previous_response_id,
+                    &mut tool_input,
+                )
+                .await;
+                if let Some(outputs) = outputs {
+                    crate::chat::transition::emit_messages(
+                        options.transition_log.as_ref(),
+                        &request_id,
+                        &messages[round_start..],
+                    )
+                    .await;
+                    if previous_response_id
+                        .as_ref()
+                        .is_some_and(|id| !id.is_empty())
+                    {
+                        tool_input = Some(outputs);
+                    }
+                }
+                continue;
+            }
+            let code_allowlist = (active_set.mode() == ToolMode::Code && active_set.routed)
+                .then(|| Arc::new(active_set.code_allowlist()));
             let ctx = DispatchCtx {
                 hooks,
                 registry,
@@ -989,7 +1020,8 @@ async fn responses_tool_loop(
                 tool_result_max_chars: options.tool_result_max_chars,
                 loop_guard: Some(&loop_guard),
                 cancel: options.cancel.as_ref(),
-                code_allowlist: None,
+                code_allowlist,
+                code_limits: options.code_limits.clone(),
             };
             let results = futures_util::future::join_all(
                 tool_calls.iter().map(|tc| dispatch_one(tc, ctx.clone())),
@@ -2197,12 +2229,13 @@ where
         }
     }
 
-    let specs = registry.list_specs().await;
-    let tools_owned = if specs.is_empty() {
-        None
-    } else {
-        Some(tools_from_registry(&specs))
-    };
+    let mut all_specs = registry.list_specs().await;
+    let mut active_set = ActiveToolSet::new(all_specs.clone(), options.tool_mode);
+    active_set.restore_routed_from_messages(&messages);
+    let route_model = options
+        .tool_route_model
+        .as_deref()
+        .unwrap_or(DEFAULT_TOOL_ROUTE_MODEL);
 
     let mut api_calls = 0u32;
     let mut last_prompt_tokens: Option<u32> = None;
@@ -2285,16 +2318,11 @@ where
         })
         .await;
 
+        refresh_available_tools(registry, &mut all_specs, &mut active_set, options.tool_mode).await;
+        let active_specs = active_set.specs_for_llm();
+        let tools_owned = active_specs.map(tools_from_registry);
         let request_messages = messages_with_volatile_suffix(options, &messages);
-        log_prefix_guard(
-            options,
-            if specs.is_empty() {
-                None
-            } else {
-                Some(specs.as_slice())
-            },
-            &mut last_prefix_hash,
-        );
+        log_prefix_guard(options, active_specs, &mut last_prefix_hash);
         notify_llm_payload(options, api_calls, &request_id, &request_messages);
 
         if tool_input.is_some()
@@ -2345,11 +2373,7 @@ where
             http,
             &credentials,
             &request_messages,
-            if specs.is_empty() {
-                None
-            } else {
-                Some(specs.as_slice())
-            },
+            active_specs,
             &body,
             options,
             &request_id,
@@ -2424,6 +2448,35 @@ where
                 })
                 .collect();
 
+            if active_set.has_router() && is_router_call(&tool_calls) {
+                let assistant_text =
+                    (!round_state.content.is_empty()).then(|| round_state.content.clone());
+                let outputs = handle_responses_router_round(
+                    http,
+                    &credentials,
+                    &mut messages,
+                    &mut active_set,
+                    &tool_calls,
+                    round_state.provider_blocks.clone(),
+                    assistant_text,
+                    route_model,
+                    options,
+                    &request_id,
+                    api_calls,
+                    &mut previous_response_id,
+                    &mut tool_input,
+                )
+                .await;
+                if let Some(outputs) = outputs
+                    && previous_response_id
+                        .as_ref()
+                        .is_some_and(|id| !id.is_empty())
+                {
+                    tool_input = Some(outputs);
+                }
+                continue;
+            }
+
             messages.push(ChatMessage {
                 role: "assistant".to_string(),
                 content: if round_state.content.is_empty() {
@@ -2438,6 +2491,8 @@ where
                 provider_blocks: round_state.provider_blocks.clone(),
             });
 
+            let code_allowlist = (active_set.mode() == ToolMode::Code && active_set.routed)
+                .then(|| Arc::new(active_set.code_allowlist()));
             let ctx = DispatchCtx {
                 hooks,
                 registry,
@@ -2449,7 +2504,8 @@ where
                 tool_result_max_chars: options.tool_result_max_chars,
                 loop_guard: Some(&loop_guard),
                 cancel: options.cancel.as_ref(),
-                code_allowlist: None,
+                code_allowlist,
+                code_limits: options.code_limits.clone(),
             };
             let results = futures_util::future::join_all(
                 tool_calls.iter().map(|tc| dispatch_one(tc, ctx.clone())),
@@ -2569,6 +2625,104 @@ where
     crate::telemetry::openinference::set_output_text(&outcome.content);
 
     Ok(outcome)
+}
+
+/// Handle a `request_tools` router round in Responses API loops.
+#[allow(clippy::too_many_arguments)]
+async fn handle_responses_router_round(
+    http: &HttpClient,
+    credentials: &crate::providers::ProviderCredentials,
+    messages: &mut Vec<ChatMessage>,
+    active_set: &mut ActiveToolSet,
+    tool_calls: &[ToolCall],
+    provider_blocks: Option<Vec<Value>>,
+    assistant_text: Option<String>,
+    route_model: &str,
+    options: &ChatOptions,
+    request_id: &str,
+    round: u32,
+    previous_response_id: &mut Option<String>,
+    tool_input: &mut Option<Vec<ResponseInputItem>>,
+) -> Option<Vec<ResponseInputItem>> {
+    let fallback_query = messages
+        .iter()
+        .rev()
+        .find(|m| m.role == "user")
+        .and_then(|m| m.content.as_ref())
+        .map(MessageContent::text_for_summary)
+        .unwrap_or_default();
+    let query = router_query_from_calls(tool_calls).unwrap_or(fallback_query);
+    let user_context = user_context_for_route(messages, &query);
+    let matched = resolve_tool_route(
+        http,
+        credentials,
+        &user_context,
+        active_set.dynamic_specs(),
+        route_model,
+        options,
+        request_id,
+    )
+    .await;
+    let catalog = (active_set.mode() == ToolMode::Code).then(|| active_set.route_catalog(&matched));
+    active_set.apply_route(matched);
+    let matched_names: Vec<String> = if active_set.mode() == ToolMode::Code {
+        active_set.code_allowlist().into_iter().collect()
+    } else {
+        active_set
+            .specs_for_llm()
+            .unwrap_or(&[])
+            .iter()
+            .filter(|s| !s.static_tool && s.name != ROUTER_TOOL_NAME)
+            .map(|s| s.name.clone())
+            .collect()
+    };
+    emit_safe(options.status_emitter.as_ref(), {
+        let mut ev = ProcessEvent::new(ProcessEventKind::ToolRoute, request_id, route_model);
+        ev.round = round;
+        ev.metadata.insert("route_query".to_string(), query);
+        ev.metadata
+            .insert("matched_tools".to_string(), matched_names.join(","));
+        ev
+    })
+    .await;
+
+    if let Some(catalog) = catalog {
+        let catalog_json = serde_json::to_string(&catalog).unwrap_or_else(|_| "{}".into());
+        messages.push(ChatMessage {
+            role: "assistant".to_string(),
+            content: assistant_text.map(MessageContent::Text),
+            tool_calls: Some(tool_calls.to_vec()),
+            tool_call_id: None,
+            name: None,
+            refusal: None,
+            provider_blocks,
+        });
+        let mut outputs = Vec::with_capacity(tool_calls.len());
+        for tc in tool_calls {
+            let output_str = if tc.function.name == ROUTER_TOOL_NAME {
+                catalog_json.clone()
+            } else {
+                r#"{"ok":false,"error":"deferred until after request_tools"}"#.to_string()
+            };
+            outputs.push(ResponseInputItem::FunctionCallOutput {
+                call_id: tc.id.clone(),
+                output: output_str.clone(),
+            });
+            messages.push(ChatMessage {
+                role: "tool".to_string(),
+                content: Some(MessageContent::Text(output_str)),
+                tool_calls: None,
+                tool_call_id: Some(tc.id.clone()),
+                name: Some(tc.function.name.clone()),
+                refusal: None,
+                provider_blocks: None,
+            });
+        }
+        Some(outputs)
+    } else {
+        reset_chain_after_context_mutation(previous_response_id, tool_input);
+        None
+    }
 }
 
 /// Clear Responses API chaining when local message history was rewritten.

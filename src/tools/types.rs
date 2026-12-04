@@ -1,9 +1,48 @@
 //! Tool specification and invocation envelopes (JSON).
 
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::proto;
+
+pub const DEFAULT_CODE_TIMEOUT: Duration = Duration::from_secs(30);
+pub const DEFAULT_MAX_NESTED_CALLS: u32 = 32;
+pub const DEFAULT_MAX_LOOP_ITERATIONS: u64 = 1_000_000;
+pub const DEFAULT_MAX_RECURSION_DEPTH: usize = 256;
+pub const DEFAULT_MAX_STACK_SIZE: usize = 10_240;
+pub const DEFAULT_MAX_OUTPUT_CHARS: usize = 256_000;
+pub const DEFAULT_MAX_LOG_ENTRIES: usize = 100;
+pub const DEFAULT_MAX_LOG_CHARS: usize = 16_000;
+
+/// Resource limits for programmatic tool calling (`ToolMode::Code`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodeLimits {
+    pub timeout: Duration,
+    pub max_nested_calls: u32,
+    pub max_loop_iterations: u64,
+    pub max_recursion_depth: usize,
+    pub max_stack_size: usize,
+    pub max_output_chars: usize,
+    pub max_log_entries: usize,
+    pub max_log_chars: usize,
+}
+
+impl Default for CodeLimits {
+    fn default() -> Self {
+        Self {
+            timeout: DEFAULT_CODE_TIMEOUT,
+            max_nested_calls: DEFAULT_MAX_NESTED_CALLS,
+            max_loop_iterations: DEFAULT_MAX_LOOP_ITERATIONS,
+            max_recursion_depth: DEFAULT_MAX_RECURSION_DEPTH,
+            max_stack_size: DEFAULT_MAX_STACK_SIZE,
+            max_output_chars: DEFAULT_MAX_OUTPUT_CHARS,
+            max_log_entries: DEFAULT_MAX_LOG_ENTRIES,
+            max_log_chars: DEFAULT_MAX_LOG_CHARS,
+        }
+    }
+}
 
 /// Whether a tool's output may be replaced by a notepad offload stub.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

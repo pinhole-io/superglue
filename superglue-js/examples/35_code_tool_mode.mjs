@@ -16,7 +16,7 @@ const client = createClient({
   apiKey,
   model: process.env.OPENAI_MODEL ?? "gpt-6-luna",
   systemPrompt:
-    "You are a helpful assistant. Call request_tools first, then use the code tool to invoke matched tools from JavaScript (tools.<name>(args)).",
+    "You are a helpful assistant. Call request_tools first, then use the code tool to invoke matched tools from async JavaScript (await tools.<name>(args)).",
   toolMode: "code",
 });
 

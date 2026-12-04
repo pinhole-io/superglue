@@ -10,10 +10,11 @@ pub mod proxy_providers;
 pub mod responses;
 pub mod systemone;
 
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 use axum::Router;
-use axum::extract::{DefaultBodyLimit, Path, Request, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Request, State};
 use axum::http::header;
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -153,7 +154,32 @@ fn admin_asset_response(requested: &str) -> Response {
         "woff" | "woff2" => "font/woff2",
         _ => "text/html; charset=utf-8",
     };
-    ([(header::CONTENT_TYPE, content_type)], asset.data).into_response()
+    (
+        [
+            (header::CONTENT_TYPE, content_type),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+            ),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::X_FRAME_OPTIONS, "DENY"),
+            (header::REFERRER_POLICY, "no-referrer"),
+        ],
+        asset.data,
+    )
+        .into_response()
+}
+
+fn peer_ip(req: &Request) -> IpAddr {
+    req.extensions()
+        .get::<ConnectInfo<crate::gateway::PeerAddr>>()
+        .map(|info| info.0.0.ip())
+        .or_else(|| {
+            req.extensions()
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|info| info.0.ip())
+        })
+        .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
 }
 
 async fn auth_middleware(
@@ -161,7 +187,7 @@ async fn auth_middleware(
     mut req: Request,
     next: Next,
 ) -> Result<Response, GatewayError> {
-    let ctx = authenticate_request(&state, req.headers()).await?;
+    let ctx = authenticate_request(&state, req.headers(), peer_ip(&req)).await?;
     req.extensions_mut().insert(ctx);
     Ok(next.run(req).await)
 }
@@ -171,7 +197,7 @@ async fn admin_auth_middleware(
     mut req: Request,
     next: Next,
 ) -> Result<Response, GatewayError> {
-    let ctx = authenticate_request(&state, req.headers()).await?;
+    let ctx = authenticate_request(&state, req.headers(), peer_ip(&req)).await?;
     crate::gateway::auth::require_master(&ctx)?;
     req.extensions_mut().insert(ctx);
     Ok(next.run(req).await)
@@ -180,20 +206,39 @@ async fn admin_auth_middleware(
 async fn authenticate_request(
     state: &GatewayState,
     headers: &axum::http::HeaderMap,
+    ip: IpAddr,
 ) -> Result<AuthContext, GatewayError> {
-    let raw = extract_raw_key(headers)?;
+    let raw = match extract_raw_key(headers) {
+        Ok(raw) => raw,
+        Err(err) => {
+            state.auth_failures.record_failure(ip)?;
+            return Err(err);
+        }
+    };
     let candidate = hash_key(&raw);
     let master_key_hash = state.master_key_hash;
     if hashes_equal(&candidate, &master_key_hash) {
         return Ok(master_auth_context());
     }
-    if let Some(cached) = state.auth_cache.get(&candidate)? {
-        return Ok(cached);
+    match state.auth_cache.get(&candidate) {
+        Ok(Some(cached)) => return Ok(cached),
+        Ok(None) => {}
+        Err(err) => {
+            state.auth_failures.record_failure(ip)?;
+            return Err(err);
+        }
     }
-    let (context, expires_at) = state
+    let (context, expires_at) = match state
         .db
         .run_blocking(move |db| authenticate_hashed_with_expiry(db, &candidate, &master_key_hash))
-        .await?;
+        .await
+    {
+        Ok(result) => result,
+        Err(err) => {
+            state.auth_failures.record_failure(ip)?;
+            return Err(err);
+        }
+    };
     state
         .auth_cache
         .insert(candidate, context.clone(), expires_at)?;

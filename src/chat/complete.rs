@@ -22,8 +22,6 @@ use crate::tools::{
     ActiveToolSet, DEFAULT_TOOL_ROUTE_MODEL, ToolMode, ToolRegistry, is_router_call,
     router_call_id_from_calls, router_query_from_calls,
 };
-#[cfg(feature = "code")]
-use crate::tools::{CodeLimits, source_from_arguments};
 
 use super::dispatch::*;
 use super::error::*;
@@ -123,6 +121,7 @@ pub async fn complete_with_tools(
 
     let mut all_specs = registry.list_specs().await;
     let mut active_set = ActiveToolSet::new(all_specs.clone(), options.tool_mode);
+    active_set.restore_routed_from_messages(&messages);
     let route_model = options
         .tool_route_model
         .as_deref()
@@ -400,6 +399,7 @@ pub async fn complete_with_tools(
                 loop_guard: Some(&loop_guard),
                 cancel: options.cancel.as_ref(),
                 code_allowlist,
+                code_limits: options.code_limits.clone(),
             };
             let results = futures_util::future::join_all(
                 function_tcs.iter().map(|tc| dispatch_one(tc, ctx.clone())),

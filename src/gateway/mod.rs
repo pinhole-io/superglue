@@ -35,7 +35,7 @@ use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 use tracing::{debug, info, warn};
 
-use crate::gateway::auth::{AuthCache, hash_key};
+use crate::gateway::auth::{AuthCache, AuthFailureLimiter, hash_key};
 use crate::gateway::catalog_cache::ModelCatalogCache;
 use crate::gateway::db::Database;
 use crate::http::{ClientConfig, HttpClient};
@@ -55,6 +55,7 @@ pub struct GatewayState {
     pub catalog: ModelCatalogCache,
     pub master_key_hash: [u8; 32],
     pub(crate) auth_cache: AuthCache,
+    pub(crate) auth_failures: AuthFailureLimiter,
     #[cfg(feature = "capture")]
     pub capture: Option<Arc<CaptureRuntime>>,
 }
@@ -95,6 +96,7 @@ impl GatewayState {
             catalog: ModelCatalogCache::new(),
             master_key_hash,
             auth_cache: AuthCache::new(),
+            auth_failures: AuthFailureLimiter::new(),
             #[cfg(feature = "capture")]
             capture: None,
         })
@@ -138,9 +140,12 @@ pub async fn serve(config: GatewayConfig) -> Result<(), GatewayError> {
         let server_config = build_tls_server_config(tls)?;
         let tls_listener = TlsListener::new(listener, TlsAcceptor::from(server_config));
         info!(%addr, "superglue gateway TLS server starting");
-        axum::serve(tls_listener, app)
-            .await
-            .map_err(|e| GatewayError::Internal(format!("server error: {e}")))?;
+        axum::serve(
+            tls_listener,
+            app.into_make_service_with_connect_info::<PeerAddr>(),
+        )
+        .await
+        .map_err(|e| GatewayError::Internal(format!("server error: {e}")))?;
     } else {
         if !addr.ip().is_loopback() {
             warn!(
@@ -148,9 +153,12 @@ pub async fn serve(config: GatewayConfig) -> Result<(), GatewayError> {
                 "gateway listening on non-loopback address without TLS; configure --tls-cert and --tls-key"
             );
         }
-        axum::serve(listener, app)
-            .await
-            .map_err(|e| GatewayError::Internal(format!("server error: {e}")))?;
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<PeerAddr>(),
+        )
+        .await
+        .map_err(|e| GatewayError::Internal(format!("server error: {e}")))?;
     }
     Ok(())
 }
@@ -218,6 +226,25 @@ impl axum::serve::Listener for TlsListener {
 
     fn local_addr(&self) -> std::io::Result<Self::Addr> {
         Ok(self.local_addr)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PeerAddr(pub(crate) SocketAddr);
+
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, TcpListener>>
+    for PeerAddr
+{
+    fn connect_info(target: axum::serve::IncomingStream<'_, TcpListener>) -> Self {
+        Self(*target.remote_addr())
+    }
+}
+
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, TlsListener>>
+    for PeerAddr
+{
+    fn connect_info(target: axum::serve::IncomingStream<'_, TlsListener>) -> Self {
+        Self(*target.remote_addr())
     }
 }
 

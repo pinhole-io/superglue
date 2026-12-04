@@ -76,6 +76,46 @@ pub struct McpSession {
     label: String,
 }
 
+const SAFE_STDIO_ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TERM",
+    "TZ",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "NODE_EXTRA_CA_CERTS",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_DATA_HOME",
+];
+
+fn build_stdio_command(config: &McpStdioConfig) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(&config.command);
+    cmd.env_clear();
+    for &key in SAFE_STDIO_ENV_ALLOWLIST {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
+    for arg in &config.args {
+        cmd.arg(arg);
+    }
+    if let Some(vars) = &config.env {
+        for (k, v) in vars {
+            cmd.env(k, v);
+        }
+    }
+    cmd
+}
+
 impl McpSession {
     /// Connect to an MCP server over stdio (child process).
     pub async fn connect_stdio(config: McpStdioConfig) -> Result<Arc<Self>, McpError> {
@@ -83,22 +123,10 @@ impl McpSession {
             .label
             .clone()
             .unwrap_or_else(|| default_label(&config.command));
-        let cmd = config.command.clone();
-        let args = config.args.clone();
-        let env = config.env.clone();
-        let transport = TokioChildProcess::new(
-            tokio::process::Command::new(&config.command).configure(|c| {
-                for a in &args {
-                    c.arg(a);
-                }
-                if let Some(vars) = &env {
-                    for (k, v) in vars {
-                        c.env(k, v);
-                    }
-                }
-            }),
-        )
-        .map_err(|e| McpError::Connect(format!("spawn {cmd}: {e}")))?;
+        let cmd_name = config.command.clone();
+        let command = build_stdio_command(&config);
+        let transport = TokioChildProcess::new(command.configure(|_| {}))
+            .map_err(|e| McpError::Connect(format!("spawn {cmd_name}: {e}")))?;
 
         let client = ().serve(transport).await.map_err(|e| McpError::Connect(e.to_string()))?;
 
@@ -342,5 +370,45 @@ mod tests {
         let spec = mcp_tool_to_spec(&tool, "srv__echo");
         assert_eq!(spec.name, "srv__echo");
         assert_eq!(spec.description.as_deref(), Some("echo args"));
+    }
+
+    #[test]
+    fn stdio_command_clears_secret_parent_env_and_keeps_explicit_vars() {
+        // SAFETY: unit test checking env isolation with unique test-only keys.
+        unsafe {
+            std::env::set_var("SUPERGLUE_TEST_SECRET_KEY", "do-not-leak");
+        }
+        let cfg = McpStdioConfig {
+            command: "echo".to_string(),
+            args: vec!["hi".to_string()],
+            env: Some(HashMap::from([(
+                "MCP_CUSTOM_TOKEN".to_string(),
+                "explicit-ok".to_string(),
+            )])),
+            label: Some("test".to_string()),
+        };
+        let cmd = build_stdio_command(&cfg);
+        let envs: HashMap<String, Option<String>> = cmd
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+
+        assert!(!envs.contains_key("SUPERGLUE_TEST_SECRET_KEY"));
+        assert_eq!(
+            envs.get("MCP_CUSTOM_TOKEN").and_then(|v| v.as_deref()),
+            Some("explicit-ok")
+        );
+        if std::env::var_os("PATH").is_some() {
+            assert!(envs.contains_key("PATH"));
+        }
+        unsafe {
+            std::env::remove_var("SUPERGLUE_TEST_SECRET_KEY");
+        }
     }
 }

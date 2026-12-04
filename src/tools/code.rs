@@ -1,53 +1,131 @@
-//! Programmatic tool calling — the model writes JavaScript that invokes routed tools.
+//! Programmatic tool calling — the model writes async JavaScript that invokes routed tools.
 
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::future::Future;
+use std::mem;
+use std::pin::Pin;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc as std_mpsc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
+use async_trait::async_trait;
+use boa_engine::builtins::promise::PromiseState;
+use boa_engine::context::time::JsInstant;
+use boa_engine::job::{GenericJob, Job, JobExecutor, NativeAsyncJob, PromiseJob, TimeoutJob};
+use boa_engine::object::ObjectInitializer;
+use boa_engine::object::builtins::JsPromise;
+use boa_engine::property::Attribute;
 use boa_engine::{
     Context, JsError, JsNativeError, JsResult, JsValue, NativeFunction, Source, js_string,
 };
+use futures_util::StreamExt;
+use futures_util::stream::FuturesUnordered;
 use serde_json::{Value, json};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::cancel::CancellationToken;
 
 use super::error::ToolInvokeError;
 use super::registry::ToolRegistry;
 use super::router::{CODE_TOOL_NAME, ROUTER_TOOL_NAME};
+pub use super::types::{
+    CodeLimits, DEFAULT_CODE_TIMEOUT, DEFAULT_MAX_LOG_CHARS, DEFAULT_MAX_LOG_ENTRIES,
+    DEFAULT_MAX_LOOP_ITERATIONS, DEFAULT_MAX_NESTED_CALLS, DEFAULT_MAX_OUTPUT_CHARS,
+    DEFAULT_MAX_RECURSION_DEPTH, DEFAULT_MAX_STACK_SIZE,
+};
 
-pub const DEFAULT_CODE_TIMEOUT: Duration = Duration::from_secs(30);
-pub const DEFAULT_MAX_NESTED_CALLS: u32 = 32;
-pub const DEFAULT_MAX_LOOP_ITERATIONS: u64 = 1_000_000;
 const MAX_SOURCE_CHARS: usize = 64_000;
 
-#[derive(Debug, Clone)]
-pub struct CodeLimits {
-    pub timeout: Duration,
-    pub max_nested_calls: u32,
-    pub max_loop_iterations: u64,
+/// Error returned by a [`CodeToolInvoker`] for a nested `tools.<name>(args)` call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CodeInvokeError {
+    /// Recoverable tool failure — rejects the JS Promise so the script can catch or inspect it.
+    ToolFailed(String),
+    /// Fatal runtime failure (for example a hook abort or cancellation) — aborts the whole script.
+    Fatal(String),
 }
 
-impl Default for CodeLimits {
-    fn default() -> Self {
-        Self {
-            timeout: DEFAULT_CODE_TIMEOUT,
-            max_nested_calls: DEFAULT_MAX_NESTED_CALLS,
-            max_loop_iterations: DEFAULT_MAX_LOOP_ITERATIONS,
+impl std::fmt::Display for CodeInvokeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ToolFailed(msg) | Self::Fatal(msg) => f.write_str(msg),
         }
+    }
+}
+
+/// Host bridge invoked whenever JavaScript calls `tools.<name>(args)`.
+#[async_trait]
+pub trait CodeToolInvoker: Send + Sync {
+    async fn invoke(&self, name: &str, args: Value) -> Result<Value, CodeInvokeError>;
+}
+
+#[async_trait]
+impl CodeToolInvoker for ToolRegistry {
+    async fn invoke(&self, name: &str, args: Value) -> Result<Value, CodeInvokeError> {
+        ToolRegistry::invoke(self, name, args)
+            .await
+            .map_err(|err| CodeInvokeError::ToolFailed(err.to_string()))
     }
 }
 
 struct InvokeReq {
     name: String,
     args: Value,
-    reply: std_mpsc::Sender<Result<Value, String>>,
+    reply: oneshot::Sender<Result<Value, String>>,
 }
 
-/// Run `source` in an isolated JS context. Host function `tools.<name>(args)`
-/// invokes allowlisted registry tools on the Tokio runtime.
+struct LogBuffer {
+    entries: Vec<String>,
+    total_chars: usize,
+    truncated: bool,
+    max_entries: usize,
+    max_chars: usize,
+}
+
+impl LogBuffer {
+    fn new(max_entries: usize, max_chars: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            total_chars: 0,
+            truncated: false,
+            max_entries,
+            max_chars,
+        }
+    }
+
+    fn push(&mut self, line: String) {
+        if self.truncated || self.max_entries == 0 || self.max_chars == 0 {
+            return;
+        }
+        if self.entries.len() >= self.max_entries {
+            self.truncated = true;
+            self.entries.push("[logs truncated]".to_string());
+            return;
+        }
+        let remaining = self.max_chars.saturating_sub(self.total_chars);
+        if remaining == 0 {
+            self.truncated = true;
+            self.entries.push("[logs truncated]".to_string());
+            return;
+        }
+        let line_chars = line.chars().count();
+        if line_chars > remaining {
+            let clipped: String = line.chars().take(remaining).collect();
+            self.total_chars += remaining;
+            self.entries.push(clipped);
+            self.truncated = true;
+            self.entries.push("[logs truncated]".to_string());
+        } else {
+            self.total_chars += line_chars;
+            self.entries.push(line);
+        }
+    }
+}
+
+/// Run `source` in an isolated async JS context. Host function `tools.<name>(args)`
+/// invokes allowlisted registry tools concurrently on the Tokio runtime.
 pub async fn execute_code(
     source: &str,
     allowlist: &HashSet<String>,
@@ -65,6 +143,17 @@ pub async fn execute_code_with_cancel(
     limits: CodeLimits,
     cancel: Option<&CancellationToken>,
 ) -> Result<Value, ToolInvokeError> {
+    execute_code_with_invoker(source, allowlist, registry, limits, cancel).await
+}
+
+/// Run code against a custom [`CodeToolInvoker`] (for example the full hook/policy dispatch pipeline).
+pub async fn execute_code_with_invoker(
+    source: &str,
+    allowlist: &HashSet<String>,
+    invoker: &dyn CodeToolInvoker,
+    limits: CodeLimits,
+    cancel: Option<&CancellationToken>,
+) -> Result<Value, ToolInvokeError> {
     let trimmed = source.trim();
     if trimmed.is_empty() {
         return Err(ToolInvokeError::handler(
@@ -78,22 +167,45 @@ pub async fn execute_code_with_cancel(
             Some("source_too_large".into()),
         ));
     }
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(ToolInvokeError::handler(
+            "code execution cancelled",
+            Some("cancelled".into()),
+        ));
+    }
+
+    let mut allowed_names: Vec<String> = allowlist
+        .iter()
+        .filter(|name| name.as_str() != CODE_TOOL_NAME && name.as_str() != ROUTER_TOOL_NAME)
+        .cloned()
+        .collect();
+    allowed_names.sort();
 
     let (req_tx, mut req_rx) = mpsc::unbounded_channel::<InvokeReq>();
     let (done_tx, done_rx) = oneshot::channel::<Result<Value, String>>();
     let source = trimmed.to_string();
-    let max_calls = limits.max_nested_calls;
-    let max_loop_iterations = limits.max_loop_iterations;
+    let limits_for_thread = limits.clone();
     let stop_worker = Arc::new(AtomicBool::new(false));
     let stop_worker_for_thread = Arc::clone(&stop_worker);
+    let cancel_notify = Arc::new(Notify::new());
+    let cancel_notify_for_thread = Arc::clone(&cancel_notify);
+    let log_buffer = Arc::new(StdMutex::new(LogBuffer::new(
+        limits.max_log_entries,
+        limits.max_log_chars,
+    )));
+    let log_buffer_for_thread = Arc::clone(&log_buffer);
+    let rt_handle = tokio::runtime::Handle::current();
 
     tokio::task::spawn_blocking(move || {
         let result = run_js_blocking(
             &source,
-            max_calls,
-            max_loop_iterations,
+            &allowed_names,
+            &limits_for_thread,
             req_tx,
             stop_worker_for_thread,
+            cancel_notify_for_thread,
+            log_buffer_for_thread,
+            rt_handle,
         );
         let _ = done_tx.send(result);
     });
@@ -107,12 +219,44 @@ pub async fn execute_code_with_cancel(
         }
     };
     tokio::pin!(cancellation);
+
+    type InFlightFuture<'a> = Pin<
+        Box<
+            dyn Future<
+                    Output = (
+                        String,
+                        Result<Value, CodeInvokeError>,
+                        oneshot::Sender<Result<Value, String>>,
+                    ),
+                > + Send
+                + 'a,
+        >,
+    >;
+
     let mut done_rx = done_rx;
+    let mut in_flight: FuturesUnordered<InFlightFuture<'_>> = FuturesUnordered::new();
     let mut calls: Vec<Value> = Vec::new();
+    let mut started_calls: u32 = 0;
 
     loop {
         tokio::select! {
             biased;
+            () = &mut timeout => {
+                stop_worker.store(true, Ordering::Release);
+                cancel_notify.notify_waiters();
+                return Err(ToolInvokeError::handler(
+                    "code execution timed out",
+                    Some("timeout".into()),
+                ));
+            }
+            () = &mut cancellation => {
+                stop_worker.store(true, Ordering::Release);
+                cancel_notify.notify_waiters();
+                return Err(ToolInvokeError::handler(
+                    "code execution cancelled",
+                    Some("cancelled".into()),
+                ));
+            }
             Some(req) = req_rx.recv() => {
                 let InvokeReq { name, args, reply } = req;
                 if stop_worker.load(Ordering::Acquire) {
@@ -126,54 +270,49 @@ pub async fn execute_code_with_cancel(
                     )));
                     continue;
                 }
-                let result = tokio::select! {
-                    result = registry.invoke(&name, args) => result,
-                    () = &mut timeout => {
-                        stop_worker.store(true, Ordering::Release);
-                        return Err(ToolInvokeError::handler(
-                            "code execution timed out",
-                            Some("timeout".into()),
-                        ));
-                    }
-                    () = &mut cancellation => {
-                        stop_worker.store(true, Ordering::Release);
-                        return Err(ToolInvokeError::handler(
-                            "code execution cancelled",
-                            Some("cancelled".into()),
-                        ));
-                    }
-                };
+                if started_calls >= limits.max_nested_calls {
+                    let _ = reply.send(Err(format!(
+                        "exceeded max nested tool calls ({})",
+                        limits.max_nested_calls
+                    )));
+                    continue;
+                }
+                started_calls += 1;
+                in_flight.push(Box::pin(async move {
+                    let res = invoker.invoke(&name, args).await;
+                    (name, res, reply)
+                }));
+            }
+            Some((name, result, reply)) = in_flight.next(), if !in_flight.is_empty() => {
                 match result {
                     Ok(value) => {
                         calls.push(json!({"tool": name, "ok": true}));
                         let _ = reply.send(Ok(value));
                     }
-                    Err(err) => {
+                    Err(CodeInvokeError::ToolFailed(message)) => {
                         calls.push(json!({
                             "tool": name,
                             "ok": false,
-                            "error": err.to_string()
+                            "error": message,
                         }));
-                        let _ = reply.send(Err(err.to_string()));
+                        let _ = reply.send(Err(message));
+                    }
+                    Err(CodeInvokeError::Fatal(message)) => {
+                        stop_worker.store(true, Ordering::Release);
+                        cancel_notify.notify_waiters();
+                        return Err(ToolInvokeError::handler(
+                            message,
+                            Some("fatal".into()),
+                        ));
                     }
                 }
             }
             result = &mut done_rx => {
-                return finish_code(result, calls);
-            }
-            () = &mut timeout => {
-                stop_worker.store(true, Ordering::Release);
-                return Err(ToolInvokeError::handler(
-                    "code execution timed out",
-                    Some("timeout".into()),
-                ));
-            }
-            () = &mut cancellation => {
-                stop_worker.store(true, Ordering::Release);
-                return Err(ToolInvokeError::handler(
-                    "code execution cancelled",
-                    Some("cancelled".into()),
-                ));
+                let logs = log_buffer
+                    .lock()
+                    .map(|guard| guard.entries.clone())
+                    .unwrap_or_default();
+                return finish_code(result, calls, logs, limits.max_output_chars);
             }
         }
     }
@@ -189,44 +328,300 @@ fn tool_allowed(allowlist: &HashSet<String>, name: &str) -> bool {
 fn finish_code(
     result: Result<Result<Value, String>, oneshot::error::RecvError>,
     calls: Vec<Value>,
+    logs: Vec<String>,
+    max_output_chars: usize,
 ) -> Result<Value, ToolInvokeError> {
-    match result {
-        Ok(Ok(value)) => Ok(json!({
-            "ok": true,
-            "result": value,
-            "calls": calls,
-        })),
-        Ok(Err(message)) => Ok(json!({
+    let mut payload = match result {
+        Ok(Ok(value)) => {
+            if max_output_chars > 0 {
+                let serialized_chars = serde_json::to_string(&value)
+                    .map(|s| s.chars().count())
+                    .unwrap_or(0);
+                if serialized_chars > max_output_chars {
+                    json!({
+                        "ok": false,
+                        "error": format!(
+                            "code result exceeds max_output_chars ({max_output_chars}); filter or aggregate data in JavaScript before returning"
+                        ),
+                        "calls": calls,
+                    })
+                } else {
+                    json!({
+                        "ok": true,
+                        "result": value,
+                        "calls": calls,
+                    })
+                }
+            } else {
+                json!({
+                    "ok": true,
+                    "result": value,
+                    "calls": calls,
+                })
+            }
+        }
+        Ok(Err(message)) => json!({
             "ok": false,
             "error": message,
             "calls": calls,
-        })),
-        Err(_) => Err(ToolInvokeError::handler(
-            "code execution worker ended unexpectedly",
-            Some("worker".into()),
-        )),
+        }),
+        Err(_) => {
+            return Err(ToolInvokeError::handler(
+                "code execution worker ended unexpectedly",
+                Some("worker".into()),
+            ));
+        }
+    };
+    if !logs.is_empty()
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("logs".to_string(), Value::from(logs));
+    }
+    Ok(payload)
+}
+
+struct CodeJobExecutor {
+    promise_jobs: RefCell<VecDeque<PromiseJob>>,
+    async_jobs: RefCell<VecDeque<NativeAsyncJob>>,
+    timeout_jobs: RefCell<BTreeMap<JsInstant, TimeoutJob>>,
+    generic_jobs: RefCell<VecDeque<GenericJob>>,
+    root_promise: RefCell<Option<JsPromise>>,
+    stop_worker: Arc<AtomicBool>,
+    cancel_notify: Arc<Notify>,
+    rt_handle: tokio::runtime::Handle,
+}
+
+impl CodeJobExecutor {
+    fn new(
+        stop_worker: Arc<AtomicBool>,
+        cancel_notify: Arc<Notify>,
+        rt_handle: tokio::runtime::Handle,
+    ) -> Self {
+        Self {
+            promise_jobs: RefCell::new(VecDeque::new()),
+            async_jobs: RefCell::new(VecDeque::new()),
+            timeout_jobs: RefCell::new(BTreeMap::new()),
+            generic_jobs: RefCell::new(VecDeque::new()),
+            root_promise: RefCell::new(None),
+            stop_worker,
+            cancel_notify,
+            rt_handle,
+        }
+    }
+
+    fn set_root_promise(&self, promise: JsPromise) {
+        *self.root_promise.borrow_mut() = Some(promise);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.promise_jobs.borrow().is_empty()
+            && self.async_jobs.borrow().is_empty()
+            && self.timeout_jobs.borrow().is_empty()
+            && self.generic_jobs.borrow().is_empty()
+    }
+
+    fn root_settled(&self) -> bool {
+        self.root_promise
+            .borrow()
+            .as_ref()
+            .is_some_and(|p| !matches!(p.state(), PromiseState::Pending))
+    }
+
+    fn clear(&self) {
+        self.promise_jobs.borrow_mut().clear();
+        self.async_jobs.borrow_mut().clear();
+        self.timeout_jobs.borrow_mut().clear();
+        self.generic_jobs.borrow_mut().clear();
     }
 }
 
+impl JobExecutor for CodeJobExecutor {
+    fn enqueue_job(self: Rc<Self>, job: Job, context: &mut Context) {
+        match job {
+            Job::PromiseJob(p) => self.promise_jobs.borrow_mut().push_back(p),
+            Job::AsyncJob(a) => self.async_jobs.borrow_mut().push_back(a),
+            Job::TimeoutJob(t) => {
+                let now = context.clock().now();
+                self.timeout_jobs.borrow_mut().insert(now + t.timeout(), t);
+            }
+            Job::GenericJob(g) => self.generic_jobs.borrow_mut().push_back(g),
+            _ => tracing::debug!("ignoring unknown Boa job variant"),
+        }
+    }
+
+    fn run_jobs(self: Rc<Self>, context: &mut Context) -> JsResult<()> {
+        let rt_handle = self.rt_handle.clone();
+        rt_handle.block_on(self.run_jobs_async(&RefCell::new(context)))
+    }
+
+    async fn run_jobs_async(self: Rc<Self>, context: &RefCell<&mut Context>) -> JsResult<()>
+    where
+        Self: Sized,
+    {
+        let mut group = FuturesUnordered::new();
+
+        loop {
+            if self.stop_worker.load(Ordering::Acquire) {
+                self.clear();
+                return Err(JsNativeError::error()
+                    .with_message("code execution cancelled")
+                    .into());
+            }
+
+            for job in mem::take(&mut *self.async_jobs.borrow_mut()) {
+                group.push(job.call(context));
+            }
+
+            loop {
+                let promise_jobs = mem::take(&mut *self.promise_jobs.borrow_mut());
+                let generic_jobs = mem::take(&mut *self.generic_jobs.borrow_mut());
+                if promise_jobs.is_empty() && generic_jobs.is_empty() {
+                    break;
+                }
+                for job in promise_jobs {
+                    if let Err(err) = job.call(&mut context.borrow_mut()) {
+                        self.clear();
+                        return Err(err);
+                    }
+                }
+                for job in generic_jobs {
+                    if let Err(err) = job.call(&mut context.borrow_mut()) {
+                        self.clear();
+                        return Err(err);
+                    }
+                }
+                if self.stop_worker.load(Ordering::Acquire) {
+                    self.clear();
+                    return Err(JsNativeError::error()
+                        .with_message("code execution cancelled")
+                        .into());
+                }
+            }
+
+            if self.root_settled() {
+                self.clear();
+                return Ok(());
+            }
+
+            if !self.async_jobs.borrow().is_empty() {
+                continue;
+            }
+
+            let due_timeouts = {
+                let now = context.borrow().clock().now();
+                let mut timeouts = self.timeout_jobs.borrow_mut();
+                let mut due = Vec::new();
+                while let Some(first_key) = timeouts.first_key_value().map(|(k, _)| *k) {
+                    if first_key <= now {
+                        if let Some((_, job)) = timeouts.pop_first() {
+                            due.push(job);
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                due
+            };
+            if !due_timeouts.is_empty() {
+                for job in due_timeouts {
+                    if !job.is_cancelled()
+                        && let Err(err) = job.call(&mut context.borrow_mut())
+                    {
+                        self.clear();
+                        return Err(err);
+                    }
+                }
+                continue;
+            }
+
+            if group.is_empty() && self.timeout_jobs.borrow().is_empty() {
+                break;
+            }
+
+            context.borrow_mut().clear_kept_objects();
+
+            let cancelled = self.cancel_notify.notified();
+            tokio::pin!(cancelled);
+
+            if !group.is_empty() {
+                tokio::select! {
+                    biased;
+                    () = &mut cancelled => {
+                        self.clear();
+                        return Err(JsNativeError::error()
+                            .with_message("code execution cancelled")
+                            .into());
+                    }
+                    item = group.next() => {
+                        if let Some(Err(err)) = item {
+                            self.clear();
+                            return Err(err);
+                        }
+                    }
+                }
+            } else {
+                let next_deadline = self.timeout_jobs.borrow().keys().next().copied();
+                if let Some(deadline) = next_deadline {
+                    let now = context.borrow().clock().now();
+                    let wait_ns = deadline
+                        .nanos_since_epoch()
+                        .saturating_sub(now.nanos_since_epoch())
+                        .min(u128::from(u64::MAX)) as u64;
+                    tokio::select! {
+                    biased;
+                    () = &mut cancelled => {
+                        self.clear();
+                        return Err(JsNativeError::error()
+                            .with_message("code execution cancelled")
+                            .into());
+                    }
+                    () = tokio::time::sleep(Duration::from_nanos(wait_ns)) => {}
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_js_blocking(
     source: &str,
-    max_calls: u32,
-    max_loop_iterations: u64,
+    allowed_names: &[String],
+    limits: &CodeLimits,
     req_tx: mpsc::UnboundedSender<InvokeReq>,
     stop_worker: Arc<AtomicBool>,
+    cancel_notify: Arc<Notify>,
+    log_buffer: Arc<StdMutex<LogBuffer>>,
+    rt_handle: tokio::runtime::Handle,
 ) -> Result<Value, String> {
-    let mut context = Context::default();
-    context
-        .runtime_limits_mut()
-        .set_loop_iteration_limit(max_loop_iterations);
+    let executor = Rc::new(CodeJobExecutor::new(
+        Arc::clone(&stop_worker),
+        Arc::clone(&cancel_notify),
+        rt_handle,
+    ));
+    let mut context = Context::builder()
+        .job_executor(executor.clone())
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    {
+        let rt_limits = context.runtime_limits_mut();
+        rt_limits.set_loop_iteration_limit(limits.max_loop_iterations);
+        rt_limits.set_recursion_limit(limits.max_recursion_depth);
+        rt_limits.set_stack_size_limit(limits.max_stack_size);
+    }
+
     let call_count = Arc::new(AtomicU32::new(0));
     let req_tx = Arc::new(req_tx);
     let call_count_host = Arc::clone(&call_count);
     let req_tx_host = Arc::clone(&req_tx);
     let stop_worker_host = Arc::clone(&stop_worker);
+    let max_calls = limits.max_nested_calls;
 
-    // Safety: the closure only holds `Arc`s (no JS values). It does not outlive
-    // this `Context`.
+    // SAFETY: the closure only captures `Arc` handles (no Boa GC values) and
+    // is owned by this `Context` for its lifetime.
     let invoke = unsafe {
         NativeFunction::from_closure(move |_this, args, context| -> JsResult<JsValue> {
             invoke_from_js(
@@ -243,24 +638,153 @@ fn run_js_blocking(
         .register_global_callable(js_string!("__invoke"), 2, invoke)
         .map_err(|e| e.to_string())?;
 
+    let allowed_for_list = Arc::new(allowed_names.to_vec());
+    // SAFETY: the closure captures only an `Arc<Vec<String>>` (no Boa GC values).
+    let list_tools = unsafe {
+        NativeFunction::from_closure(move |_this, _args, context| -> JsResult<JsValue> {
+            let arr = json!(allowed_for_list.as_ref());
+            json_to_js(&arr, context)
+        })
+    };
+    context
+        .register_global_callable(js_string!("__listTools"), 0, list_tools)
+        .map_err(|e| e.to_string())?;
+
+    register_console(&mut context, log_buffer).map_err(|e| e.to_string())?;
+
     let wrapped = format!(
-        "(function() {{\n\
-           const tools = new Proxy({{}}, {{\n\
+        "(async function() {{\n\
+           const __allowed = __listTools();\n\
+           const __allowedSet = new Set(__allowed);\n\
+           const __call = (name, args) => __invoke(String(name), args === undefined ? {{}} : args);\n\
+           const __reserved = new Set(['then', 'catch', 'finally', 'toJSON', 'valueOf', 'toString']);\n\
+           const tools = new Proxy(Object.create(null), {{\n\
              get(_target, prop) {{\n\
-               if (prop === 'call') {{\n\
-                 return (name, args) => __invoke(String(name), args ?? {{}});\n\
+               if (typeof prop === 'symbol' || __reserved.has(prop)) {{\n\
+                 return undefined;\n\
                }}\n\
-               return (args) => __invoke(String(prop), args ?? {{}});\n\
+               if (prop === 'call') {{\n\
+                 return (name, args) => __call(name, args);\n\
+               }}\n\
+               if (prop === 'list') {{\n\
+                 return () => [...__allowed];\n\
+               }}\n\
+               return (args) => __call(prop, args);\n\
+             }},\n\
+             has(_target, prop) {{\n\
+               return typeof prop === 'string' && (__allowedSet.has(prop) || prop === 'call' || prop === 'list');\n\
+             }},\n\
+             ownKeys() {{\n\
+               return [...__allowed];\n\
+             }},\n\
+             getOwnPropertyDescriptor(_target, prop) {{\n\
+               if (typeof prop === 'string' && __allowedSet.has(prop)) {{\n\
+                 return {{ configurable: true, enumerable: true, writable: false, value: (args) => __call(prop, args) }};\n\
+               }}\n\
+               return undefined;\n\
              }}\n\
            }});\n\
            {source}\n\
          }})()"
     );
 
-    let value = context
+    let eval_value = context
         .eval(Source::from_bytes(wrapped.as_bytes()))
         .map_err(|e| e.to_string())?;
-    js_to_json(&value, &mut context)
+    let promise = eval_value
+        .as_object()
+        .and_then(|obj| JsPromise::from_object(obj).ok())
+        .ok_or_else(|| "script wrapper did not evaluate to a Promise".to_string())?;
+    executor.set_root_promise(promise.clone());
+
+    loop {
+        if stop_worker.load(Ordering::Acquire) {
+            return Err("code execution cancelled".to_string());
+        }
+        match promise.state() {
+            PromiseState::Pending => {
+                if executor.is_empty() {
+                    return Err("script returned a promise that never resolved".to_string());
+                }
+                context.run_jobs().map_err(|e| e.to_string())?;
+            }
+            PromiseState::Fulfilled(value) => return js_to_json(&value, &mut context),
+            PromiseState::Rejected(reason) => return Err(JsError::from_opaque(reason).to_string()),
+        }
+    }
+}
+
+fn register_console(context: &mut Context, log_buffer: Arc<StdMutex<LogBuffer>>) -> JsResult<()> {
+    let make_log_fn =
+        |level: Option<&'static str>, buf: Arc<StdMutex<LogBuffer>>| -> NativeFunction {
+            // SAFETY: closure captures only `Option<&'static str>` and `Arc<StdMutex<LogBuffer>>`
+            // (no Boa GC values).
+            unsafe {
+                NativeFunction::from_closure(move |_this, args, ctx| -> JsResult<JsValue> {
+                    let mut parts = Vec::with_capacity(args.len());
+                    for arg in args {
+                        parts.push(format_js_arg(arg, ctx));
+                    }
+                    let text = parts.join(" ");
+                    let line = match level {
+                        Some(prefix) => format!("[{prefix}] {text}"),
+                        None => text,
+                    };
+                    if let Ok(mut guard) = buf.lock() {
+                        guard.push(line);
+                    }
+                    Ok(JsValue::undefined())
+                })
+            }
+        };
+
+    let console_obj = {
+        let mut init = ObjectInitializer::new(context);
+        init.function(
+            make_log_fn(None, Arc::clone(&log_buffer)),
+            js_string!("log"),
+            0,
+        );
+        init.function(
+            make_log_fn(None, Arc::clone(&log_buffer)),
+            js_string!("info"),
+            0,
+        );
+        init.function(
+            make_log_fn(Some("warn"), Arc::clone(&log_buffer)),
+            js_string!("warn"),
+            0,
+        );
+        init.function(
+            make_log_fn(Some("error"), log_buffer),
+            js_string!("error"),
+            0,
+        );
+        init.build()
+    };
+    context.register_global_property(js_string!("console"), console_obj, Attribute::all())?;
+    Ok(())
+}
+
+fn format_js_arg(value: &JsValue, context: &mut Context) -> String {
+    if let Some(s) = value.as_string() {
+        return s.to_std_string_escaped();
+    }
+    if value.is_undefined() {
+        return "undefined".to_string();
+    }
+    if value.is_null() {
+        return "null".to_string();
+    }
+    if let Ok(Some(json_val)) = value.to_json(context)
+        && let Ok(text) = serde_json::to_string(&json_val)
+    {
+        return text;
+    }
+    value
+        .to_string(context)
+        .map(|s| s.to_std_string_escaped())
+        .unwrap_or_else(|_| "[unprintable]".to_string())
 }
 
 fn invoke_from_js(
@@ -283,50 +807,65 @@ fn invoke_from_js(
         .to_string(context)?
         .to_std_string_escaped();
     if name == CODE_TOOL_NAME || name == ROUTER_TOOL_NAME {
-        return Err(JsNativeError::typ()
-            .with_message(format!("tool `{name}` cannot be called from code"))
-            .into());
+        return Ok(JsPromise::reject(
+            JsNativeError::typ().with_message(format!("tool `{name}` cannot be called from code")),
+            context,
+        )
+        .into());
     }
     let prev = call_count.fetch_add(1, Ordering::SeqCst);
     if prev >= max_calls {
-        return Err(JsNativeError::range()
-            .with_message(format!("exceeded max nested tool calls ({max_calls})"))
-            .into());
+        return Ok(JsPromise::reject(
+            JsNativeError::range()
+                .with_message(format!("exceeded max nested tool calls ({max_calls})")),
+            context,
+        )
+        .into());
     }
     let args_json = match args.get(1) {
-        Some(value) if !value.is_undefined() && !value.is_null() => js_to_json(value, context)
-            .map_err(|e| JsError::from(JsNativeError::typ().with_message(e)))?,
+        Some(value) if !value.is_undefined() && !value.is_null() => {
+            match js_to_json(value, context) {
+                Ok(v) => v,
+                Err(e) => {
+                    return Ok(
+                        JsPromise::reject(JsNativeError::typ().with_message(e), context).into(),
+                    );
+                }
+            }
+        }
         _ => json!({}),
     };
 
-    let (reply_tx, reply_rx) = std_mpsc::channel();
-    req_tx
+    let (reply_tx, reply_rx) = oneshot::channel();
+    if req_tx
         .send(InvokeReq {
             name,
             args: args_json,
             reply: reply_tx,
         })
-        .map_err(|_| JsNativeError::error().with_message("code runtime closed"))?;
-    loop {
-        match reply_rx.recv_timeout(Duration::from_millis(10)) {
-            Ok(Ok(value)) => return json_to_js(&value, context),
-            Ok(Err(message)) => {
-                return Err(JsNativeError::error().with_message(message).into());
-            }
-            Err(std_mpsc::RecvTimeoutError::Timeout) => {
-                if stop_worker.load(Ordering::Acquire) {
-                    return Err(JsNativeError::error()
-                        .with_message("code execution cancelled")
-                        .into());
-                }
-            }
-            Err(std_mpsc::RecvTimeoutError::Disconnected) => {
-                return Err(JsNativeError::error()
-                    .with_message("tool invoke cancelled")
-                    .into());
-            }
-        }
+        .is_err()
+    {
+        return Ok(JsPromise::reject(
+            JsNativeError::error().with_message("code runtime closed"),
+            context,
+        )
+        .into());
     }
+
+    let promise = JsPromise::from_async_fn(
+        async move |context| match reply_rx.await {
+            Ok(Ok(value)) => {
+                let mut ctx = context.borrow_mut();
+                json_to_js(&value, &mut ctx)
+            }
+            Ok(Err(message)) => Err(JsNativeError::error().with_message(message).into()),
+            Err(_) => Err(JsNativeError::error()
+                .with_message("code execution cancelled")
+                .into()),
+        },
+        context,
+    );
+    Ok(promise.into())
 }
 
 fn js_to_json(value: &JsValue, context: &mut Context) -> Result<Value, String> {
@@ -390,6 +929,22 @@ mod tests {
         }
     }
 
+    struct SlowTool {
+        delay: Duration,
+    }
+
+    #[async_trait]
+    impl Tool for SlowTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec::new("slow", json!({"type": "object"}))
+        }
+
+        async fn call(&self, arguments: Value) -> Result<Value, ToolInvokeError> {
+            tokio::time::sleep(self.delay).await;
+            Ok(arguments)
+        }
+    }
+
     fn allow(names: &[&str]) -> HashSet<String> {
         names.iter().map(|s| (*s).to_string()).collect()
     }
@@ -403,8 +958,8 @@ mod tests {
             .unwrap();
         let out = execute_code(
             r#"
-              const a = tools.add({a: 2, b: 3});
-              const b = tools.call("add", {a: a.sum, b: 4});
+              const a = await tools.add({a: 2, b: 3});
+              const b = await tools.call("add", {a: a.sum, b: 4});
               return { total: b.sum };
             "#,
             &allow(&["add"]),
@@ -419,10 +974,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn promise_all_runs_nested_tools_concurrently() {
+        let registry = ToolRegistry::new();
+        registry
+            .register(Arc::new(SlowTool {
+                delay: Duration::from_millis(80),
+            }))
+            .await
+            .unwrap();
+        let start = std::time::Instant::now();
+        let out = execute_code(
+            r#"
+              const [a, b, c] = await Promise.all([
+                tools.slow({id: 1}),
+                tools.slow({id: 2}),
+                tools.slow({id: 3}),
+              ]);
+              return [a.id, b.id, c.id];
+            "#,
+            &allow(&["slow"]),
+            &registry,
+            CodeLimits::default(),
+        )
+        .await
+        .unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(out["ok"], true);
+        assert_eq!(out["result"], json!([1, 2, 3]));
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "expected concurrent Promise.all (<200ms), got {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn unknown_tool_is_an_error_result() {
         let registry = ToolRegistry::new();
         let out = execute_code(
-            r#"return tools.missing({});"#,
+            r#"return await tools.missing({});"#,
             &allow(&["add"]),
             &registry,
             CodeLimits::default(),
@@ -442,7 +1031,7 @@ mod tests {
     async fn cannot_call_code_or_router_from_script() {
         let registry = ToolRegistry::new();
         let out = execute_code(
-            r#"return tools.code({source: "return 1"});"#,
+            r#"return await tools.code({source: "return 1"});"#,
             &allow(&[CODE_TOOL_NAME]),
             &registry,
             CodeLimits::default(),
@@ -504,5 +1093,109 @@ mod tests {
         .unwrap_err();
 
         assert!(err.to_string().contains("cancelled"));
+    }
+
+    #[tokio::test]
+    async fn console_logs_are_captured_and_capped() {
+        let registry = ToolRegistry::new();
+        let limits = CodeLimits {
+            max_log_entries: 3,
+            max_log_chars: 100,
+            ..CodeLimits::default()
+        };
+        let out = execute_code(
+            r#"
+              console.log("first", {a: 1});
+              console.warn("second");
+              console.error("third");
+              console.info("fourth");
+              return 42;
+            "#,
+            &allow(&[]),
+            &registry,
+            limits,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["ok"], true);
+        assert_eq!(out["result"], 42);
+        let logs = out["logs"].as_array().unwrap();
+        assert_eq!(logs[0], "first {\"a\":1}");
+        assert_eq!(logs[1], "[warn] second");
+        assert_eq!(logs[2], "[error] third");
+        assert_eq!(logs[3], "[logs truncated]");
+    }
+
+    #[tokio::test]
+    async fn tools_proxy_supports_introspection_and_avoids_thenable_trap() {
+        let registry = ToolRegistry::new();
+        let out = execute_code(
+            r#"
+              const keys = Object.keys(tools);
+              const listed = tools.list();
+              const hasAdd = 'add' in tools;
+              const thenProp = tools.then;
+              const resolved = await Promise.resolve(tools);
+              return { keys, listed, hasAdd, hasThen: thenProp !== undefined, isTools: resolved === tools };
+            "#,
+            &allow(&["zeta", "add", CODE_TOOL_NAME, ROUTER_TOOL_NAME]),
+            &registry,
+            CodeLimits::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["ok"], true);
+        assert_eq!(out["result"]["keys"], json!(["add", "zeta"]));
+        assert_eq!(out["result"]["listed"], json!(["add", "zeta"]));
+        assert_eq!(out["result"]["hasAdd"], true);
+        assert_eq!(out["result"]["hasThen"], false);
+        assert_eq!(out["result"]["isTools"], true);
+    }
+
+    #[tokio::test]
+    async fn recursion_limit_and_max_output_chars_are_enforced() {
+        let registry = ToolRegistry::new();
+        let out = execute_code(
+            "function f(n) { return f(n + 1); } return f(0);",
+            &allow(&[]),
+            &registry,
+            CodeLimits {
+                max_recursion_depth: 16,
+                ..CodeLimits::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["ok"], false);
+        assert!(out["error"].as_str().unwrap().contains("recursive"));
+
+        let out = execute_code(
+            "return 'x'.repeat(200);",
+            &allow(&[]),
+            &registry,
+            CodeLimits {
+                max_output_chars: 50,
+                ..CodeLimits::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["ok"], false);
+        assert!(out["error"].as_str().unwrap().contains("max_output_chars"));
+    }
+
+    #[tokio::test]
+    async fn dangling_promise_does_not_hang() {
+        let registry = ToolRegistry::new();
+        let out = execute_code(
+            "await new Promise(() => {}); return 1;",
+            &allow(&[]),
+            &registry,
+            CodeLimits::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["ok"], false);
+        assert!(out["error"].as_str().unwrap().contains("never resolved"));
     }
 }

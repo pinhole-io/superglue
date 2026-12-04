@@ -7,8 +7,6 @@ use crate::hooks::{HookContext, HookStage};
 use crate::http::{Error as HttpError, HttpClient};
 use crate::openai::{ChatMessage, MessageContent, ToolCall};
 use crate::proto;
-#[cfg(feature = "code")]
-use crate::tools::{CodeLimits, source_from_arguments};
 
 use super::error::*;
 use super::options::*;

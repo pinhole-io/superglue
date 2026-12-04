@@ -2773,3 +2773,59 @@ async fn profile_route_serves_the_step_and_ignores_the_key_allowlist() {
         .unwrap();
     assert_eq!(denied.status(), StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn failed_auth_rate_limits_and_admin_ui_sets_security_headers() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = router(test_state(MASTER_KEY, &dir.path().join("gw.db")));
+
+    for _ in 0..10 {
+        let resp = app
+            .clone()
+            .oneshot(auth_request("GET", "/v1/models", "sgw-invalid-key", None))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    let throttled = app
+        .clone()
+        .oneshot(auth_request("GET", "/v1/models", "sgw-invalid-key", None))
+        .await
+        .unwrap();
+    assert_eq!(throttled.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    let valid = app
+        .clone()
+        .oneshot(auth_request("GET", "/v1/models", MASTER_KEY, None))
+        .await
+        .unwrap();
+    assert_eq!(valid.status(), StatusCode::OK);
+
+    let admin_resp = app
+        .oneshot(
+            axum::http::Request::builder()
+                .method("GET")
+                .uri("/admin")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    if admin_resp.status() == StatusCode::OK {
+        let headers = admin_resp.headers();
+        assert!(headers.contains_key(axum::http::header::CONTENT_SECURITY_POLICY));
+        assert_eq!(
+            headers
+                .get(axum::http::header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            headers
+                .get(axum::http::header::X_FRAME_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("DENY")
+        );
+    }
+}

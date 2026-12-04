@@ -30,7 +30,7 @@ description = "Superglue library and CLI"
 
 [features]
 # Enables the tonic gRPC server in `src/grpc/`.
-grpc = ["dep:tonic", "dep:tonic-prost", "dep:tokio-stream"]
+grpc = ["dep:tonic", "dep:tonic-prost", "dep:tokio-stream", "dep:subtle"]
 # Enables the Prometheus metrics exporter.
 prometheus = ["dep:metrics-exporter-prometheus"]
 # Enables the OTLP span exporter via tracing-opentelemetry.
@@ -99,8 +99,8 @@ tower = { version = "0.5", optional = true }
 tower-http = { version = "0.7", optional = true, features = ["trace"] }
 rusqlite = { version = "0.40", optional = true, features = ["bundled"] }
 subtle = { version = "2", optional = true }
-aws-config = { version = "1", optional = true, default-features = false, features = ["behavior-version-latest", "rustls"] }
-aws-sdk-s3 = { version = "1", optional = true, default-features = false, features = ["rustls"] }
+aws-config = { version = "1", optional = true, default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio"] }
+aws-sdk-s3 = { version = "1", optional = true, default-features = false, features = ["default-https-client", "http-1x", "rt-tokio"] }
 aws-smithy-async = { version = "1", optional = true, features = ["rt-tokio"] }
 flate2 = { version = "1", optional = true }
 tokio-tungstenite = { version = "0.30.0", features = ["connect", "rustls-tls-webpki-roots"], optional = true }

@@ -9,8 +9,6 @@ use crate::hooks::HookError;
 use crate::http::{Error as HttpError, HttpClient};
 use crate::openai::ChatMessage;
 use crate::tools::ToolInvokeError;
-#[cfg(feature = "code")]
-use crate::tools::{CodeLimits, source_from_arguments};
 
 use super::options::*;
 

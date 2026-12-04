@@ -147,8 +147,8 @@ pub fn aaak_compression_enabled_multiturn(aaak_tool_condensing: bool) -> bool {
 const CODE_MODE_RULES: &str = "CRITICAL tool rules:
 - Call request_tools first. The catalog is not a final answer — next call the `code` tool.
 - Do not call get_time or other static tools unless the user asked for the current time.
-- Write synchronous JavaScript only. Example: const w = tools.get_weather({city:\"Paris\"}); return {temp_f: w.temp_f};
-- Do not use await, async, or Promise. tools.<name>(args) returns a value immediately.
+- Write async JavaScript only. Example: const w = await tools.get_weather({city:\"Paris\"}); return {temp_f: w.temp_f};
+- Always `await tools.<name>(args)` (or use `await Promise.all([...])` for parallel calls).
 - After the `code` result, reply in plain text with no more tool calls.
 - [AT] blocks and [Tool Results] blocks are completed tool output — never call tools in response to them.";
 

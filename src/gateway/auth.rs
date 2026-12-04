@@ -1,15 +1,60 @@
 //! Authentication helpers for master and virtual API keys.
 
 use std::collections::HashMap;
+use std::net::IpAddr;
+use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
+use governor::{DefaultKeyedRateLimiter, Quota, RateLimiter};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 use crate::gateway::db::{ApiKeyRecord, Database};
 use crate::gateway::error::{GatewayError, GatewayResult};
+
+const AUTH_FAILURES_PER_MINUTE: u32 = 20;
+const AUTH_FAILURE_BURST: u32 = 10;
+const AUTH_LIMITER_RETAIN_THRESHOLD: usize = 4096;
+
+/// Per-source-IP limiter for failed gateway authentication attempts.
+#[derive(Clone)]
+pub(crate) struct AuthFailureLimiter {
+    inner: Arc<DefaultKeyedRateLimiter<IpAddr>>,
+}
+
+impl Default for AuthFailureLimiter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AuthFailureLimiter {
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        let quota = Quota::per_minute(
+            NonZeroU32::new(AUTH_FAILURES_PER_MINUTE).expect("non-zero auth rate limit"),
+        )
+        .allow_burst(NonZeroU32::new(AUTH_FAILURE_BURST).expect("non-zero auth burst"));
+        Self {
+            inner: Arc::new(RateLimiter::keyed(quota)),
+        }
+    }
+
+    /// Consume one failure token for `ip`; returns `429` once exhausted.
+    pub(crate) fn record_failure(&self, ip: IpAddr) -> GatewayResult<()> {
+        if self.inner.len() > AUTH_LIMITER_RETAIN_THRESHOLD {
+            self.inner.retain_recent();
+        }
+        if self.inner.check_key(&ip).is_err() {
+            return Err(GatewayError::rate_limited(
+                "too many failed authentication attempts",
+            ));
+        }
+        Ok(())
+    }
+}
 
 /// Cached virtual-key auth. Keyed by SHA-256 of the raw key.
 #[derive(Clone, Default)]
@@ -311,5 +356,19 @@ mod tests {
         cache.insert(hash, sample_context(), None).unwrap();
         cache.invalidate_all().unwrap();
         assert!(cache.get(&hash).unwrap().is_none());
+    }
+
+    #[test]
+    fn auth_failure_limiter_throttles_after_burst_per_ip() {
+        let limiter = AuthFailureLimiter::new();
+        let ip_a: IpAddr = "203.0.113.10".parse().unwrap();
+        let ip_b: IpAddr = "203.0.113.11".parse().unwrap();
+
+        for _ in 0..AUTH_FAILURE_BURST {
+            assert!(limiter.record_failure(ip_a).is_ok());
+        }
+        let blocked = limiter.record_failure(ip_a).expect_err("should rate-limit");
+        assert!(blocked.to_string().contains("too many failed"));
+        assert!(limiter.record_failure(ip_b).is_ok());
     }
 }

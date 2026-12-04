@@ -158,7 +158,7 @@ fn weather_code_call_response() -> Value {
                     "type": "function",
                     "function": {
                         "name": CODE_TOOL_NAME,
-                        "arguments": "{\"source\":\"const w = tools.get_weather({city:\\\"Paris\\\"}); return {temp: w.temp_f};\"}"
+                        "arguments": "{\"source\":\"const w = await tools.get_weather({city:\\\"Paris\\\"}); return {temp: w.temp_f};\"}"
                     }
                 }]
             },

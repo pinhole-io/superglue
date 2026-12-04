@@ -211,7 +211,7 @@ fn final_text_response() -> Value {
 fn code_tool_call_response(tools: &[&str]) -> Value {
     let mut source = String::new();
     for name in tools {
-        source.push_str(&format!("const {name} = tools.{name}({{}});\n"));
+        source.push_str(&format!("const {name} = await tools.{name}({{}});\n"));
     }
     source.push_str("return {\n");
     source

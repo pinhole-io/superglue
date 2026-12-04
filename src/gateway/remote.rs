@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use reqwest::Client;
+use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
@@ -15,7 +16,7 @@ use crate::gateway::error::{GatewayError, GatewayResult};
 /// Admin API client for a running gateway server.
 pub struct RemoteClient {
     base_url: String,
-    master_key: String,
+    master_key: SecretString,
     http: Client,
 }
 
@@ -84,13 +85,13 @@ impl RemoteClient {
             .map_err(|e| GatewayError::Internal(format!("HTTP client: {e}")))?;
         Ok(Self {
             base_url,
-            master_key: master_key.to_string(),
+            master_key: SecretString::from(master_key.to_string()),
             http,
         })
     }
 
     fn auth_header(&self) -> String {
-        format!("Bearer {}", self.master_key)
+        format!("Bearer {}", self.master_key.expose_secret())
     }
 
     async fn get_json<T: DeserializeOwned>(&self, path: &str) -> GatewayResult<T> {

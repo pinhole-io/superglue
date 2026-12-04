@@ -59,7 +59,8 @@ pub fn install_recorder() -> Result<PrometheusHandle, metrics_exporter_prometheu
 /// Install a metrics recorder.
 ///
 /// - With the `prometheus` feature: installs a standalone scrape endpoint on
-///   `0.0.0.0:9090/metrics` (see [`install_recorder`] for embedder-owned routes).
+///   `127.0.0.1:9090/metrics` (see [`install_recorder`] for embedder-owned routes,
+///   or [`init_metrics_with_addr`] for an explicit bind address).
 /// - Without: installs a no-op recorder so metric macros are harmless.
 ///
 /// Call once at startup, before any metric macros run.
@@ -68,9 +69,19 @@ pub fn install_recorder() -> Result<PrometheusHandle, metrics_exporter_prometheu
 ///
 /// Panics if the recorder has already been installed (call once per process).
 pub fn init_metrics() {
+    init_metrics_with_addr(std::net::SocketAddr::from(([127, 0, 0, 1], 9090)));
+}
+
+/// Install a metrics recorder with an explicit Prometheus HTTP listener address.
+///
+/// # Panics
+///
+/// Panics if the recorder or HTTP listener cannot be installed.
+pub fn init_metrics_with_addr(_addr: std::net::SocketAddr) {
     #[cfg(feature = "prometheus")]
     {
         metrics_exporter_prometheus::PrometheusBuilder::new()
+            .with_http_listener(_addr)
             .install()
             .expect("failed to install Prometheus metrics recorder");
     }
