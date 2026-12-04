@@ -1,4 +1,4 @@
-//! Admin API for browsing captured LLM traffic (spool + S3 gzip NDJSON).
+//! Admin API for browsing captured LLM traffic (spool + S3 gzip NDJSON / `.sgc1` envelopes).
 
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -10,6 +10,7 @@ use base64::Engine;
 use chrono::{DateTime, Duration, Timelike, Utc};
 use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
 
 use crate::gateway::GatewayState;
 use crate::gateway::auth::Auth;
@@ -17,6 +18,7 @@ use crate::gateway::error::{GatewayError, GatewayResult};
 use crate::gateway::routes::json_ok;
 
 use super::CaptureRuntime;
+use super::envelope::open_envelope;
 use super::record::{CaptureApi, CaptureRecord, CaptureUsage};
 
 const DEFAULT_LIST_LIMIT: u32 = 50;
@@ -44,6 +46,8 @@ pub struct CaptureConfigSummary {
     pub exclude_users: Vec<String>,
     pub aws_region: Option<String>,
     pub s3_endpoint: Option<String>,
+    pub envelope_encrypted: bool,
+    pub s3_kms_encrypted: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -155,6 +159,16 @@ impl CaptureFile {
             Self::S3 { key, .. } => key.clone(),
         }
     }
+
+    fn is_encrypted(&self) -> bool {
+        match self {
+            Self::Spool { path, .. } => path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".ndjson.gz.sgc1")),
+            Self::S3 { key, .. } => key.ends_with(".ndjson.gz.sgc1"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -169,6 +183,11 @@ struct RecordFilters<'a> {
     model: Option<&'a str>,
     from: DateTime<Utc>,
     to: DateTime<Utc>,
+}
+
+enum ReadCaptureError {
+    Unreadable,
+    Fatal(String),
 }
 
 impl CaptureRuntime {
@@ -187,6 +206,8 @@ impl CaptureRuntime {
                 exclude_users: self.config.exclude_users.iter().cloned().collect(),
                 aws_region: self.config.aws_region.clone(),
                 s3_endpoint: self.config.s3_endpoint.clone(),
+                envelope_encrypted: self.config.encryption_public_key.is_some(),
+                s3_kms_encrypted: self.config.s3_kms_key_id.is_some(),
             }),
             stats: Some(CaptureStats {
                 dropped_records: self.sink.dropped_count(),
@@ -262,7 +283,7 @@ pub async fn get_capture_record(
         .map_err(GatewayError::Internal)?;
     detail
         .ok_or_else(|| GatewayError::not_found(format!("capture record {request_id} not found")))
-        .map(|record| json_ok(record))
+        .map(json_ok)
 }
 
 async fn find_record_detail(
@@ -275,7 +296,8 @@ async fn find_record_detail(
     for file in &files {
         let lines = match read_capture_file_lines(&runtime.s3, &runtime.config, file).await {
             Ok(lines) => lines,
-            Err(_) => continue,
+            Err(ReadCaptureError::Unreadable) => continue,
+            Err(ReadCaptureError::Fatal(err)) => return Err(err),
         };
         for line in lines {
             let record: CaptureRecord =
@@ -421,7 +443,7 @@ async fn list_s3_capture_files(
             };
             for obj in resp.contents() {
                 let Some(key) = obj.key() else { continue };
-                if !key.ends_with(".ndjson.gz") {
+                if !is_capture_object_name(key) {
                     continue;
                 }
                 let modified = obj
@@ -447,10 +469,14 @@ async fn list_s3_capture_files(
     files
 }
 
+fn is_capture_object_name(name: &str) -> bool {
+    name.ends_with(".ndjson.gz") || name.ends_with(".ndjson.gz.sgc1")
+}
+
 fn is_spool_file(path: &Path) -> bool {
     path.file_name()
         .and_then(|n| n.to_str())
-        .is_some_and(|n| n.ends_with(".ndjson.gz"))
+        .is_some_and(is_capture_object_name)
 }
 
 fn encode_cursor_part(raw: &str) -> String {
@@ -522,7 +548,8 @@ async fn scan_records(
         let file = &files[file_index];
         let lines = match read_capture_file_lines(s3, config, file).await {
             Ok(lines) => lines,
-            Err(_) => continue,
+            Err(ReadCaptureError::Unreadable) => continue,
+            Err(ReadCaptureError::Fatal(err)) => return Err(err),
         };
         let line_count = lines.len();
         let skip = if file_index == start.file_index {
@@ -583,15 +610,15 @@ fn record_matches(record: &CaptureRecord, filters: &RecordFilters<'_>) -> bool {
     if !record_in_time_range(record, filters.from, filters.to) {
         return false;
     }
-    if let Some(user_id) = filters.user_id {
-        if record.user_id != user_id {
-            return false;
-        }
+    if let Some(user_id) = filters.user_id
+        && record.user_id != user_id
+    {
+        return false;
     }
-    if let Some(request_id) = filters.request_id {
-        if record.request_id != request_id {
-            return false;
-        }
+    if let Some(request_id) = filters.request_id
+        && record.request_id != request_id
+    {
+        return false;
     }
     if let Some(model) = filters.model {
         let haystack = format!(
@@ -620,11 +647,17 @@ async fn read_capture_file_lines(
     s3: &S3Client,
     config: &super::CaptureConfig,
     file: &CaptureFile,
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<String>, ReadCaptureError> {
+    if file.is_encrypted() && config.decryption_private_key.is_none() {
+        return Err(ReadCaptureError::Fatal(
+            "encrypted capture archive requires SUPERGLUE_CAPTURE_PRIVATE_KEY".into(),
+        ));
+    }
+
     let bytes = match file {
         CaptureFile::Spool { path, .. } => tokio::fs::read(path)
             .await
-            .map_err(|e| format!("read spool file {}: {e}", path.display()))?,
+            .map_err(|_| ReadCaptureError::Unreadable)?,
         CaptureFile::S3 { key, .. } => {
             let resp = s3
                 .get_object()
@@ -632,17 +665,31 @@ async fn read_capture_file_lines(
                 .key(key)
                 .send()
                 .await
-                .map_err(|e| format!("get s3 object {key}: {e}"))?;
+                .map_err(|_| ReadCaptureError::Unreadable)?;
             let data = resp
                 .body
                 .collect()
                 .await
-                .map_err(|e| format!("read s3 body {key}: {e}"))?
+                .map_err(|_| ReadCaptureError::Unreadable)?
                 .into_bytes();
             data.to_vec()
         }
     };
-    decode_gzip_lines(&bytes)
+
+    if file.is_encrypted() {
+        let private_key = config.decryption_private_key.as_ref().ok_or_else(|| {
+            ReadCaptureError::Fatal(
+                "encrypted capture archive requires SUPERGLUE_CAPTURE_PRIVATE_KEY".into(),
+            )
+        })?;
+        let mut decrypted = open_envelope(private_key, &bytes)
+            .map_err(|e| ReadCaptureError::Fatal(format!("decrypt capture archive: {e}")))?;
+        let lines = decode_gzip_lines(&decrypted);
+        decrypted.zeroize();
+        lines.map_err(ReadCaptureError::Fatal)
+    } else {
+        decode_gzip_lines(&bytes).map_err(|_| ReadCaptureError::Unreadable)
+    }
 }
 
 fn decode_gzip_lines(bytes: &[u8]) -> Result<Vec<String>, String> {
@@ -661,6 +708,7 @@ fn decode_gzip_lines(bytes: &[u8]) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gateway::capture::envelope::{CaptureKeyPair, seal_envelope};
     use crate::gateway::capture::record::CAPTURE_SCHEMA;
     use serde_json::json;
     use std::collections::HashSet;
@@ -702,6 +750,16 @@ mod tests {
         encoder.finish().unwrap();
     }
 
+    fn gzip_records(records: &[CaptureRecord]) -> Vec<u8> {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        for record in records {
+            let mut line = serde_json::to_vec(record).unwrap();
+            line.push(b'\n');
+            encoder.write_all(&line).unwrap();
+        }
+        encoder.finish().unwrap()
+    }
+
     #[tokio::test]
     async fn list_records_from_spool_with_filters() {
         let dir = tempfile::tempdir().unwrap();
@@ -726,6 +784,9 @@ mod tests {
             exclude_users: HashSet::new(),
             aws_region: None,
             s3_endpoint: Some("http://127.0.0.1:9".into()),
+            encryption_public_key: None,
+            decryption_private_key: None,
+            s3_kms_key_id: None,
         };
         let s3 = super::super::uploader::build_s3_client(&config)
             .await
@@ -761,8 +822,8 @@ mod tests {
                 user_id: Some("alice".into()),
                 request_id: None,
                 model: None,
-                from: None,
-                to: None,
+                from: Some("2026-08-06T00:00:00Z".into()),
+                to: Some("2026-08-06T23:59:59Z".into()),
                 limit: 10,
                 cursor: None,
             })
@@ -770,5 +831,87 @@ mod tests {
             .unwrap();
         assert_eq!(alice.records.len(), 1);
         assert_eq!(alice.records[0].request_id, "req-1");
+    }
+
+    #[tokio::test]
+    async fn encrypted_spool_requires_private_key_and_decrypts_when_present() {
+        let kp = CaptureKeyPair::generate().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let spool_dir = dir.path().join("spool");
+        std::fs::create_dir_all(&spool_dir).unwrap();
+
+        let gz = gzip_records(&[sample_record("req-enc-1", "alice", "2026-08-06T12:00:00Z")]);
+        let sealed = seal_envelope(&kp.public_key, &gz).unwrap();
+        std::fs::write(spool_dir.join("gateway-test-1.ndjson.gz.sgc1"), sealed).unwrap();
+
+        let base_cfg = super::super::CaptureConfig {
+            s3_bucket: "unused".into(),
+            s3_prefix: "gateway-capture".into(),
+            spool_dir: spool_dir.clone(),
+            rotate_bytes: 1024,
+            rotate_secs: 60,
+            max_response_bytes: 1024,
+            exclude_users: HashSet::new(),
+            aws_region: None,
+            s3_endpoint: Some("http://127.0.0.1:9".into()),
+            encryption_public_key: Some(kp.public_key.clone()),
+            decryption_private_key: None,
+            s3_kms_key_id: None,
+        };
+        let s3 = super::super::uploader::build_s3_client(&base_cfg)
+            .await
+            .expect("s3 client");
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        let runtime_no_key = CaptureRuntime {
+            sink: std::sync::Arc::new(super::super::CaptureSink {
+                tx: tx.clone(),
+                dropped: std::sync::atomic::AtomicU64::new(0),
+                exclude_users: HashSet::new(),
+                max_response_bytes: 1024,
+            }),
+            config: base_cfg.clone(),
+            s3: s3.clone(),
+        };
+
+        let err = runtime_no_key
+            .list_records(CaptureRecordsQuery {
+                user_id: None,
+                request_id: None,
+                model: None,
+                from: Some("2026-08-06T00:00:00Z".into()),
+                to: Some("2026-08-06T23:59:59Z".into()),
+                limit: 10,
+                cursor: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("SUPERGLUE_CAPTURE_PRIVATE_KEY"));
+
+        let mut cfg_with_key = base_cfg;
+        cfg_with_key.decryption_private_key = Some(kp.private_key);
+        let runtime_with_key = CaptureRuntime {
+            sink: std::sync::Arc::new(super::super::CaptureSink {
+                tx,
+                dropped: std::sync::atomic::AtomicU64::new(0),
+                exclude_users: HashSet::new(),
+                max_response_bytes: 1024,
+            }),
+            config: cfg_with_key,
+            s3,
+        };
+        let list = runtime_with_key
+            .list_records(CaptureRecordsQuery {
+                user_id: None,
+                request_id: None,
+                model: None,
+                from: Some("2026-08-06T00:00:00Z".into()),
+                to: Some("2026-08-06T23:59:59Z".into()),
+                limit: 10,
+                cursor: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(list.records.len(), 1);
+        assert_eq!(list.records[0].request_id, "req-enc-1");
     }
 }

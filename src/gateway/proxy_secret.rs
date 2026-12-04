@@ -1,16 +1,32 @@
 //! Seal a proxy upstream API key with the gateway master key.
 //!
-//! The cipher key is SHA-256 of the master key. The nonce is random and stored
-//! beside the ciphertext. Callers must not log the plaintext or the header.
+//! Version 2 (`SGK2`) derives the AEAD key with HKDF-SHA256 using domain-separated
+//! salt and info, binds the provider `slug` as AEAD associated data, and prefixes
+//! the ciphertext with `SGK2`. Legacy v1 blobs (raw SHA-256, no AAD) remain
+//! readable for existing databases. Callers must not log plaintext or keys.
 
-use chacha20poly1305::aead::{Aead, AeadCore, KeyInit, OsRng};
+use aws_lc_rs::hkdf::{HKDF_SHA256, KeyType, Salt};
+use chacha20poly1305::aead::{Aead, AeadCore, KeyInit, OsRng, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use secrecy::SecretString;
 use sha2::{Digest, Sha256};
+use zeroize::Zeroize;
 
 use crate::gateway::error::{GatewayError, GatewayResult};
 
 const NONCE_LEN: usize = 12;
+const V2_MAGIC: &[u8; 4] = b"SGK2";
+const V2_HKDF_SALT: &[u8] = b"superglue-gateway-proxy-secret";
+const V2_HKDF_INFO: &[u8] = b"proxy-api-key-v2";
+const V2_AAD_PREFIX: &[u8] = b"sgw:proxy:v2:";
+
+struct KeyLen(usize);
+
+impl KeyType for KeyLen {
+    fn len(&self) -> usize {
+        self.0
+    }
+}
 
 /// Ciphertext and the nonce required to open it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,21 +35,42 @@ pub struct SealedKey {
     pub ciphertext: Vec<u8>,
 }
 
-/// Encrypt `plaintext` for storage. An empty master key or empty secret is rejected.
-pub fn seal_api_key(master_key: &str, plaintext: &str) -> GatewayResult<SealedKey> {
+/// Encrypt `plaintext` for storage, bound to `slug` via AEAD associated data.
+///
+/// An empty master key, empty slug, or empty secret is rejected.
+pub fn seal_api_key(master_key: &str, slug: &str, plaintext: &str) -> GatewayResult<SealedKey> {
     if master_key.is_empty() {
         return Err(GatewayError::bad_request(
             "master key is required to store a proxy API key",
         ));
     }
+    if slug.is_empty() {
+        return Err(GatewayError::bad_request(
+            "provider slug is required to store a proxy API key",
+        ));
+    }
     if plaintext.is_empty() {
         return Err(GatewayError::bad_request("proxy API key is empty"));
     }
-    let cipher = cipher(master_key);
+    let mut key_bytes = derive_v2_key(master_key)?;
+    let cipher = ChaCha20Poly1305::new(Key::from_slice(&key_bytes));
+    key_bytes.zeroize();
+
     let nonce = ChaCha20Poly1305::generate_nonce(&mut OsRng);
-    let ciphertext = cipher
-        .encrypt(&nonce, plaintext.as_bytes())
+    let aad = v2_aad(slug);
+    let body = cipher
+        .encrypt(
+            &nonce,
+            Payload {
+                msg: plaintext.as_bytes(),
+                aad: &aad,
+            },
+        )
         .map_err(|_| GatewayError::Internal("failed to encrypt proxy API key".into()))?;
+
+    let mut ciphertext = Vec::with_capacity(V2_MAGIC.len() + body.len());
+    ciphertext.extend_from_slice(V2_MAGIC);
+    ciphertext.extend_from_slice(&body);
     Ok(SealedKey {
         nonce: nonce.to_vec(),
         ciphertext,
@@ -43,6 +80,7 @@ pub fn seal_api_key(master_key: &str, plaintext: &str) -> GatewayResult<SealedKe
 /// Decrypt a stored proxy API key. The error text does not include the secret.
 pub fn open_api_key(
     master_key: &str,
+    slug: &str,
     nonce: &[u8],
     ciphertext: &[u8],
 ) -> GatewayResult<SecretString> {
@@ -56,13 +94,43 @@ pub fn open_api_key(
             "proxy API key nonce is invalid".into(),
         ));
     }
-    let cipher = cipher(master_key);
     let nonce = Nonce::from_slice(nonce);
-    let plain = cipher
-        .decrypt(nonce, ciphertext)
-        .map_err(|_| GatewayError::Internal("failed to decrypt proxy API key".into()))?;
-    let text = String::from_utf8(plain)
-        .map_err(|_| GatewayError::Internal("proxy API key is not valid text".into()))?;
+
+    let plain = if let Some(body) = ciphertext.strip_prefix(V2_MAGIC) {
+        if slug.is_empty() {
+            return Err(GatewayError::Internal(
+                "provider slug is required to read a proxy API key".into(),
+            ));
+        }
+        let mut key_bytes = derive_v2_key(master_key)?;
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(&key_bytes));
+        key_bytes.zeroize();
+
+        let aad = v2_aad(slug);
+        cipher
+            .decrypt(
+                nonce,
+                Payload {
+                    msg: body,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| GatewayError::Internal("failed to decrypt proxy API key".into()))?
+    } else {
+        let mut key_bytes: [u8; 32] = Sha256::digest(master_key.as_bytes()).into();
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(&key_bytes));
+        key_bytes.zeroize();
+
+        cipher
+            .decrypt(nonce, ciphertext)
+            .map_err(|_| GatewayError::Internal("failed to decrypt proxy API key".into()))?
+    };
+
+    let text = String::from_utf8(plain).map_err(|err| {
+        let mut bytes = err.into_bytes();
+        bytes.zeroize();
+        GatewayError::Internal("proxy API key is not valid text".into())
+    })?;
     Ok(SecretString::from(text))
 }
 
@@ -76,10 +144,23 @@ pub fn key_suffix(secret: &str) -> String {
     }
 }
 
-fn cipher(master_key: &str) -> ChaCha20Poly1305 {
-    let digest = Sha256::digest(master_key.as_bytes());
-    let key = Key::from_slice(digest.as_slice());
-    ChaCha20Poly1305::new(key)
+fn derive_v2_key(master_key: &str) -> GatewayResult<[u8; 32]> {
+    let salt = Salt::new(HKDF_SHA256, V2_HKDF_SALT);
+    let prk = salt.extract(master_key.as_bytes());
+    let okm = prk
+        .expand(&[V2_HKDF_INFO], KeyLen(32))
+        .map_err(|_| GatewayError::Internal("failed to derive proxy encryption key".into()))?;
+    let mut key = [0u8; 32];
+    okm.fill(&mut key)
+        .map_err(|_| GatewayError::Internal("failed to expand proxy encryption key".into()))?;
+    Ok(key)
+}
+
+fn v2_aad(slug: &str) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(V2_AAD_PREFIX.len() + slug.len());
+    aad.extend_from_slice(V2_AAD_PREFIX);
+    aad.extend_from_slice(slug.as_bytes());
+    aad
 }
 
 #[cfg(test)]
@@ -89,17 +170,54 @@ mod tests {
 
     #[test]
     fn seal_round_trip_hides_the_plaintext() {
-        let sealed = seal_api_key("master-secret", "sk-proxy-token").unwrap();
+        let sealed = seal_api_key("master-secret", "local-vllm", "sk-proxy-token").unwrap();
+        assert!(sealed.ciphertext.starts_with(V2_MAGIC));
         assert!(!sealed.ciphertext.windows(4).any(|w| w == b"sk-p"));
-        let opened = open_api_key("master-secret", &sealed.nonce, &sealed.ciphertext).unwrap();
+        let opened = open_api_key(
+            "master-secret",
+            "local-vllm",
+            &sealed.nonce,
+            &sealed.ciphertext,
+        )
+        .unwrap();
         assert_eq!(opened.expose_secret(), "sk-proxy-token");
     }
 
     #[test]
     fn wrong_master_key_does_not_open() {
-        let sealed = seal_api_key("master-secret", "sk-proxy-token").unwrap();
-        let err = open_api_key("other-secret", &sealed.nonce, &sealed.ciphertext).unwrap_err();
+        let sealed = seal_api_key("master-secret", "local-vllm", "sk-proxy-token").unwrap();
+        let err = open_api_key(
+            "other-secret",
+            "local-vllm",
+            &sealed.nonce,
+            &sealed.ciphertext,
+        )
+        .unwrap_err();
         assert!(!err.to_string().contains("sk-proxy"));
+    }
+
+    #[test]
+    fn cross_slug_relocation_fails_decryption() {
+        let sealed = seal_api_key("master-secret", "trusted-upstream", "sk-proxy-token").unwrap();
+        let err = open_api_key(
+            "master-secret",
+            "evil-upstream",
+            &sealed.nonce,
+            &sealed.ciphertext,
+        )
+        .unwrap_err();
+        assert!(!err.to_string().contains("sk-proxy"));
+    }
+
+    #[test]
+    fn legacy_v1_ciphertext_still_opens() {
+        let digest = Sha256::digest(b"master-secret");
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(digest.as_slice()));
+        let nonce = ChaCha20Poly1305::generate_nonce(&mut OsRng);
+        let legacy_ct = cipher.encrypt(&nonce, b"sk-legacy-token".as_ref()).unwrap();
+
+        let opened = open_api_key("master-secret", "any-slug", &nonce, &legacy_ct).unwrap();
+        assert_eq!(opened.expose_secret(), "sk-legacy-token");
     }
 
     #[test]

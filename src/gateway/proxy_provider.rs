@@ -128,7 +128,7 @@ pub fn create_proxy_provider(
     let slug = normalize_slug(&input.slug)?;
     let base_url = normalize_base_url(&input.base_url)?;
     let label = normalize_label(input.label.as_deref(), &slug)?;
-    let (sealed, key_suffix) = seal_optional(master_key, input.api_key.as_deref())?;
+    let (sealed, key_suffix) = seal_optional(master_key, &slug, input.api_key.as_deref())?;
     db.insert_proxy_provider(NewProxyProvider {
         slug,
         label,
@@ -167,7 +167,7 @@ pub fn update_proxy_provider(
             row.api_key_ciphertext = None;
             row.key_suffix = None;
         } else {
-            let (sealed, suffix) = seal_optional(master_key, Some(api_key))?;
+            let (sealed, suffix) = seal_optional(master_key, &slug, Some(api_key))?;
             let sealed = sealed
                 .ok_or_else(|| GatewayError::Internal("proxy API key seal missing".into()))?;
             row.api_key_nonce = Some(sealed.nonce);
@@ -278,7 +278,7 @@ fn open_stored_key(
 ) -> GatewayResult<Option<SecretString>> {
     match (&row.api_key_nonce, &row.api_key_ciphertext) {
         (Some(nonce), Some(ciphertext)) => Ok(Some(proxy_secret::open_api_key(
-            master_key, nonce, ciphertext,
+            master_key, &row.slug, nonce, ciphertext,
         )?)),
         (None, None) => Ok(None),
         _ => Err(GatewayError::Internal(
@@ -289,13 +289,14 @@ fn open_stored_key(
 
 fn seal_optional(
     master_key: &str,
+    slug: &str,
     api_key: Option<&str>,
 ) -> GatewayResult<(Option<SealedKey>, Option<String>)> {
     let Some(api_key) = api_key.map(str::trim).filter(|key| !key.is_empty()) else {
         return Ok((None, None));
     };
     let suffix = proxy_secret::key_suffix(api_key);
-    let sealed = proxy_secret::seal_api_key(master_key, api_key)?;
+    let sealed = proxy_secret::seal_api_key(master_key, slug, api_key)?;
     Ok((Some(sealed), Some(suffix)))
 }
 

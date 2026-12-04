@@ -650,7 +650,7 @@ async fn proxy_status_count(
         base_url: row.base_url.clone(),
         api_key: match (&row.api_key_nonce, &row.api_key_ciphertext) {
             (Some(nonce), Some(ciphertext)) => Some(crate::gateway::proxy_secret::open_api_key(
-                master_key, nonce, ciphertext,
+                master_key, &row.slug, nonce, ciphertext,
             )?),
             (None, None) => None,
             _ => {

@@ -423,3 +423,32 @@ pub async fn serve(
         .serve(addr)
         .await
 }
+
+/// Start the tonic gRPC server on `addr` with server-side TLS (`aws-lc-rs`).
+///
+/// # Errors
+///
+/// Returns a `tonic::transport::Error` if the TLS configuration is invalid or
+/// if the server fails to bind or run.
+pub async fn serve_tls(
+    addr: &str,
+    cert_pem: &[u8],
+    key_pem: &[u8],
+    http: Arc<HttpClient>,
+    tools: Arc<ToolRegistry>,
+    hooks: Arc<HookRegistry>,
+    guardrails: Arc<GuardrailRegistry>,
+) -> Result<(), tonic::transport::Error> {
+    let addr = addr.parse().expect("invalid gRPC listen address");
+    let svc = SuperglueGrpcService::new(http, tools, hooks, guardrails);
+    let identity = tonic::transport::Identity::from_pem(cert_pem, key_pem);
+    let tls = tonic::transport::ServerTlsConfig::new().identity(identity);
+
+    tracing::info!(%addr, "superglue gRPC TLS server starting");
+
+    tonic::transport::Server::builder()
+        .tls_config(tls)?
+        .add_service(SuperglueServiceServer::new(svc))
+        .serve(addr)
+        .await
+}

@@ -20,13 +20,20 @@ mod routes;
 pub use routes::router;
 
 pub use cli::{DbArgs, GatewayCommand, OutputFormat};
-pub use config::GatewayConfig;
+pub use config::{GatewayConfig, TlsConfig};
 pub use error::GatewayError;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
-use tracing::info;
+use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
+use tokio_rustls::TlsAcceptor;
+use tokio_rustls::server::TlsStream;
+use tracing::{debug, info, warn};
 
 use crate::gateway::auth::{AuthCache, hash_key};
 use crate::gateway::catalog_cache::ModelCatalogCache;
@@ -123,13 +130,127 @@ pub async fn serve(config: GatewayConfig) -> Result<(), GatewayError> {
 
     info!(%addr, "superglue gateway server starting");
 
-    let listener = tokio::net::TcpListener::bind(addr)
+    let listener = TcpListener::bind(addr)
         .await
         .map_err(|e| GatewayError::Internal(format!("failed to bind: {e}")))?;
-    axum::serve(listener, app)
-        .await
-        .map_err(|e| GatewayError::Internal(format!("server error: {e}")))?;
+
+    if let Some(tls) = &state.config.tls {
+        let server_config = build_tls_server_config(tls)?;
+        let tls_listener = TlsListener::new(listener, TlsAcceptor::from(server_config));
+        info!(%addr, "superglue gateway TLS server starting");
+        axum::serve(tls_listener, app)
+            .await
+            .map_err(|e| GatewayError::Internal(format!("server error: {e}")))?;
+    } else {
+        if !addr.ip().is_loopback() {
+            warn!(
+                %addr,
+                "gateway listening on non-loopback address without TLS; configure --tls-cert and --tls-key"
+            );
+        }
+        axum::serve(listener, app)
+            .await
+            .map_err(|e| GatewayError::Internal(format!("server error: {e}")))?;
+    }
     Ok(())
+}
+
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const TLS_ACCEPT_QUEUE: usize = 64;
+
+struct TlsListener {
+    local_addr: SocketAddr,
+    rx: mpsc::Receiver<(TlsStream<TcpStream>, SocketAddr)>,
+}
+
+impl TlsListener {
+    fn new(tcp: TcpListener, acceptor: TlsAcceptor) -> Self {
+        let local_addr = tcp
+            .local_addr()
+            .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
+        let (tx, rx) = mpsc::channel(TLS_ACCEPT_QUEUE);
+        tokio::spawn(async move {
+            loop {
+                match tcp.accept().await {
+                    Ok((stream, peer_addr)) => {
+                        let acceptor = acceptor.clone();
+                        let tx = tx.clone();
+                        tokio::spawn(async move {
+                            match tokio::time::timeout(
+                                TLS_HANDSHAKE_TIMEOUT,
+                                acceptor.accept(stream),
+                            )
+                            .await
+                            {
+                                Ok(Ok(tls_stream)) => {
+                                    let _ = tx.send((tls_stream, peer_addr)).await;
+                                }
+                                Ok(Err(err)) => {
+                                    debug!(%peer_addr, %err, "gateway TLS handshake failed");
+                                }
+                                Err(_) => {
+                                    debug!(%peer_addr, "gateway TLS handshake timed out");
+                                }
+                            }
+                        });
+                    }
+                    Err(err) => {
+                        warn!(%err, "gateway TCP accept error");
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                }
+            }
+        });
+        Self { local_addr, rx }
+    }
+}
+
+impl axum::serve::Listener for TlsListener {
+    type Io = TlsStream<TcpStream>;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        match self.rx.recv().await {
+            Some(conn) => conn,
+            None => std::future::pending().await,
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        Ok(self.local_addr)
+    }
+}
+
+pub(crate) fn build_tls_server_config(
+    tls: &TlsConfig,
+) -> Result<Arc<rustls::ServerConfig>, GatewayError> {
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(&tls.cert_path)
+        .map_err(|e| {
+            GatewayError::Internal(format!("open TLS cert {}: {e}", tls.cert_path.display()))
+        })?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| {
+            GatewayError::Internal(format!("parse TLS cert {}: {e}", tls.cert_path.display()))
+        })?;
+    if certs.is_empty() {
+        return Err(GatewayError::Internal(format!(
+            "no certificates found in {}",
+            tls.cert_path.display()
+        )));
+    }
+    let key = PrivateKeyDer::from_pem_file(&tls.key_path).map_err(|e| {
+        GatewayError::Internal(format!("load TLS key {}: {e}", tls.key_path.display()))
+    })?;
+
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| GatewayError::Internal(format!("TLS protocol config: {e}")))?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| GatewayError::Internal(format!("TLS cert/key pair invalid: {e}")))?;
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(Arc::new(config))
 }
 
 fn spawn_catalog_refresh(state: Arc<GatewayState>) {
@@ -220,4 +341,43 @@ pub async fn test_state_with_openai_and_capture(
         GatewayState::with_credentials(config, credentials).expect("test gateway state");
     state.init_capture().await.expect("init capture");
     Arc::new(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn tls_config_requires_both_cert_and_key() {
+        assert_eq!(TlsConfig::from_parts(None, None).unwrap(), None);
+        assert!(TlsConfig::from_parts(Some(PathBuf::from("cert.pem")), None).is_err());
+        assert!(TlsConfig::from_parts(None, Some(PathBuf::from("key.pem"))).is_err());
+        let paired = TlsConfig::from_parts(
+            Some(PathBuf::from("cert.pem")),
+            Some(PathBuf::from("key.pem")),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(paired.cert_path, PathBuf::from("cert.pem"));
+        assert_eq!(paired.key_path, PathBuf::from("key.pem"));
+    }
+
+    #[test]
+    fn build_tls_server_config_rejects_missing_or_empty_pem() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = TlsConfig {
+            cert_path: dir.path().join("missing.pem"),
+            key_path: dir.path().join("missing.key"),
+        };
+        assert!(build_tls_server_config(&missing).is_err());
+
+        let empty_cert = dir.path().join("empty.pem");
+        std::fs::write(&empty_cert, b"").unwrap();
+        let empty = TlsConfig {
+            cert_path: empty_cert.clone(),
+            key_path: empty_cert,
+        };
+        assert!(build_tls_server_config(&empty).is_err());
+    }
 }

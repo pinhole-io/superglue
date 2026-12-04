@@ -98,9 +98,9 @@ pub(crate) async fn connect_bearer(
             .parse()
             .map_err(|error| VoiceError::Protocol(format!("invalid user agent header: {error}")))?,
     );
-    // Harn also uses reqwest with aws-lc-rs. Explicitly selecting ring here
-    // prevents rustls from panicking when both providers are linked.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // Install aws-lc-rs so hybrid post-quantum key exchange (X25519MLKEM768)
+    // stays active even when other dependencies also pull in ring.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let (socket, _) = connect_async(request).await.map_err(|error| {
         VoiceError::Protocol(format!(
             "realtime WebSocket connection failed: {error} ({url})"
@@ -124,4 +124,24 @@ pub(crate) fn tool_definitions(tools: &[crate::tools::ToolSpec]) -> Value {
             })
             .collect(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn default_provider_prefers_x25519_mlkem768() {
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        let first_group = provider
+            .kx_groups
+            .first()
+            .expect("aws-lc-rs must configure key exchange groups");
+        assert_eq!(first_group.name(), rustls::NamedGroup::X25519MLKEM768);
+        let _ = provider.install_default();
+        let active = rustls::crypto::CryptoProvider::get_default()
+            .expect("default rustls crypto provider should be installed");
+        assert_eq!(
+            active.kx_groups.first().map(|group| group.name()),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
+    }
 }

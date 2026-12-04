@@ -95,6 +95,14 @@ pub enum GatewayCommand {
         #[arg(long, env = "GATEWAY_MASTER_KEY")]
         master_key: String,
 
+        /// PEM certificate chain file for inbound HTTPS (requires --tls-key).
+        #[arg(long, env = "SUPERGLUE_TLS_CERT")]
+        tls_cert: Option<PathBuf>,
+
+        /// PEM private key file for inbound HTTPS (requires --tls-cert).
+        #[arg(long, env = "SUPERGLUE_TLS_KEY")]
+        tls_key: Option<PathBuf>,
+
         /// S3 bucket for optional LLM traffic capture (requires `capture` feature).
         #[cfg(feature = "capture")]
         #[arg(long, env = "SUPERGLUE_CAPTURE_S3_BUCKET")]
@@ -139,6 +147,22 @@ pub enum GatewayCommand {
     Proxy {
         #[command(subcommand)]
         command: ProxyCommand,
+    },
+    /// Manage LLM traffic capture encryption keys (requires `capture` feature).
+    #[cfg(feature = "capture")]
+    Capture {
+        #[command(subcommand)]
+        command: CaptureCommand,
+    },
+}
+
+#[cfg(feature = "capture")]
+#[derive(Subcommand, Clone, Debug)]
+pub enum CaptureCommand {
+    /// Generate a hybrid ML-KEM-768 + X25519 capture keypair (`SGPK1` / `SGSK1`).
+    Keygen {
+        #[arg(long, value_enum, default_value_t = OutputFormat::Pretty)]
+        output: OutputFormat,
     },
 }
 
@@ -422,24 +446,29 @@ pub async fn execute(db_args: &DbArgs, command: GatewayCommand) -> Result<(), Ga
         GatewayCommand::Serve {
             addr,
             master_key,
+            tls_cert,
+            tls_key,
             #[cfg(feature = "capture")]
             capture_s3_bucket,
             #[cfg(feature = "capture")]
             capture_s3_prefix,
         } => {
+            let tls = crate::gateway::config::TlsConfig::from_parts(tls_cert, tls_key)?;
             #[cfg(feature = "capture")]
             {
                 let mut config = GatewayConfig::new(addr, db_args.db.clone(), master_key);
+                config.tls = tls;
                 config.capture = crate::gateway::capture::CaptureConfig::from_serve_args(
                     &db_args.db,
                     capture_s3_bucket,
                     capture_s3_prefix,
-                );
-                return serve(config).await;
+                )?;
+                serve(config).await
             }
             #[cfg(not(feature = "capture"))]
             {
-                let config = GatewayConfig::new(addr, db_args.db.clone(), master_key);
+                let mut config = GatewayConfig::new(addr, db_args.db.clone(), master_key);
+                config.tls = tls;
                 serve(config).await
             }
         }
@@ -491,6 +520,36 @@ pub async fn execute(db_args: &DbArgs, command: GatewayCommand) -> Result<(), Ga
             } else {
                 run_proxy(db_args, command)
             }
+        }
+        #[cfg(feature = "capture")]
+        GatewayCommand::Capture { command } => run_capture(command),
+    }
+}
+
+#[cfg(feature = "capture")]
+fn run_capture(command: CaptureCommand) -> GatewayResult<()> {
+    use secrecy::ExposeSecret;
+
+    match command {
+        CaptureCommand::Keygen { output } => {
+            let kp = crate::gateway::capture::CaptureKeyPair::generate()
+                .map_err(|e| GatewayError::Internal(format!("capture keygen failed: {e}")))?;
+            let public_key = kp.public_key.encode();
+            let private_key = kp.private_key.encode();
+            #[derive(Serialize)]
+            struct KeygenOutput<'a> {
+                public_key: &'a str,
+                private_key: &'a str,
+            }
+            let payload = KeygenOutput {
+                public_key: &public_key,
+                private_key: private_key.expose_secret(),
+            };
+            print_value(&payload, output, |out| {
+                println!("SUPERGLUE_CAPTURE_PUBLIC_KEY={}", out.public_key);
+                println!("SUPERGLUE_CAPTURE_PRIVATE_KEY={}", out.private_key);
+            });
+            Ok(())
         }
     }
 }

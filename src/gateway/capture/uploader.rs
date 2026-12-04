@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use aws_sdk_s3::Client as S3Client;
 use aws_sdk_s3::primitives::ByteStream;
+use aws_sdk_s3::types::ServerSideEncryption;
 use aws_smithy_async::rt::sleep::TokioSleep;
 use chrono::{DateTime, Utc};
 use tracing::{info, warn};
@@ -32,6 +33,15 @@ pub fn s3_object_key(prefix: &str, file_name: &str, now: DateTime<Utc>) -> Strin
     format!("{prefix}/dt={date}/hour={hour}/{file_name}")
 }
 
+#[must_use]
+pub fn content_type_for_file(file_name: &str) -> &'static str {
+    if file_name.ends_with(".sgc1") {
+        "application/octet-stream"
+    } else {
+        "application/gzip"
+    }
+}
+
 pub async fn upload_spool_file(
     client: &S3Client,
     config: &CaptureConfig,
@@ -42,20 +52,24 @@ pub async fn upload_spool_file(
         .and_then(|n| n.to_str())
         .ok_or_else(|| "spool path has no file name".to_string())?;
     let key = s3_object_key(&config.s3_prefix, file_name, Utc::now());
+    let content_type = content_type_for_file(file_name);
     let body = tokio::fs::read(path)
         .await
         .map_err(|e| format!("read spool file {}: {e}", path.display()))?;
     let mut delay = Duration::from_secs(1);
     for attempt in 1..=MAX_UPLOAD_ATTEMPTS {
-        match client
+        let mut req = client
             .put_object()
             .bucket(&config.s3_bucket)
             .key(&key)
-            .content_type("application/gzip")
-            .body(ByteStream::from(body.clone()))
-            .send()
-            .await
-        {
+            .content_type(content_type)
+            .body(ByteStream::from(body.clone()));
+        if let Some(kms_key_id) = &config.s3_kms_key_id {
+            req = req
+                .server_side_encryption(ServerSideEncryption::AwsKms)
+                .ssekms_key_id(kms_key_id);
+        }
+        match req.send().await {
             Ok(_) => {
                 tokio::fs::remove_file(path).await.map_err(|e| {
                     format!("upload ok but failed to delete {}: {e}", path.display())
@@ -108,6 +122,18 @@ mod tests {
         assert_eq!(
             key,
             "gateway-capture/dt=2026-08-06/hour=15/gateway-abc-1.ndjson.gz"
+        );
+    }
+
+    #[test]
+    fn content_type_distinguishes_encrypted_envelopes() {
+        assert_eq!(
+            content_type_for_file("gateway-abc-1.ndjson.gz.sgc1"),
+            "application/octet-stream"
+        );
+        assert_eq!(
+            content_type_for_file("gateway-abc-1.ndjson.gz"),
+            "application/gzip"
         );
     }
 }

@@ -1,17 +1,20 @@
 //! Optional LLM traffic capture: gzip NDJSON spool + background S3 upload.
 
 mod admin;
+pub mod envelope;
 mod record;
 mod spool;
 mod tap;
 mod uploader;
 
 pub use admin::{CaptureStatusResponse, capture_status, get_capture_record, list_capture_records};
+pub use envelope::{CaptureKeyPair, CapturePrivateKey, CapturePublicKey};
 pub use record::{CaptureApi, CaptureRecord};
 pub use tap::{CaptureTap, CaptureTapContext};
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -20,9 +23,9 @@ use tokio::sync::mpsc;
 use tracing::{info, warn};
 use uuid::Uuid;
 
-use crate::gateway::error::GatewayError;
+use crate::gateway::error::{GatewayError, GatewayResult};
 
-use self::spool::{SpoolWriter, recover_orphan_spool_files};
+use self::spool::{SpoolWriter, recover_orphan_spool_files, seal_spool_file};
 use self::uploader::{build_s3_client, upload_spool_file_background};
 
 pub(crate) const DEFAULT_CHANNEL_CAPACITY: usize = 256;
@@ -44,30 +47,38 @@ pub struct CaptureConfig {
     pub exclude_users: HashSet<String>,
     pub aws_region: Option<String>,
     pub s3_endpoint: Option<String>,
+    pub encryption_public_key: Option<CapturePublicKey>,
+    pub decryption_private_key: Option<CapturePrivateKey>,
+    pub s3_kms_key_id: Option<String>,
 }
 
 impl CaptureConfig {
-    /// Build capture config from environment variables; returns `None` when disabled.
-    #[must_use]
-    pub fn from_env(db_path: &Path) -> Option<Self> {
-        let bucket = std::env::var("SUPERGLUE_CAPTURE_S3_BUCKET")
-            .ok()
-            .filter(|s| !s.trim().is_empty())?;
-        let spool_dir = std::env::var("SUPERGLUE_CAPTURE_SPOOL_DIR")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
+    /// Build capture config from environment variables; returns `Ok(None)` when disabled.
+    pub fn from_env(db_path: &Path) -> GatewayResult<Option<Self>> {
+        let Some(bucket) = non_empty_env("SUPERGLUE_CAPTURE_S3_BUCKET") else {
+            return Ok(None);
+        };
+        let spool_dir = non_empty_env("SUPERGLUE_CAPTURE_SPOOL_DIR")
             .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                db_path
-                    .parent()
-                    .map(|p| p.join("capture-spool"))
-                    .unwrap_or_else(|| PathBuf::from("capture-spool"))
-            });
-        Some(Self {
-            s3_bucket: bucket.trim().to_string(),
-            s3_prefix: std::env::var("SUPERGLUE_CAPTURE_S3_PREFIX")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| default_spool_dir(db_path));
+
+        let encryption_public_key = non_empty_env("SUPERGLUE_CAPTURE_PUBLIC_KEY")
+            .map(|raw| {
+                CapturePublicKey::from_str(&raw)
+                    .map_err(|_| GatewayError::bad_request("invalid SUPERGLUE_CAPTURE_PUBLIC_KEY"))
+            })
+            .transpose()?;
+
+        let decryption_private_key = non_empty_env("SUPERGLUE_CAPTURE_PRIVATE_KEY")
+            .map(|raw| {
+                CapturePrivateKey::from_str(&raw)
+                    .map_err(|_| GatewayError::bad_request("invalid SUPERGLUE_CAPTURE_PRIVATE_KEY"))
+            })
+            .transpose()?;
+
+        Ok(Some(Self {
+            s3_bucket: bucket,
+            s3_prefix: non_empty_env("SUPERGLUE_CAPTURE_S3_PREFIX")
                 .unwrap_or_else(|| DEFAULT_S3_PREFIX.to_string()),
             spool_dir,
             rotate_bytes: parse_u64_env("SUPERGLUE_CAPTURE_ROTATE_BYTES", DEFAULT_ROTATE_BYTES),
@@ -81,50 +92,79 @@ impl CaptureConfig {
                     .ok()
                     .as_deref(),
             ),
-            aws_region: std::env::var("AWS_REGION")
-                .ok()
-                .filter(|s| !s.trim().is_empty()),
-            s3_endpoint: std::env::var("SUPERGLUE_CAPTURE_S3_ENDPOINT")
-                .ok()
-                .filter(|s| !s.trim().is_empty()),
-        })
+            aws_region: non_empty_env("AWS_REGION"),
+            s3_endpoint: non_empty_env("SUPERGLUE_CAPTURE_S3_ENDPOINT"),
+            encryption_public_key,
+            decryption_private_key,
+            s3_kms_key_id: non_empty_env("SUPERGLUE_CAPTURE_SSE_KMS_KEY_ID"),
+        }))
     }
 
     /// Build from explicit CLI overrides layered on top of env defaults.
-    #[must_use]
     pub fn from_serve_args(
         db_path: &Path,
         s3_bucket: Option<String>,
         s3_prefix: Option<String>,
-    ) -> Option<Self> {
-        let bucket = s3_bucket.filter(|s| !s.trim().is_empty()).or_else(|| {
-            std::env::var("SUPERGLUE_CAPTURE_S3_BUCKET")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-        })?;
-        let mut config = Self::from_env(db_path).unwrap_or_else(|| {
-            let spool_dir = db_path
-                .parent()
-                .map(|p| p.join("capture-spool"))
-                .unwrap_or_else(|| PathBuf::from("capture-spool"));
-            Self {
-                s3_bucket: bucket.clone(),
-                s3_prefix: DEFAULT_S3_PREFIX.to_string(),
-                spool_dir,
-                rotate_bytes: DEFAULT_ROTATE_BYTES,
-                rotate_secs: DEFAULT_ROTATE_SECS,
-                max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
-                exclude_users: HashSet::new(),
-                aws_region: None,
-                s3_endpoint: None,
+    ) -> GatewayResult<Option<Self>> {
+        let bucket = s3_bucket
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| non_empty_env("SUPERGLUE_CAPTURE_S3_BUCKET"));
+        let Some(bucket) = bucket else {
+            return Ok(None);
+        };
+        let mut config = match Self::from_env(db_path)? {
+            Some(existing) => existing,
+            None => {
+                let encryption_public_key = non_empty_env("SUPERGLUE_CAPTURE_PUBLIC_KEY")
+                    .map(|raw| {
+                        CapturePublicKey::from_str(&raw).map_err(|_| {
+                            GatewayError::bad_request("invalid SUPERGLUE_CAPTURE_PUBLIC_KEY")
+                        })
+                    })
+                    .transpose()?;
+                let decryption_private_key = non_empty_env("SUPERGLUE_CAPTURE_PRIVATE_KEY")
+                    .map(|raw| {
+                        CapturePrivateKey::from_str(&raw).map_err(|_| {
+                            GatewayError::bad_request("invalid SUPERGLUE_CAPTURE_PRIVATE_KEY")
+                        })
+                    })
+                    .transpose()?;
+                Self {
+                    s3_bucket: bucket.clone(),
+                    s3_prefix: DEFAULT_S3_PREFIX.to_string(),
+                    spool_dir: default_spool_dir(db_path),
+                    rotate_bytes: DEFAULT_ROTATE_BYTES,
+                    rotate_secs: DEFAULT_ROTATE_SECS,
+                    max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+                    exclude_users: HashSet::new(),
+                    aws_region: non_empty_env("AWS_REGION"),
+                    s3_endpoint: non_empty_env("SUPERGLUE_CAPTURE_S3_ENDPOINT"),
+                    encryption_public_key,
+                    decryption_private_key,
+                    s3_kms_key_id: non_empty_env("SUPERGLUE_CAPTURE_SSE_KMS_KEY_ID"),
+                }
             }
-        });
+        };
         config.s3_bucket = bucket;
         if let Some(prefix) = s3_prefix.filter(|s| !s.trim().is_empty()) {
             config.s3_prefix = prefix;
         }
-        Some(config)
+        Ok(Some(config))
     }
+}
+
+fn non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn default_spool_dir(db_path: &Path) -> PathBuf {
+    db_path
+        .parent()
+        .map(|p| p.join("capture-spool"))
+        .unwrap_or_else(|| PathBuf::from("capture-spool"))
 }
 
 fn parse_u64_env(name: &str, default: u64) -> u64 {
@@ -229,12 +269,33 @@ pub async fn spawn_capture_pipeline(
         bucket = %config.s3_bucket,
         prefix = %config.s3_prefix,
         spool_dir = %config.spool_dir.display(),
+        envelope_encrypted = config.encryption_public_key.is_some(),
         "gateway LLM capture enabled"
     );
 
     tokio::spawn(capture_writer_loop(rx, config, writer_id, s3_client));
 
     Ok(runtime)
+}
+
+fn prepare_for_upload(path: PathBuf, config: &CaptureConfig) -> Option<PathBuf> {
+    let Some(public_key) = &config.encryption_public_key else {
+        return Some(path);
+    };
+    if path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.ends_with(".sgc1"))
+    {
+        return Some(path);
+    }
+    match seal_spool_file(&path, public_key) {
+        Ok(sealed) => Some(sealed),
+        Err(err) => {
+            warn!(%err, path = %path.display(), "failed to encrypt capture spool; skipping upload");
+            None
+        }
+    }
 }
 
 async fn capture_writer_loop(
@@ -260,9 +321,12 @@ async fn capture_writer_loop(
         if orphan == spool.current_path() {
             continue;
         }
+        let Some(upload_path) = prepare_for_upload(orphan, &config) else {
+            continue;
+        };
         let cfg = config.clone();
         let client = s3_client.clone();
-        tokio::spawn(upload_spool_file_background(client, cfg, orphan));
+        tokio::spawn(upload_spool_file_background(client, cfg, upload_path));
     }
 
     while let Some(record) = rx.recv().await {
@@ -273,9 +337,11 @@ async fn capture_writer_loop(
         if spool.should_rotate() {
             match spool.rotate() {
                 Ok(rotated) => {
-                    let cfg = config.clone();
-                    let client = s3_client.clone();
-                    tokio::spawn(upload_spool_file_background(client, cfg, rotated));
+                    if let Some(upload_path) = prepare_for_upload(rotated, &config) {
+                        let cfg = config.clone();
+                        let client = s3_client.clone();
+                        tokio::spawn(upload_spool_file_background(client, cfg, upload_path));
+                    }
                 }
                 Err(err) => warn!(%err, "failed to rotate capture spool"),
             }
@@ -284,8 +350,16 @@ async fn capture_writer_loop(
 
     if spool.has_data()
         && let Ok(rotated) = spool.rotate()
+        && let Some(upload_path) = prepare_for_upload(rotated, &config)
     {
-        upload_spool_file_background(s3_client, config, rotated).await;
+        let empty_next = spool.current_path().to_path_buf();
+        drop(spool);
+        let _ = std::fs::remove_file(empty_next);
+        upload_spool_file_background(s3_client, config, upload_path).await;
+    } else {
+        let empty_current = spool.current_path().to_path_buf();
+        drop(spool);
+        let _ = std::fs::remove_file(empty_current);
     }
 }
 

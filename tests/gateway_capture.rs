@@ -45,6 +45,9 @@ fn capture_config(spool_dir: PathBuf) -> CaptureConfig {
         exclude_users: HashSet::new(),
         aws_region: Some("us-west-2".into()),
         s3_endpoint: Some("http://127.0.0.1:9".into()),
+        encryption_public_key: None,
+        decryption_private_key: None,
+        s3_kms_key_id: None,
     }
 }
 
@@ -436,4 +439,106 @@ async fn capture_admin_list_and_detail_from_spool() {
             .unwrap();
     assert_eq!(detail["record"]["request_id"], "req-admin-1");
     assert_eq!(detail["record"]["request"]["messages"][0]["content"], "hi");
+}
+
+#[tokio::test]
+async fn capture_envelope_encrypts_spool_and_decrypts_in_admin() {
+    use superglue::gateway::capture::CaptureKeyPair;
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "cmpl-enc",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "gpt-4o-mini",
+            "choices": [{
+                "index": 0,
+                "message": { "role": "assistant", "content": "secret reply" },
+                "finish_reason": "stop"
+            }],
+            "usage": { "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15 }
+        })))
+        .mount(&server)
+        .await;
+
+    let kp = CaptureKeyPair::generate().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let spool_dir = dir.path().join("spool");
+    let mut cfg = capture_config(spool_dir.clone());
+    cfg.encryption_public_key = Some(kp.public_key.clone());
+    cfg.decryption_private_key = Some(kp.private_key.clone());
+
+    let state = test_state_with_openai_and_capture(
+        MASTER_KEY,
+        &dir.path().join("gw.db"),
+        &server.uri(),
+        "sk-test",
+        cfg,
+    )
+    .await;
+    let app = router(state.clone());
+    let virtual_key = setup_user_and_key(&app).await;
+    let resp = app
+        .clone()
+        .oneshot(auth_request(
+            "POST",
+            "/v1/chat/completions",
+            &virtual_key,
+            Some(json!({
+                "model": "openai:gpt-4o-mini",
+                "messages": [{ "role": "user", "content": "classified prompt" }]
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // Drop sink/state so writer flushes, rotates, seals to .sgc1, and deletes plaintext .ndjson.gz.
+    drop(app);
+    drop(state);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    let entries: Vec<PathBuf> = fs::read_dir(&spool_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file())
+        .collect();
+    assert!(
+        entries
+            .iter()
+            .any(|p| p.to_string_lossy().ends_with(".ndjson.gz.sgc1")),
+        "expected sealed .sgc1 spool file on disk, got {entries:?}"
+    );
+    assert!(
+        !entries
+            .iter()
+            .any(|p| p.to_string_lossy().ends_with(".ndjson.gz")),
+        "plaintext .ndjson.gz should have been removed after sealing: {entries:?}"
+    );
+
+    // Confirm admin decryption reads the sealed .sgc1 spool file cleanly.
+    let mut admin_cfg = capture_config(spool_dir);
+    admin_cfg.encryption_public_key = Some(kp.public_key);
+    admin_cfg.decryption_private_key = Some(kp.private_key);
+    let admin_state = test_state_with_openai_and_capture(
+        MASTER_KEY,
+        &dir.path().join("gw-admin.db"),
+        &server.uri(),
+        "sk-test",
+        admin_cfg,
+    )
+    .await;
+    let admin_app = router(admin_state);
+    let list_resp = admin_app
+        .oneshot(auth_request("GET", "/v1/capture/records", MASTER_KEY, None))
+        .await
+        .unwrap();
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let list: Value =
+        serde_json::from_slice(&list_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(list["records"].as_array().unwrap().len(), 1);
+    assert_eq!(list["records"][0]["user_id"], "user-1");
 }

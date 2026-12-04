@@ -1,4 +1,4 @@
-//! Local gzip NDJSON spool with size/age rotation.
+//! Local gzip NDJSON spool with size/age rotation and optional PQ envelope sealing.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -8,10 +8,13 @@ use std::time::{Duration, Instant};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use tracing::{info, warn};
+use zeroize::Zeroize;
 
+use super::envelope::{CapturePublicKey, seal_envelope};
 use super::record::CaptureRecord;
 
 const SPOOL_SUFFIX: &str = ".ndjson.gz";
+const SEALED_SUFFIX: &str = ".ndjson.gz.sgc1";
 const SPOOL_PREFIX: &str = "gateway-";
 
 #[derive(Debug)]
@@ -52,10 +55,7 @@ impl SpoolWriter {
         let unique = uuid::Uuid::new_v4();
         let name = format!("{SPOOL_PREFIX}{writer_id}-{unique}{SPOOL_SUFFIX}");
         let path = spool_dir.join(name);
-        let file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&path)?;
+        let file = open_private_new_file(&path)?;
         Ok((path, file))
     }
 
@@ -104,7 +104,7 @@ impl SpoolWriter {
         Ok(rotated)
     }
 
-    /// List orphaned spool files from prior runs (excluding the active writer prefix match is not needed — all closed files).
+    /// List orphaned spool files from prior runs (`.ndjson.gz` and `.ndjson.gz.sgc1`).
     pub fn list_orphan_files(spool_dir: &Path) -> io::Result<Vec<PathBuf>> {
         let mut out = Vec::new();
         if !spool_dir.is_dir() {
@@ -114,10 +114,10 @@ impl SpoolWriter {
             let entry = entry?;
             let path = entry.path();
             if path.is_file()
-                && path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with(SPOOL_PREFIX) && n.ends_with(SPOOL_SUFFIX))
+                && path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                    n.starts_with(SPOOL_PREFIX)
+                        && (n.ends_with(SPOOL_SUFFIX) || n.ends_with(SEALED_SUFFIX))
+                })
             {
                 out.push(path);
             }
@@ -125,6 +125,56 @@ impl SpoolWriter {
         out.sort();
         Ok(out)
     }
+}
+
+/// Seal a rotated `.ndjson.gz` spool file atomically into `.ndjson.gz.sgc1` and delete the plaintext file.
+pub fn seal_spool_file(path: &Path, public_key: &CapturePublicKey) -> io::Result<PathBuf> {
+    let mut plaintext = fs::read(path)?;
+    let sealed = seal_envelope(public_key, &plaintext).map_err(|e| {
+        plaintext.zeroize();
+        io::Error::other(e.to_string())
+    })?;
+    plaintext.zeroize();
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid spool file name"))?;
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let sealed_path = parent.join(format!("{file_name}.sgc1"));
+    let tmp_path = parent.join(format!("{file_name}.sgc1.tmp"));
+
+    if tmp_path.exists() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+
+    let write_res = (|| -> io::Result<()> {
+        let mut file = open_private_new_file(&tmp_path)?;
+        file.write_all(&sealed)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, &sealed_path)?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    fs::remove_file(path)?;
+    Ok(sealed_path)
+}
+
+fn open_private_new_file(path: &Path) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
 }
 
 pub fn recover_orphan_spool_files(spool_dir: &Path) -> Vec<PathBuf> {
@@ -145,6 +195,7 @@ pub fn recover_orphan_spool_files(spool_dir: &Path) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gateway::capture::envelope::{CaptureKeyPair, open_envelope};
     use crate::gateway::capture::record::{CAPTURE_SCHEMA, CaptureApi, CaptureRecord};
     use serde_json::json;
 
@@ -183,14 +234,43 @@ mod tests {
         let rotated = writer.rotate().unwrap();
         assert!(rotated.exists());
         assert_ne!(rotated, writer.current_path());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&rotated).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn seal_spool_file_replaces_plaintext_with_sgc1() {
+        let dir = tempfile::tempdir().unwrap();
+        let kp = CaptureKeyPair::generate().unwrap();
+        let mut writer =
+            SpoolWriter::open(dir.path(), "test-writer", 64, 3600).expect("open spool");
+        writer.append(&sample_record("rec-1")).unwrap();
+        let rotated = writer.rotate().unwrap();
+        let raw_gz = fs::read(&rotated).unwrap();
+
+        let sealed = seal_spool_file(&rotated, &kp.public_key).unwrap();
+        assert!(!rotated.exists());
+        assert!(sealed.exists());
+        assert!(sealed.to_string_lossy().ends_with(".ndjson.gz.sgc1"));
+
+        let sealed_bytes = fs::read(&sealed).unwrap();
+        let decrypted = open_envelope(&kp.private_key, &sealed_bytes).unwrap();
+        assert_eq!(decrypted, raw_gz);
     }
 
     #[test]
     fn lists_orphan_files() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("gateway-dead-beef-1.ndjson.gz");
-        File::create(&path).unwrap();
+        let plain = dir.path().join("gateway-dead-beef-1.ndjson.gz");
+        let sealed = dir.path().join("gateway-dead-beef-2.ndjson.gz.sgc1");
+        File::create(&plain).unwrap();
+        File::create(&sealed).unwrap();
         let orphans = SpoolWriter::list_orphan_files(dir.path()).unwrap();
-        assert_eq!(orphans, vec![path]);
+        assert_eq!(orphans, vec![plain, sealed]);
     }
 }
