@@ -211,49 +211,106 @@ impl GraphBuilder {
     /// the `pass` field of a judge verdict. The first matching rule wins.
     #[must_use]
     pub fn when(
-        mut self,
+        self,
         from: impl Into<String>,
         path: impl Into<String>,
         equals: Value,
         target: impl Into<String>,
     ) -> Self {
         let from = from.into();
-        let route = Route::Equals {
-            path: path.into(),
-            expected: equals,
-            target: target.into(),
-        };
-        self.push_route(from, route);
-        self
+        self.route_equals(from, path.into(), equals, vec![target.into()])
+    }
+
+    /// Select every target when the path inside this node's output equals `equals`.
+    ///
+    /// The targets run in one wave. The first matching rule wins.
+    #[must_use]
+    pub fn when_all(
+        self,
+        from: impl Into<String>,
+        path: impl Into<String>,
+        equals: Value,
+        targets: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        let from = from.into();
+        let targets: Vec<String> = targets.into_iter().map(Into::into).collect();
+        self.route_equals(from, path.into(), equals, targets)
     }
 
     /// Select `target` when `pred` returns true. The predicate sees the full state.
     ///
     /// This route is absent from a JSON spec.
     #[must_use]
-    pub fn when_fn<F>(mut self, from: impl Into<String>, target: impl Into<String>, pred: F) -> Self
+    pub fn when_fn<F>(self, from: impl Into<String>, target: impl Into<String>, pred: F) -> Self
     where
         F: Fn(&Value) -> bool + Send + Sync + 'static,
     {
         let from = from.into();
-        let route = Route::Pred {
-            pred: Arc::new(pred),
-            target: target.into(),
-        };
-        self.push_route(from, route);
-        self
+        self.route_pred(from, vec![target.into()], Arc::new(pred))
+    }
+
+    /// Select every target when `pred` returns true. The predicate sees the full state.
+    ///
+    /// The targets run in one wave. This route is absent from a JSON spec.
+    #[must_use]
+    pub fn when_fn_all<F>(
+        self,
+        from: impl Into<String>,
+        targets: impl IntoIterator<Item = impl Into<String>>,
+        pred: F,
+    ) -> Self
+    where
+        F: Fn(&Value) -> bool + Send + Sync + 'static,
+    {
+        let from = from.into();
+        let targets: Vec<String> = targets.into_iter().map(Into::into).collect();
+        self.route_pred(from, targets, Arc::new(pred))
     }
 
     /// Select `target` when no [`when`](Self::when) rule matches.
     #[must_use]
-    pub fn otherwise(mut self, from: impl Into<String>, target: impl Into<String>) -> Self {
+    pub fn otherwise(self, from: impl Into<String>, target: impl Into<String>) -> Self {
         let from = from.into();
         let target = target.into();
-        match self.nodes.iter_mut().find(|node| node.id == from) {
-            Some(node) => node.otherwise = Some(target),
-            None => self.faults.push(GraphError::UnknownNode(from)),
-        }
-        self
+        self.set_otherwise(from, vec![target])
+    }
+
+    /// Select every target when no [`when`](Self::when) rule matches.
+    ///
+    /// The targets run in one wave.
+    #[must_use]
+    pub fn otherwise_all(
+        self,
+        from: impl Into<String>,
+        targets: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        let from = from.into();
+        let targets: Vec<String> = targets.into_iter().map(Into::into).collect();
+        self.set_otherwise(from, targets)
+    }
+
+    /// Run `graph` with a copy of the parent state.
+    ///
+    /// This node writes the child output. Child keys stay in the child.
+    #[must_use]
+    pub fn subgraph(self, id: impl Into<String>, graph: Graph) -> Self {
+        self.push(id, Step::Subgraph { graph })
+    }
+
+    /// Run `graph` once for each value in the array at `items`.
+    ///
+    /// Each child gets a copy of the parent state. `item` and `index` replace
+    /// those keys in the copy. This node writes a JSON array in input order.
+    /// An empty array writes `[]`.
+    #[must_use]
+    pub fn fanout(self, id: impl Into<String>, items: impl Into<String>, graph: Graph) -> Self {
+        self.push(
+            id,
+            Step::Fanout {
+                items: items.into(),
+                graph,
+            },
+        )
     }
 
     /// State path the run returns.
@@ -292,8 +349,55 @@ impl GraphBuilder {
             depends: Vec::new(),
             visits: 1,
             routes: Vec::new(),
-            otherwise: None,
+            otherwise: Vec::new(),
         });
+        self
+    }
+
+    fn route_equals(
+        mut self,
+        from: String,
+        path: String,
+        equals: Value,
+        targets: Vec<String>,
+    ) -> Self {
+        if let Err(error) = check_route_targets(&from, &targets) {
+            self.faults.push(error);
+            return self;
+        }
+        let route = Route::Equals {
+            path,
+            expected: equals,
+            targets,
+        };
+        self.push_route(from, route);
+        self
+    }
+
+    fn route_pred(
+        mut self,
+        from: String,
+        targets: Vec<String>,
+        pred: Arc<dyn Fn(&Value) -> bool + Send + Sync>,
+    ) -> Self {
+        if let Err(error) = check_route_targets(&from, &targets) {
+            self.faults.push(error);
+            return self;
+        }
+        let route = Route::Pred { pred, targets };
+        self.push_route(from, route);
+        self
+    }
+
+    fn set_otherwise(mut self, from: String, targets: Vec<String>) -> Self {
+        if let Err(error) = check_route_targets(&from, &targets) {
+            self.faults.push(error);
+            return self;
+        }
+        match self.nodes.iter_mut().find(|node| node.id == from) {
+            Some(node) => node.otherwise = targets,
+            None => self.faults.push(GraphError::UnknownNode(from)),
+        }
         self
     }
 
@@ -303,4 +407,16 @@ impl GraphBuilder {
             None => self.faults.push(GraphError::UnknownNode(from)),
         }
     }
+}
+
+fn check_route_targets(from: &str, targets: &[String]) -> Result<(), GraphError> {
+    if targets.is_empty() {
+        return Err(GraphError::EmptyRoute(from.to_string()));
+    }
+    for (index, target) in targets.iter().enumerate() {
+        if targets[..index].iter().any(|earlier| earlier == target) {
+            return Err(GraphError::DuplicateTarget(target.clone()));
+        }
+    }
+    Ok(())
 }

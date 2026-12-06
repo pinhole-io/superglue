@@ -10,8 +10,9 @@ use crate::client::{CallOptions, Client};
 use crate::embeddings::EmbedError;
 use crate::judge::{JudgeConfig, JudgeInput};
 
-use super::GraphError;
+use super::child;
 use super::state::{lookup, render_template};
+use super::{Graph, GraphError};
 
 /// Host code for a Rust-only step. Closures do not appear in a [`super::GraphSpec`].
 #[async_trait]
@@ -46,6 +47,13 @@ pub(crate) enum Step {
     },
     Call {
         runner: Arc<dyn GraphCall>,
+    },
+    Subgraph {
+        graph: Graph,
+    },
+    Fanout {
+        items: String,
+        graph: Graph,
     },
 }
 
@@ -82,6 +90,13 @@ impl Clone for Step {
             Self::Call { runner } => Self::Call {
                 runner: Arc::clone(runner),
             },
+            Self::Subgraph { graph } => Self::Subgraph {
+                graph: graph.clone(),
+            },
+            Self::Fanout { items, graph } => Self::Fanout {
+                items: items.clone(),
+                graph: graph.clone(),
+            },
         }
     }
 }
@@ -92,12 +107,12 @@ pub(crate) enum Route {
     Equals {
         path: String,
         expected: Value,
-        target: String,
+        targets: Vec<String>,
     },
     /// Host predicate over the full state. Absent from JSON specs.
     Pred {
         pred: Arc<dyn Fn(&Value) -> bool + Send + Sync>,
-        target: String,
+        targets: Vec<String>,
     },
 }
 
@@ -107,24 +122,24 @@ impl Clone for Route {
             Self::Equals {
                 path,
                 expected,
-                target,
+                targets,
             } => Self::Equals {
                 path: path.clone(),
                 expected: expected.clone(),
-                target: target.clone(),
+                targets: targets.clone(),
             },
-            Self::Pred { pred, target } => Self::Pred {
+            Self::Pred { pred, targets } => Self::Pred {
                 pred: Arc::clone(pred),
-                target: target.clone(),
+                targets: targets.clone(),
             },
         }
     }
 }
 
 impl Route {
-    pub(crate) fn target(&self) -> &str {
+    pub(crate) fn targets(&self) -> &[String] {
         match self {
-            Self::Equals { target, .. } | Self::Pred { target, .. } => target,
+            Self::Equals { targets, .. } | Self::Pred { targets, .. } => targets,
         }
     }
 
@@ -169,6 +184,8 @@ impl Step {
             Self::Tool { .. } => "tool",
             Self::Map { .. } => "map",
             Self::Call { .. } => "call",
+            Self::Subgraph { .. } => "subgraph",
+            Self::Fanout { .. } => "fanout",
         }
     }
 
@@ -187,6 +204,7 @@ impl Step {
         &self,
         client: &Client,
         state: &Value,
+        depth: u32,
     ) -> Result<Value, GraphError> {
         match self {
             Self::Agent { spec, prompt } => {
@@ -237,6 +255,10 @@ impl Step {
             }
             Self::Map { template } => Ok(Value::String(render_template(template, state)?)),
             Self::Call { runner } => runner.call(client, state).await,
+            Self::Subgraph { graph } => child::run_subgraph(client, graph, state, depth).await,
+            Self::Fanout { items, graph } => {
+                child::run_fanout(client, graph, state, items, depth).await
+            }
         }
     }
 }

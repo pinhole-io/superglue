@@ -62,10 +62,14 @@ From `superglue-android/`, that path is the directory that contains this reposit
 | 42 | Advanced judge | `example42_judge_advanced` |
 | 43 | Graph builder | `example43_graph` |
 | 44 | Multi-judge graph | `example44_multi_judge` |
+| 46 | Advanced graph | `example46_graph_advanced` |
+| 47 | Incident status graph | `example47_incident_status` |
 | demo | Short demo | `example_demo` |
 
 `example37_systemone`, `example40_judge`, and `example42_judge_advanced` need `TYPESAFE_API_KEY`.
 `example44_multi_judge` needs `OPENAI_API_KEY` and `TYPESAFE_API_KEY`.
+`example46_graph_advanced` needs no API key.
+`example47_incident_status` needs `OPENAI_API_KEY`. `TYPESAFE_API_KEY` adds a judge and one rewrite.
 `example38_file_transcription` needs `XAI_API_KEY` by default.
 `example28_mcp_tools` runs only when `MCP_RUN=1`.
 

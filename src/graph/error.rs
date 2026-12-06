@@ -52,7 +52,10 @@ pub enum GraphError {
     /// Two nodes in one wave write the same key.
     #[error("write key {0} is shared by nodes in one wave")]
     StateConflict(String),
-    /// A route selected a node that has already used its visit cap.
+    /// Kept for callers that match on this variant.
+    ///
+    /// The runner leaves a target idle when that target has used its visits.
+    /// It does not return this error.
     #[error("node {0} exceeded its visit limit")]
     VisitLimit(String),
     /// `visits` was set to 0.
@@ -79,6 +82,18 @@ pub enum GraphError {
     /// The JSON graph could not be decoded.
     #[error("graph spec is invalid")]
     InvalidSpec,
+    /// A `when` or `otherwise` rule listed no target.
+    #[error("route from {0} has no target")]
+    EmptyRoute(String),
+    /// One rule lists the same target twice.
+    #[error("route target {0} is repeated")]
+    DuplicateTarget(String),
+    /// A fan-out array is longer than the private cap.
+    #[error("fanout list is longer than {0}")]
+    FanoutLimit(usize),
+    /// A child graph is nested deeper than the private cap.
+    #[error("graph nesting is deeper than {0}")]
+    GraphDepth(u32),
     /// The client cancellation token was cancelled before the next wave.
     #[error("graph run cancelled")]
     Cancelled,

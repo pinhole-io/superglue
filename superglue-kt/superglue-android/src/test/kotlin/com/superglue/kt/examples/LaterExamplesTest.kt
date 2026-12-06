@@ -23,7 +23,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * JUnit counterparts for examples 17–21, 28, 32, 34–37, 43, and the short demo.
+ * JUnit counterparts for examples 17–21, 28, 32, 34–37, 43, 46, and the short demo.
  * Live sections need `OPENAI_API_KEY`, except where a test names another variable.
  */
 class LaterExamplesTest {
@@ -403,6 +403,30 @@ class LaterExamplesTest {
     }
 
     @Test
+    fun example46_graph_advanced() {
+        openExampleClient(apiKey = "test").use { client ->
+            assertEquals(
+                "\"taken\"",
+                client.runGraph(joinSpec(), """{"flag":"yes"}"""),
+            )
+            assertEquals(
+                "\"done\"",
+                client.runGraph(leaveSpec(), """{"n":"0"}"""),
+            )
+            assertEquals("\"again\"", client.runGraph(capSpec(), "{}"))
+            assertEquals("\"LR\"", client.runGraph(bothSpec(), "{}"))
+            assertEquals(
+                "\"child ada\"",
+                client.runGraph(childSpec(), """{"name":"ada"}"""),
+            )
+            assertEquals(
+                """["0:a","1:b","2:c"]""",
+                client.runGraph(spreadSpec(), """{"rows":["a","b","c"]}"""),
+            )
+        }
+    }
+
+    @Test
     fun example_demo() {
         if (exampleApiKey().isEmpty()) {
             println("Set OPENAI_API_KEY to run the demo live.")
@@ -530,6 +554,147 @@ class LaterExamplesTest {
               "write": "answer",
               "visits": 1,
               "step": {"kind": "map", "template": "{draft}"}
+            }
+          ]
+        }
+        """.trimIndent()
+
+    private fun joinSpec(): String =
+        """
+        {
+          "name": "join",
+          "require": ["flag"],
+          "output": "join",
+          "nodes": [
+            {
+              "id": "read",
+              "step": {"kind": "map", "template": "{flag}"},
+              "when": [{"path": "", "equals": "yes", "target": "yes"}],
+              "otherwise": "no"
+            },
+            {"id": "yes", "step": {"kind": "map", "template": "taken"}},
+            {"id": "no", "step": {"kind": "map", "template": "other"}},
+            {
+              "id": "join",
+              "depends": ["yes", "no"],
+              "step": {"kind": "map", "template": "{yes}"}
+            }
+          ]
+        }
+        """.trimIndent()
+
+    private fun leaveSpec(): String =
+        """
+        {
+          "name": "leave",
+          "require": ["n"],
+          "output": "stop",
+          "nodes": [
+            {
+              "id": "start",
+              "step": {"kind": "map", "template": "{n}"},
+              "when": [{"path": "", "equals": "0", "target": "tick"}]
+            },
+            {
+              "id": "tick",
+              "visits": 3,
+              "step": {"kind": "map", "template": "{n}"},
+              "when": [{"path": "", "equals": "1", "target": "tick"}],
+              "otherwise": "stop"
+            },
+            {"id": "stop", "step": {"kind": "map", "template": "done"}}
+          ]
+        }
+        """.trimIndent()
+
+    private fun capSpec(): String =
+        """
+        {
+          "name": "cap",
+          "output": "tick",
+          "nodes": [
+            {
+              "id": "start",
+              "step": {"kind": "map", "template": "go"},
+              "when": [{"path": "", "equals": "go", "target": "tick"}]
+            },
+            {
+              "id": "tick",
+              "visits": 3,
+              "step": {"kind": "map", "template": "again"},
+              "when": [{"path": "", "equals": "again", "target": "tick"}]
+            }
+          ]
+        }
+        """.trimIndent()
+
+    private fun bothSpec(): String =
+        """
+        {
+          "name": "both",
+          "output": "pair",
+          "nodes": [
+            {
+              "id": "gate",
+              "step": {"kind": "map", "template": "go"},
+              "when": [{"path": "", "equals": "go", "targets": ["left", "right"]}]
+            },
+            {"id": "left", "step": {"kind": "map", "template": "L"}},
+            {"id": "right", "step": {"kind": "map", "template": "R"}},
+            {
+              "id": "pair",
+              "depends": ["left", "right"],
+              "step": {"kind": "map", "template": "{left}{right}"}
+            }
+          ]
+        }
+        """.trimIndent()
+
+    private fun childSpec(): String =
+        """
+        {
+          "name": "outer",
+          "require": ["name"],
+          "output": "box",
+          "nodes": [
+            {
+              "id": "box",
+              "step": {
+                "kind": "subgraph",
+                "graph": {
+                  "name": "inner",
+                  "require": ["name"],
+                  "output": "label",
+                  "nodes": [
+                    {"id": "label", "step": {"kind": "map", "template": "child {name}"}}
+                  ]
+                }
+              }
+            }
+          ]
+        }
+        """.trimIndent()
+
+    private fun spreadSpec(): String =
+        """
+        {
+          "name": "spread",
+          "require": ["rows"],
+          "output": "each",
+          "nodes": [
+            {
+              "id": "each",
+              "step": {
+                "kind": "fanout",
+                "items": "rows",
+                "graph": {
+                  "name": "item",
+                  "output": "line",
+                  "nodes": [
+                    {"id": "line", "step": {"kind": "map", "template": "{index}:{item}"}}
+                  ]
+                }
+              }
             }
           ]
         }

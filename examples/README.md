@@ -70,6 +70,8 @@ Set `OPENAI_BASE_URL` yourself when you want a specific host. See `08_custom_bas
 | 43 | Graph builder | yes | yes | yes | `example43_graph` |
 | 44 | Multi-judge graph | yes | yes | yes | `example44_multi_judge` |
 | 45 | OpenAI Decisions | yes | | | |
+| 46 | Advanced graph | yes | yes | yes | `example46_graph_advanced` |
+| 47 | Incident status graph | yes | yes | yes | `example47_incident_status` |
 | demo | Short demo | yes | yes | yes | `example_demo` |
 
 Run Rust with `cargo run --example <name>`. Omit the `.rs` suffix.
@@ -90,6 +92,8 @@ Run Rust with `cargo run --example <name>`. Omit the `.rs` suffix.
 | `43_graph` | `OPENAI_API_KEY`. Drafts, then polishes. `TYPESAFE_API_KEY` adds a judge before the polish step. Python, JavaScript, and Kotlin send the same spec. |
 | `44_multi_judge` | `OPENAI_API_KEY` and `TYPESAFE_API_KEY`. Three judges score one draft in one wave. Safety chooses a holding reply or a final reply. Python, JavaScript, and Kotlin send the same spec. |
 | `45_decisions` | `OPENAI_API_KEY`. The model is `gpt-6-luna`. The example exits when that key is unset. |
+| `46_graph_advanced` | No API key. The graph joins an exclusive branch, leaves a loop, stops at a visit cap, starts two targets, runs a child graph, and fans out over an array. Python, JavaScript, and Kotlin send the same spec. |
+| `47_incident_status` | `OPENAI_API_KEY`. Three incident notes become one status update. Each note runs in a child graph. `TYPESAFE_API_KEY` judges the update, allows one rewrite, then publishes it or holds it. Python, JavaScript, and Kotlin send the same spec. |
 
 ## Rust `Client`
 

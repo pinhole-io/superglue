@@ -6,11 +6,19 @@
 //! [`Client::run_graph_traced`](crate::Client::run_graph_traced) also returns
 //! a Mermaid flowchart of that run.
 //!
+//! A route can name several targets. The first matching rule wins.
+//! A rule leaves a target idle when that target has used its visits.
+//! A dependency that can no longer run does not block a join.
+//! [`GraphBuilder::subgraph`](crate::graph::GraphBuilder::subgraph) runs a child graph.
+//! [`GraphBuilder::fanout`](crate::graph::GraphBuilder::fanout) runs one child
+//! for each array item.
+//!
 //! This is not a durable workflow. A crash does not resume the graph.
 //! Each agent and complete node still uses that call's audit path.
 
 mod builder;
 mod check;
+mod child;
 mod error;
 mod run;
 mod spec;
@@ -30,6 +38,7 @@ use std::fmt;
 use step::{Route, Step};
 
 /// A validated graph.
+#[derive(Clone)]
 pub struct Graph {
     name: String,
     require: Vec<String>,
@@ -40,6 +49,7 @@ pub struct Graph {
     incoming: HashSet<String>,
 }
 
+#[derive(Clone)]
 pub(crate) struct Node {
     id: String,
     step: Step,
@@ -47,7 +57,7 @@ pub(crate) struct Node {
     depends: Vec<String>,
     visits: u32,
     routes: Vec<Route>,
-    otherwise: Option<String>,
+    otherwise: Vec<String>,
 }
 
 impl Graph {

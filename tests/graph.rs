@@ -156,17 +156,23 @@ async fn cycle_with_one_visit_fails_at_build() {
 
 #[tokio::test]
 async fn loop_stops_at_visit_limit() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_step = Arc::clone(&hits);
     let graph = Graph::builder("loop")
         .call("start", |_client, _state| Ok(json!("go")))
-        .call("again", |_client, _state| Ok(json!("x")))
+        .call("again", move |_client, _state| {
+            hits_step.fetch_add(1, Ordering::SeqCst);
+            Ok(json!("x"))
+        })
         .when_fn("start", "again", |_| true)
         .when_fn("again", "again", |_| true)
         .visits("again", 2)
         .output("again")
         .build()
         .unwrap();
-    let error = client().run_graph(&graph, json!({})).await.unwrap_err();
-    assert!(matches!(error, GraphError::VisitLimit(id) if id == "again"));
+    let answer = client().run_graph(&graph, json!({})).await.unwrap();
+    assert_eq!(answer, json!("x"));
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]
@@ -373,8 +379,14 @@ fn multi_judge_panel_builds() {
         .unwrap();
     let spec = graph.to_spec().unwrap();
     let safety_node = spec.nodes.iter().find(|node| node.id == "safety").unwrap();
-    assert_eq!(safety_node.when[0].target, "reply");
-    assert_eq!(safety_node.otherwise.as_deref(), Some("hold"));
+    assert_eq!(safety_node.when[0].target.as_deref(), Some("reply"));
+    assert_eq!(
+        safety_node
+            .otherwise
+            .as_ref()
+            .and_then(|spec| spec.targets().first().map(String::as_str)),
+        Some("hold")
+    );
     let reply = spec.nodes.iter().find(|node| node.id == "reply").unwrap();
     assert_eq!(
         reply.depends,

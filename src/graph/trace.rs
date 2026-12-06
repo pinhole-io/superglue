@@ -82,21 +82,23 @@ pub(crate) fn render(graph: &Graph, runs: &[u32], taken: &HashSet<(usize, usize)
     }
     for (from, node) in graph.nodes.iter().enumerate() {
         for (slot, route) in node.routes.iter().enumerate() {
-            let Some(to) = graph.index.get(route.target()).copied() else {
-                continue;
-            };
-            lines.push(arrow_line(
-                from,
-                to,
-                taken.contains(&(from, slot)),
-                &route.diagram_label(),
-            ));
+            for target in route.targets() {
+                let Some(to) = graph.index.get(target).copied() else {
+                    continue;
+                };
+                lines.push(arrow_line(
+                    from,
+                    to,
+                    taken.contains(&(from, slot)),
+                    &route.diagram_label(),
+                ));
+            }
         }
-        if let Some(target) = &node.otherwise {
+        let slot = node.routes.len();
+        for target in &node.otherwise {
             let Some(to) = graph.index.get(target).copied() else {
                 continue;
             };
-            let slot = node.routes.len();
             lines.push(arrow_line(
                 from,
                 to,

@@ -963,7 +963,10 @@ impl Client {
     /// The run checks [`ChatOptions::cancel`] between waves. An in-flight node
     /// finishes with that call. A cancelled token stops the next wave.
     pub async fn run_graph(&self, graph: &Graph, input: Value) -> Result<Value, GraphError> {
-        graph.execute(self, input).await.map(GraphRun::into_value)
+        graph
+            .execute(self, input, 0)
+            .await
+            .map(GraphRun::into_value)
     }
 
     /// Run `graph` and return the output plus a Mermaid flowchart of the run.
@@ -976,7 +979,7 @@ impl Client {
         graph: &Graph,
         input: Value,
     ) -> Result<GraphRun, GraphError> {
-        graph.execute(self, input).await
+        graph.execute(self, input, 0).await
     }
 
     pub(crate) fn is_graph_cancelled(&self) -> bool {

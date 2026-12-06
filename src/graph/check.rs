@@ -2,7 +2,8 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::spec::{GraphSpec, NodeSpec, StepSpec, WhenSpec};
+use super::child::MAX_GRAPH_DEPTH;
+use super::spec::{GraphSpec, NodeSpec, OtherwiseSpec, StepSpec, WhenSpec};
 use super::state::valid_key;
 use super::step::{Route, Step};
 use super::{Graph, GraphError, Node};
@@ -35,14 +36,10 @@ pub(crate) fn compile(
             }
         }
         for route in &node.routes {
-            if !index.contains_key(route.target()) {
-                return Err(GraphError::UnknownNode(route.target().to_string()));
-            }
+            validate_targets(&node.id, route.targets(), &index)?;
         }
-        if let Some(target) = &node.otherwise
-            && !index.contains_key(target)
-        {
-            return Err(GraphError::UnknownNode(target.clone()));
+        if !node.otherwise.is_empty() {
+            validate_targets(&node.id, &node.otherwise, &index)?;
         }
         if let Step::Judge { config, .. } = &node.step {
             config.validate()?;
@@ -63,9 +60,11 @@ pub(crate) fn compile(
     let mut incoming = HashSet::new();
     for node in &nodes {
         for route in &node.routes {
-            incoming.insert(route.target().to_string());
+            for target in route.targets() {
+                incoming.insert(target.clone());
+            }
         }
-        if let Some(target) = &node.otherwise {
+        for target in &node.otherwise {
             incoming.insert(target.clone());
         }
     }
@@ -166,14 +165,16 @@ fn neighbors(
     }
     if matches!(kind, EdgeKind::Any) {
         for route in &node.routes {
-            if let Some(place) = index.get(route.target()) {
-                out.push(*place);
+            for target in route.targets() {
+                if let Some(place) = index.get(target.as_str()) {
+                    out.push(*place);
+                }
             }
         }
-        if let Some(target) = &node.otherwise
-            && let Some(place) = index.get(target.as_str())
-        {
-            out.push(*place);
+        for target in &node.otherwise {
+            if let Some(place) = index.get(target.as_str()) {
+                out.push(*place);
+            }
         }
     }
     out
@@ -258,9 +259,11 @@ fn incoming_ids(nodes: &[Node]) -> HashMap<&str, ()> {
     let mut incoming = HashMap::new();
     for node in nodes {
         for route in &node.routes {
-            incoming.insert(route.target(), ());
+            for target in route.targets() {
+                incoming.insert(target.as_str(), ());
+            }
         }
-        if let Some(target) = &node.otherwise {
+        for target in &node.otherwise {
             incoming.insert(target.as_str(), ());
         }
     }
@@ -282,7 +285,7 @@ impl Graph {
                 depends: node.depends.clone(),
                 step: step_spec(&node.step)?,
                 when: when_specs(&node.routes)?,
-                otherwise: node.otherwise.clone(),
+                otherwise: otherwise_spec(&node.otherwise),
             });
         }
         Ok(GraphSpec {
@@ -295,39 +298,89 @@ impl Graph {
 
     /// Build a graph from a spec. The same checks as [`GraphBuilder::build`] run.
     pub fn from_spec(spec: GraphSpec) -> Result<Self, GraphError> {
-        let mut nodes = Vec::with_capacity(spec.nodes.len());
-        for node in spec.nodes {
-            let id = node.id;
-            if !valid_key(&id) {
-                return Err(if id.is_empty() {
-                    GraphError::EmptyNodeId
-                } else {
-                    GraphError::BadId(id)
-                });
-            }
-            let write = node.write.unwrap_or_else(|| id.clone());
-            if !valid_key(&write) {
-                return Err(GraphError::BadId(write));
-            }
-            nodes.push(Node {
-                id,
-                step: step_from_spec(node.step),
-                write,
-                depends: node.depends,
-                visits: node.visits,
-                routes: node
-                    .when
-                    .into_iter()
-                    .map(|when| Route::Equals {
-                        path: when.path,
-                        expected: when.equals,
-                        target: when.target,
-                    })
-                    .collect(),
-                otherwise: node.otherwise,
+        from_spec_at(spec, 0)
+    }
+}
+
+fn from_spec_at(spec: GraphSpec, depth: u32) -> Result<Graph, GraphError> {
+    if depth > MAX_GRAPH_DEPTH {
+        return Err(GraphError::GraphDepth(MAX_GRAPH_DEPTH));
+    }
+    let mut nodes = Vec::with_capacity(spec.nodes.len());
+    for node in spec.nodes {
+        let id = node.id;
+        if !valid_key(&id) {
+            return Err(if id.is_empty() {
+                GraphError::EmptyNodeId
+            } else {
+                GraphError::BadId(id)
             });
         }
-        compile(spec.name, spec.require, Some(spec.output), nodes)
+        let write = node.write.unwrap_or_else(|| id.clone());
+        if !valid_key(&write) {
+            return Err(GraphError::BadId(write));
+        }
+        let mut routes = Vec::with_capacity(node.when.len());
+        for when in node.when {
+            let targets = targets_from_when(when.target, when.targets)?;
+            routes.push(Route::Equals {
+                path: when.path,
+                expected: when.equals,
+                targets,
+            });
+        }
+        nodes.push(Node {
+            id,
+            step: step_from_spec(node.step, depth)?,
+            write,
+            depends: node.depends,
+            visits: node.visits,
+            routes,
+            otherwise: node
+                .otherwise
+                .map(|spec| spec.targets().to_vec())
+                .unwrap_or_default(),
+        });
+    }
+    compile(spec.name, spec.require, Some(spec.output), nodes)
+}
+
+fn validate_targets(
+    owner: &str,
+    targets: &[String],
+    index: &HashMap<String, usize>,
+) -> Result<(), GraphError> {
+    if targets.is_empty() {
+        return Err(GraphError::EmptyRoute(owner.to_string()));
+    }
+    let mut seen = HashSet::new();
+    for target in targets {
+        if !seen.insert(target.as_str()) {
+            return Err(GraphError::DuplicateTarget(target.clone()));
+        }
+        if !index.contains_key(target) {
+            return Err(GraphError::UnknownNode(target.clone()));
+        }
+    }
+    Ok(())
+}
+
+fn otherwise_spec(targets: &[String]) -> Option<OtherwiseSpec> {
+    if targets.is_empty() {
+        None
+    } else {
+        Some(OtherwiseSpec::from_targets(targets.to_vec()))
+    }
+}
+
+fn targets_from_when(
+    target: Option<String>,
+    targets: Vec<String>,
+) -> Result<Vec<String>, GraphError> {
+    match (target, targets.is_empty()) {
+        (Some(one), true) => Ok(vec![one]),
+        (None, false) => Ok(targets),
+        _ => Err(GraphError::InvalidSpec),
     }
 }
 
@@ -361,6 +414,13 @@ fn step_spec(step: &Step) -> Result<StepSpec, GraphError> {
             template: template.clone(),
         },
         Step::Call { .. } => return Err(GraphError::NotSerializable),
+        Step::Subgraph { graph } => StepSpec::Subgraph {
+            graph: graph.to_spec()?,
+        },
+        Step::Fanout { items, graph } => StepSpec::Fanout {
+            items: items.clone(),
+            graph: graph.to_spec()?,
+        },
     })
 }
 
@@ -371,20 +431,32 @@ fn when_specs(routes: &[Route]) -> Result<Vec<WhenSpec>, GraphError> {
             Route::Equals {
                 path,
                 expected,
-                target,
-            } => out.push(WhenSpec {
-                path: path.clone(),
-                equals: expected.clone(),
-                target: target.clone(),
-            }),
+                targets,
+            } => {
+                let (target, targets) = spec_targets(targets);
+                out.push(WhenSpec {
+                    path: path.clone(),
+                    equals: expected.clone(),
+                    target,
+                    targets,
+                });
+            }
             Route::Pred { .. } => return Err(GraphError::NotSerializable),
         }
     }
     Ok(out)
 }
 
-fn step_from_spec(step: StepSpec) -> Step {
-    match step {
+fn spec_targets(targets: &[String]) -> (Option<String>, Vec<String>) {
+    if targets.len() == 1 {
+        (Some(targets[0].clone()), Vec::new())
+    } else {
+        (None, targets.to_vec())
+    }
+}
+
+fn step_from_spec(step: StepSpec, depth: u32) -> Result<Step, GraphError> {
+    Ok(match step {
         StepSpec::Agent { spec, prompt } => Step::Agent { spec, prompt },
         StepSpec::Complete { prompt } => Step::Complete { prompt },
         StepSpec::Judge { config, input } => Step::Judge { config, input },
@@ -399,5 +471,12 @@ fn step_from_spec(step: StepSpec) -> Step {
         },
         StepSpec::Tool { name, args } => Step::Tool { name, args },
         StepSpec::Map { template } => Step::Map { template },
-    }
+        StepSpec::Subgraph { graph } => Step::Subgraph {
+            graph: from_spec_at(graph, depth.saturating_add(1))?,
+        },
+        StepSpec::Fanout { items, graph } => Step::Fanout {
+            items,
+            graph: from_spec_at(graph, depth.saturating_add(1))?,
+        },
+    })
 }

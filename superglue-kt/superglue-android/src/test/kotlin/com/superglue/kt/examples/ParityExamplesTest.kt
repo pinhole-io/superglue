@@ -10,7 +10,7 @@ import org.junit.Test
 import java.io.File
 
 /**
- * JUnit counterparts for examples 38 and 40–44.
+ * JUnit counterparts for examples 38, 40–44, and 47.
  * Example 38 needs the provider key named in the test.
  * Examples 40 and 42 need `TYPESAFE_API_KEY`.
  * Example 41 needs `OPENAI_API_KEY`.
@@ -236,6 +236,39 @@ class ParityExamplesTest {
         }
     }
 
+    @Test
+    fun example47_incident_status() {
+        val openai = exampleApiKey()
+        if (openai.isEmpty()) {
+            println("Set OPENAI_API_KEY to run example 47.")
+            return
+        }
+        val typesafe = System.getenv("TYPESAFE_API_KEY").orEmpty()
+        val notes =
+            listOf(
+                "Checkout error rate rose to 8% at 14:10 UTC. The payments API returned HTTP 504.",
+                "The payments API was rolled back to build 481 at 14:27 UTC. The error rate fell to 1%.",
+                "Support has 12 open tickets about failed payments. No customer data loss was reported.",
+            )
+        val notesJson = Json.encodeToString(kotlinx.serialization.builtins.ListSerializer(String.serializer()), notes)
+        val baseUrl = baseUrlFor(openai, System.getenv("OPENAI_BASE_URL"))
+        val spec = if (typesafe.isEmpty()) summarySpec(exampleModel()) else judgedSpec(exampleModel())
+        if (typesafe.isEmpty()) {
+            println("TYPESAFE_API_KEY is unset. The graph summarizes the notes.")
+        } else {
+            println("The graph summarizes the notes, then judges the update.")
+        }
+        openExampleClient {
+            val config = it.copy(baseUrl = baseUrl)
+            if (typesafe.isEmpty()) config else config.copy(apiKeys = mapOf("typesafe" to typesafe))
+        }.use { client ->
+            println("Running the graph...")
+            val answer = client.runGraph(spec, """{"notes":$notesJson}""")
+            println("Status: $answer")
+            assertTrue(answer.isNotBlank() && answer != "null")
+        }
+    }
+
     private fun typesafeClient(key: String): SuperglueClient =
         SuperglueClient.open(
             ClientConfig(
@@ -388,6 +421,180 @@ class ParityExamplesTest {
                     "kind": "agent",
                     "spec": $writer,
                     "prompt": "Ticket:\n{ticket}\n\nDraft:\n{draft}\n\nSafety:\n{safety}\n\nTone:\n{tone}\n\nCoverage:\n{coverage}\n\nWrite the reply the customer should receive. Use at most 4 sentences. If the tone label is rude, rewrite the draft in a calm tone. If coverage.pass is false, add the missing answer. Do not invent a refund or a delivery date."
+                  }
+                }
+              ]
+            }
+            """.trimIndent()
+    }
+
+    private fun scribeJson(model: String): String {
+        val encoded = Json.encodeToString(String.serializer(), model)
+        return """
+            {
+              "name": "scribe",
+              "persona": "an on-call scribe who states only the facts in front of them",
+              "goals": [],
+              "instructions": [],
+              "constraints": [],
+              "model": $encoded,
+              "max_tool_rounds": 16,
+              "max_output_retries": 3,
+              "system_prompt_override": null,
+              "reasoning_effort": null
+            }
+            """.trimIndent()
+    }
+
+    private fun noteGraph(model: String): String {
+        val scribe = scribeJson(model)
+        return """
+            {
+              "name": "note",
+              "output": "line",
+              "nodes": [
+                {
+                  "id": "line",
+                  "visits": 1,
+                  "step": {
+                    "kind": "agent",
+                    "spec": $scribe,
+                    "prompt": "Write one sentence about this incident note. Use only facts from the note. Do not invent a root cause, an impact count, or a restoration time.\n{item}"
+                  }
+                }
+              ]
+            }
+            """.trimIndent()
+    }
+
+    private fun summarySpec(model: String): String {
+        val scribe = scribeJson(model)
+        val note = noteGraph(model)
+        return """
+            {
+              "name": "status",
+              "require": ["notes"],
+              "output": "update",
+              "nodes": [
+                {
+                  "id": "lines",
+                  "visits": 1,
+                  "step": {"kind": "fanout", "items": "notes", "graph": $note}
+                },
+                {
+                  "id": "update",
+                  "visits": 1,
+                  "depends": ["lines"],
+                  "step": {
+                    "kind": "agent",
+                    "spec": $scribe,
+                    "prompt": "Write an on-call status update in at most 4 sentences. Use only these notes. Do not invent a root cause, an impact count, or a restoration time.\n{lines}"
+                  }
+                }
+              ]
+            }
+            """.trimIndent()
+    }
+
+    private fun judgedSpec(model: String): String {
+        val scribe = scribeJson(model)
+        val note = noteGraph(model)
+        val judge =
+            """
+            {
+              "id": "status.grounded",
+              "model": "typesafe:jev-latest",
+              "timeout_ms": 400,
+              "on_error": "error",
+              "questions": {
+                "grounded": {
+                  "type": "noul",
+                  "instructions": "The update does not add a root cause, an impact count, or a restoration time that the notes do not state"
+                }
+              },
+              "outputs": [
+                {
+                  "kind": "noul",
+                  "name": "pass",
+                  "from": "grounded",
+                  "threshold": 0.5,
+                  "required": false
+                }
+              ]
+            }
+            """.trimIndent()
+        return """
+            {
+              "name": "status",
+              "require": ["notes"],
+              "output": "answer",
+              "nodes": [
+                {
+                  "id": "lines",
+                  "visits": 1,
+                  "step": {"kind": "fanout", "items": "notes", "graph": $note}
+                },
+                {
+                  "id": "update",
+                  "visits": 1,
+                  "depends": ["lines"],
+                  "step": {
+                    "kind": "agent",
+                    "spec": $scribe,
+                    "prompt": "Write an on-call status update in at most 4 sentences. Use only these notes. Do not invent a root cause, an impact count, or a restoration time.\n{lines}"
+                  }
+                },
+                {
+                  "id": "packet",
+                  "visits": 1,
+                  "depends": ["update"],
+                  "step": {"kind": "map", "template": "Notes:\n{lines}\n\nUpdate:\n{update}"}
+                },
+                {
+                  "id": "grade",
+                  "visits": 1,
+                  "depends": ["packet"],
+                  "step": {"kind": "judge", "input": "packet", "config": $judge},
+                  "when": [{"path": "pass", "equals": true, "target": "publish"}],
+                  "otherwise": "revise"
+                },
+                {
+                  "id": "publish",
+                  "write": "answer",
+                  "visits": 1,
+                  "step": {"kind": "map", "template": "{update}"}
+                },
+                {
+                  "id": "revise",
+                  "write": "update",
+                  "visits": 1,
+                  "step": {
+                    "kind": "agent",
+                    "spec": $scribe,
+                    "prompt": "Notes:\n{lines}\n\nCurrent update:\n{update}\n\nJudge:\n{grade}\n\nRewrite the update in at most 4 sentences. Remove any root cause, impact count, or restoration time that the notes do not state."
+                  }
+                },
+                {
+                  "id": "packet2",
+                  "visits": 1,
+                  "depends": ["revise"],
+                  "step": {"kind": "map", "template": "Notes:\n{lines}\n\nUpdate:\n{update}"}
+                },
+                {
+                  "id": "grade2",
+                  "visits": 1,
+                  "depends": ["packet2"],
+                  "step": {"kind": "judge", "input": "packet2", "config": $judge},
+                  "when": [{"path": "pass", "equals": true, "target": "publish"}],
+                  "otherwise": "hold"
+                },
+                {
+                  "id": "hold",
+                  "write": "answer",
+                  "visits": 1,
+                  "step": {
+                    "kind": "map",
+                    "template": "A person needs to confirm this status update before it is posted."
                   }
                 }
               ]

@@ -24,6 +24,8 @@ node examples/01_simple_completion.mjs
 `41_structured_output.mjs` needs `OPENAI_API_KEY`. It exits 0 when that key is unset.
 `43_graph.mjs` needs `OPENAI_API_KEY`. It drafts, then polishes. `TYPESAFE_API_KEY` adds a judge.
 `44_multi_judge.mjs` needs `OPENAI_API_KEY` and `TYPESAFE_API_KEY`. Three judges score one draft. It exits 0 when either key is unset.
+`46_graph_advanced.mjs` needs no API key. It joins an exclusive branch, leaves a loop, stops at a visit cap, starts two targets, runs a child graph, and fans out over an array.
+`47_incident_status.mjs` needs `OPENAI_API_KEY`. It exits 0 when that key is unset. `TYPESAFE_API_KEY` adds a judge and one rewrite.
 
 ## Example 21
 
