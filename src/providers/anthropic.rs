@@ -474,14 +474,17 @@ fn map_messages(messages: &[ChatMessage]) -> (Option<String>, Vec<Value>) {
             }
             "assistant" => {
                 if let Some(blocks) = &msg.provider_blocks {
-                    let mut content = blocks.clone();
-                    merge_assistant_tool_calls_into_blocks(&mut content, msg.tool_calls.as_ref());
-                    merge_assistant_text_into_blocks(&mut content, msg.content.as_ref());
+                    let mut content = crate::openai::anthropic_content_blocks(blocks);
                     if !content.is_empty() {
+                        merge_assistant_tool_calls_into_blocks(
+                            &mut content,
+                            msg.tool_calls.as_ref(),
+                        );
+                        merge_assistant_text_into_blocks(&mut content, msg.content.as_ref());
                         pending_user.flush(&mut out);
                         out.push(json!({"role": "assistant", "content": content}));
+                        continue;
                     }
-                    continue;
                 }
                 let mut blocks = Vec::new();
                 if let Some(c) = &msg.content
@@ -679,7 +682,7 @@ fn anthropic_supports_sampling_params(model: &str) -> bool {
 mod tests {
     use super::*;
     use crate::chat::ChatOptions;
-    use crate::openai::ChatMessage;
+    use crate::openai::{ChatMessage, MessageContent};
     use crate::providers::adapter::ProviderResponsesContext;
     use crate::providers::credentials::ProviderCredentials;
     use crate::providers::model_ref::ModelRef;
@@ -844,6 +847,48 @@ mod tests {
         let req = AnthropicProvider::new().build_responses_request(&ctx);
         assert_eq!(req.body["thinking"]["type"].as_str(), Some("enabled"));
         assert!(req.body["thinking"]["budget_tokens"].as_u64().unwrap_or(0) > 0);
+    }
+
+    #[test]
+    fn assistant_thinking_blocks_replay_in_order() {
+        let message = ChatMessage {
+            role: "assistant".into(),
+            content: Some(MessageContent::Text("done".into())),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            refusal: None,
+            provider_blocks: Some(vec![
+                json!({"type": "thinking", "thinking": "one", "signature": "sig-a"}),
+                json!({"type": "openai_reasoning", "reasoning_content": "skip-me"}),
+                json!({"type": "thinking", "thinking": "two", "signature": "sig-b"}),
+                json!({"type": "text", "text": "done"}),
+            ]),
+        };
+        let (_, mapped) = map_messages(&[ChatMessage::text("user", "hi"), message]);
+        let blocks = mapped[1]["content"].as_array().expect("assistant blocks");
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks[0]["signature"], "sig-a");
+        assert_eq!(blocks[1]["signature"], "sig-b");
+        assert_eq!(blocks[2]["text"], "done");
+    }
+
+    #[test]
+    fn openai_reasoning_envelope_does_not_replace_assistant_text() {
+        let message = ChatMessage {
+            role: "assistant".into(),
+            content: Some(MessageContent::Text("visible".into())),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            refusal: None,
+            provider_blocks: Some(vec![json!({
+                "type": "openai_reasoning",
+                "reasoning_content": "hidden"
+            })]),
+        };
+        let (_, mapped) = map_messages(&[message]);
+        assert_eq!(mapped[0]["content"][0]["text"], "visible");
     }
 
     #[test]

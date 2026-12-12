@@ -12,12 +12,19 @@ pub const PARTIAL_JSON_MAX: usize = 1024 * 1024;
 
 #[derive(Debug, Default)]
 pub struct AnthropicStreamAccumulator {
-    text: String,
+    /// Joined thinking text for callers that only need the display string.
     thinking: String,
-    thinking_signature: String,
-    tool_blocks: BTreeMap<u32, PartialToolBlock>,
+    blocks: BTreeMap<u32, StreamBlock>,
     finish_reason: Option<String>,
     usage: Option<proto::Usage>,
+}
+
+#[derive(Debug)]
+enum StreamBlock {
+    Text(String),
+    Thinking { thinking: String, signature: String },
+    Redacted { data: String },
+    Tool(PartialToolBlock),
 }
 
 #[derive(Debug, Default)]
@@ -58,23 +65,7 @@ impl AnthropicStreamAccumulator {
             "content_block_start" => {
                 let index = v.get("index").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
                 let block = v.get("content_block");
-                let block_type = block
-                    .and_then(|b| b.get("type"))
-                    .and_then(|t| t.as_str())
-                    .unwrap_or_default();
-                if block_type == "tool_use" {
-                    let entry = self.tool_blocks.entry(index).or_default();
-                    entry.id = block
-                        .and_then(|b| b.get("id"))
-                        .and_then(|x| x.as_str())
-                        .unwrap_or_default()
-                        .to_string();
-                    entry.name = block
-                        .and_then(|b| b.get("name"))
-                        .and_then(|x| x.as_str())
-                        .unwrap_or_default()
-                        .to_string();
-                }
+                self.start_block(index, block);
             }
             "content_block_delta" => {
                 let index = v.get("index").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
@@ -83,36 +74,30 @@ impl AnthropicStreamAccumulator {
                     .and_then(|d| d.get("type"))
                     .and_then(|t| t.as_str())
                     .unwrap_or_default();
-                if delta_type == "text_delta" {
-                    if let Some(t) = delta.and_then(|d| d.get("text")).and_then(|x| x.as_str()) {
-                        self.text.push_str(t);
-                        return Ok(Some(AnthropicStreamDelta::Text(t.to_string())));
-                    }
-                } else if delta_type == "thinking_delta" {
-                    if let Some(t) = delta
+                if delta_type == "text_delta"
+                    && let Some(t) = delta.and_then(|d| d.get("text")).and_then(|x| x.as_str())
+                {
+                    self.push_text(index, t);
+                    return Ok(Some(AnthropicStreamDelta::Text(t.to_string())));
+                } else if delta_type == "thinking_delta"
+                    && let Some(t) = delta
                         .and_then(|d| d.get("thinking"))
                         .and_then(|x| x.as_str())
-                    {
-                        self.thinking.push_str(t);
-                        return Ok(Some(AnthropicStreamDelta::Thinking(t.to_string())));
-                    }
-                } else if delta_type == "signature_delta" {
-                    if let Some(sig) = delta
+                {
+                    self.push_thinking(index, t);
+                    return Ok(Some(AnthropicStreamDelta::Thinking(t.to_string())));
+                } else if delta_type == "signature_delta"
+                    && let Some(sig) = delta
                         .and_then(|d| d.get("signature"))
                         .and_then(|x| x.as_str())
-                    {
-                        self.thinking_signature.push_str(sig);
-                    }
-                } else if delta_type == "input_json_delta" {
-                    if let Some(p) = delta
+                {
+                    self.push_signature(index, sig);
+                } else if delta_type == "input_json_delta"
+                    && let Some(p) = delta
                         .and_then(|d| d.get("partial_json"))
                         .and_then(|x| x.as_str())
-                    {
-                        let entry = self.tool_blocks.entry(index).or_default();
-                        if entry.partial_json.len() + p.len() <= PARTIAL_JSON_MAX {
-                            entry.partial_json.push_str(p);
-                        }
-                    }
+                {
+                    self.push_tool_json(index, p);
                 }
             }
             "message_delta" => {
@@ -183,20 +168,180 @@ impl AnthropicStreamAccumulator {
         &self.thinking
     }
 
+    fn start_block(&mut self, index: u32, block: Option<&Value>) {
+        let block_type = block
+            .and_then(|b| b.get("type"))
+            .and_then(|t| t.as_str())
+            .unwrap_or_default();
+        match block_type {
+            "tool_use" => {
+                let entry = PartialToolBlock {
+                    id: block
+                        .and_then(|b| b.get("id"))
+                        .and_then(|x| x.as_str())
+                        .unwrap_or_default()
+                        .to_string(),
+                    name: block
+                        .and_then(|b| b.get("name"))
+                        .and_then(|x| x.as_str())
+                        .unwrap_or_default()
+                        .to_string(),
+                    ..Default::default()
+                };
+                self.blocks.insert(index, StreamBlock::Tool(entry));
+            }
+            "thinking" => {
+                let thinking = block
+                    .and_then(|b| b.get("thinking"))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let signature = block
+                    .and_then(|b| b.get("signature"))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                if !thinking.is_empty() {
+                    self.thinking.push_str(&thinking);
+                }
+                self.blocks.insert(
+                    index,
+                    StreamBlock::Thinking {
+                        thinking,
+                        signature,
+                    },
+                );
+            }
+            "redacted_thinking" => {
+                let data = block
+                    .and_then(|b| b.get("data"))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                self.blocks.insert(index, StreamBlock::Redacted { data });
+            }
+            "text" => {
+                let text = block
+                    .and_then(|b| b.get("text"))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                self.blocks.insert(index, StreamBlock::Text(text));
+            }
+            _ => {}
+        }
+    }
+
+    fn push_text(&mut self, index: u32, text: &str) {
+        match self.blocks.get_mut(&index) {
+            Some(StreamBlock::Text(buf)) => buf.push_str(text),
+            _ => {
+                self.blocks
+                    .insert(index, StreamBlock::Text(text.to_string()));
+            }
+        }
+    }
+
+    fn push_thinking(&mut self, index: u32, text: &str) {
+        self.thinking.push_str(text);
+        match self.blocks.get_mut(&index) {
+            Some(StreamBlock::Thinking { thinking, .. }) => thinking.push_str(text),
+            _ => {
+                self.blocks.insert(
+                    index,
+                    StreamBlock::Thinking {
+                        thinking: text.to_string(),
+                        signature: String::new(),
+                    },
+                );
+            }
+        }
+    }
+
+    fn push_signature(&mut self, index: u32, signature: &str) {
+        match self.blocks.get_mut(&index) {
+            Some(StreamBlock::Thinking { signature: buf, .. }) => buf.push_str(signature),
+            _ => {
+                self.blocks.insert(
+                    index,
+                    StreamBlock::Thinking {
+                        thinking: String::new(),
+                        signature: signature.to_string(),
+                    },
+                );
+            }
+        }
+    }
+
+    fn push_tool_json(&mut self, index: u32, partial: &str) {
+        let entry = match self.blocks.entry(index) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(StreamBlock::Tool(PartialToolBlock::default()))
+            }
+        };
+        let StreamBlock::Tool(tool) = entry else {
+            return;
+        };
+        if tool.partial_json.len() + partial.len() <= PARTIAL_JSON_MAX {
+            tool.partial_json.push_str(partial);
+        }
+    }
+
     #[must_use]
     pub fn into_round_outcome(self) -> super::adapter::StreamRoundOutcome {
-        let tool_calls: Vec<ToolCall> = self
-            .tool_blocks
-            .values()
-            .map(|b| ToolCall {
-                id: b.id.clone(),
-                kind: "function".to_string(),
-                function: FunctionCall {
-                    name: b.name.clone(),
-                    arguments: b.partial_json.clone(),
-                },
-            })
-            .collect();
+        let mut tool_calls = Vec::new();
+        let mut provider_blocks = Vec::new();
+        let mut text = String::new();
+        for block in self.blocks.into_values() {
+            match block {
+                StreamBlock::Text(part) => {
+                    if part.is_empty() {
+                        continue;
+                    }
+                    text.push_str(&part);
+                    provider_blocks.push(serde_json::json!({"type": "text", "text": part}));
+                }
+                StreamBlock::Thinking {
+                    thinking,
+                    signature,
+                } => {
+                    if thinking.is_empty() && signature.is_empty() {
+                        continue;
+                    }
+                    let mut value = serde_json::json!({"type": "thinking", "thinking": thinking});
+                    if !signature.is_empty() {
+                        value["signature"] = serde_json::json!(signature);
+                    }
+                    provider_blocks.push(value);
+                }
+                StreamBlock::Redacted { data } => {
+                    if data.is_empty() {
+                        continue;
+                    }
+                    provider_blocks
+                        .push(serde_json::json!({"type": "redacted_thinking", "data": data}));
+                }
+                StreamBlock::Tool(tool) => {
+                    tool_calls.push(ToolCall {
+                        id: tool.id.clone(),
+                        kind: "function".to_string(),
+                        function: FunctionCall {
+                            name: tool.name.clone(),
+                            arguments: tool.partial_json.clone(),
+                        },
+                    });
+                    let input: Value = serde_json::from_str(&tool.partial_json)
+                        .unwrap_or_else(|_| serde_json::json!({}));
+                    provider_blocks.push(serde_json::json!({
+                        "type": "tool_use",
+                        "id": tool.id,
+                        "name": tool.name,
+                        "input": input,
+                    }));
+                }
+            }
+        }
         let finish_reason = if !tool_calls.is_empty() {
             Some("tool_calls".to_string())
         } else {
@@ -208,30 +353,6 @@ impl AnthropicStreamAccumulator {
                 }
             })
         };
-        let thinking = self.thinking;
-        let thinking_signature = self.thinking_signature;
-        let text = self.text;
-        let mut provider_blocks = Vec::new();
-        if !thinking.is_empty() || !thinking_signature.is_empty() {
-            let mut block = serde_json::json!({"type": "thinking", "thinking": thinking});
-            if !thinking_signature.is_empty() {
-                block["signature"] = serde_json::json!(thinking_signature);
-            }
-            provider_blocks.push(block);
-        }
-        if !text.is_empty() {
-            provider_blocks.push(serde_json::json!({"type": "text", "text": text.clone()}));
-        }
-        for b in self.tool_blocks.values() {
-            let input: Value =
-                serde_json::from_str(&b.partial_json).unwrap_or_else(|_| serde_json::json!({}));
-            provider_blocks.push(serde_json::json!({
-                "type": "tool_use",
-                "id": b.id,
-                "name": b.name,
-                "input": input,
-            }));
-        }
         super::adapter::StreamRoundOutcome {
             content: text,
             tool_calls,
@@ -243,5 +364,42 @@ impl AnthropicStreamAccumulator {
                 Some(provider_blocks)
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interleaved_thinking_keeps_each_signature_and_redacted_block() {
+        let mut acc = AnthropicStreamAccumulator::new();
+        for event in [
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"first"}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig-a"}}"#,
+            r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"echo"}}"#,
+            r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"x\":1}"}}"#,
+            r#"{"type":"content_block_start","index":2,"content_block":{"type":"redacted_thinking","data":"redacted"}}"#,
+            r#"{"type":"content_block_start","index":3,"content_block":{"type":"thinking","thinking":""}}"#,
+            r#"{"type":"content_block_delta","index":3,"delta":{"type":"thinking_delta","thinking":"second"}}"#,
+            r#"{"type":"content_block_delta","index":3,"delta":{"type":"signature_delta","signature":"sig-b"}}"#,
+            r#"{"type":"content_block_start","index":4,"content_block":{"type":"text","text":""}}"#,
+            r#"{"type":"content_block_delta","index":4,"delta":{"type":"text_delta","text":"done"}}"#,
+        ] {
+            acc.apply_sse_data(event).unwrap();
+        }
+        let outcome = acc.into_round_outcome();
+        let blocks = outcome.provider_blocks.expect("blocks");
+        assert_eq!(blocks[0]["thinking"], "first");
+        assert_eq!(blocks[0]["signature"], "sig-a");
+        assert_eq!(blocks[1]["type"], "tool_use");
+        assert_eq!(blocks[2]["type"], "redacted_thinking");
+        assert_eq!(blocks[2]["data"], "redacted");
+        assert_eq!(blocks[3]["thinking"], "second");
+        assert_eq!(blocks[3]["signature"], "sig-b");
+        assert_eq!(blocks[4]["text"], "done");
+        assert_eq!(outcome.content, "done");
+        assert_eq!(outcome.tool_calls.len(), 1);
     }
 }

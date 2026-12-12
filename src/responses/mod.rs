@@ -126,9 +126,28 @@ pub struct ResponseStreamOutcome {
     pub model_used: String,
 }
 
+#[derive(Debug, Clone)]
+pub enum ResponseInputItem {
+    Message {
+        role: String,
+        content: Value,
+    },
+    FunctionCall {
+        call_id: String,
+        name: String,
+        arguments: String,
+    },
+    FunctionCallOutput {
+        call_id: String,
+        output: String,
+    },
+    /// Exact provider object. Used for reasoning items so the cache prefix stays stable.
+    Raw(Value),
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub enum ResponseInputItem {
+enum TaggedResponseInput {
     Message {
         role: String,
         #[serde(default)]
@@ -143,6 +162,74 @@ pub enum ResponseInputItem {
         call_id: String,
         output: String,
     },
+}
+
+impl From<TaggedResponseInput> for ResponseInputItem {
+    fn from(item: TaggedResponseInput) -> Self {
+        match item {
+            TaggedResponseInput::Message { role, content } => Self::Message { role, content },
+            TaggedResponseInput::FunctionCall {
+                call_id,
+                name,
+                arguments,
+            } => Self::FunctionCall {
+                call_id,
+                name,
+                arguments,
+            },
+            TaggedResponseInput::FunctionCallOutput { call_id, output } => {
+                Self::FunctionCallOutput { call_id, output }
+            }
+        }
+    }
+}
+
+impl Serialize for ResponseInputItem {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self {
+            Self::Raw(value) => value.serialize(serializer),
+            Self::Message { role, content } => TaggedResponseInput::Message {
+                role: role.clone(),
+                content: content.clone(),
+            }
+            .serialize(serializer),
+            Self::FunctionCall {
+                call_id,
+                name,
+                arguments,
+            } => TaggedResponseInput::FunctionCall {
+                call_id: call_id.clone(),
+                name: name.clone(),
+                arguments: arguments.clone(),
+            }
+            .serialize(serializer),
+            Self::FunctionCallOutput { call_id, output } => {
+                TaggedResponseInput::FunctionCallOutput {
+                    call_id: call_id.clone(),
+                    output: output.clone(),
+                }
+                .serialize(serializer)
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ResponseInputItem {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        if value.get("type").and_then(Value::as_str) == Some("reasoning") {
+            return Ok(Self::Raw(value));
+        }
+        let tagged: TaggedResponseInput =
+            serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+        Ok(Self::from(tagged))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1263,6 +1350,11 @@ pub(crate) fn chat_messages_to_response_input(messages: &[ChatMessage]) -> Respo
             continue;
         }
         if msg.role == "assistant" {
+            if let Some(blocks) = &msg.provider_blocks {
+                for item in crate::openai::responses_reasoning_items(blocks) {
+                    items.push(ResponseInputItem::Raw(item));
+                }
+            }
             if let Some(content) = msg
                 .content
                 .as_ref()
@@ -1413,6 +1505,7 @@ struct ResponsesStreamRound {
     chat_tool_dispatch: stream_tools::StreamingToolDispatch,
     chat_finish_reason: Option<String>,
     provider_blocks: Option<Vec<Value>>,
+    reasoning_trace: crate::openai::ReasoningTrace,
     /// Set once a terminal SSE event arrives so the reader stops instead of
     /// waiting for the provider to close the connection.
     terminal: bool,
@@ -1670,6 +1763,7 @@ fn apply_chat_completion_chunk_event(
         round_state.response_id = chunk.id.clone();
     }
     for choice in &chunk.choices {
+        round_state.reasoning_trace.observe_delta(&choice.delta);
         if let Some(text) = choice.delta.reasoning_text() {
             round_state.reasoning.push_str(&text);
             on_reasoning_delta(text);
@@ -1791,6 +1885,9 @@ async fn apply_responses_stream_event(
                 round_state.response_id = id.to_string();
             }
             if let Some(output) = v.pointer("/response/output") {
+                if let Some(items) = crate::openai::reasoning_items_from_output(output) {
+                    round_state.provider_blocks = Some(items);
+                }
                 let parsed = parse_response_output_items(output);
                 if !parsed.is_empty() {
                     round_state.raw_output = parsed;
@@ -2120,6 +2217,9 @@ where
         }
 
         merge_chat_tool_dispatch(&mut round_state);
+        if round_state.provider_blocks.is_none() {
+            round_state.provider_blocks = round_state.reasoning_trace.to_provider_blocks();
+        }
 
         finish_responses_round(&llm, &model_ref, &round_state);
         return Ok(StreamedRound::Complete(Box::new(round_state), model_used));
@@ -3511,6 +3611,47 @@ mod tests {
 
         let resolved = resolve_round_function_calls(&round_state);
         assert_eq!(resolved[0].call_id, "call_xyz");
+    }
+
+    #[test]
+    fn assistant_reasoning_item_is_replayed_before_the_function_call() {
+        let messages = vec![ChatMessage {
+            role: "assistant".into(),
+            content: None,
+            tool_calls: Some(vec![ToolCall {
+                id: "call_1".into(),
+                kind: "function".into(),
+                function: FunctionCall {
+                    name: "echo".into(),
+                    arguments: "{}".into(),
+                },
+            }]),
+            tool_call_id: None,
+            name: None,
+            refusal: None,
+            provider_blocks: Some(vec![json!({
+                "type": "reasoning",
+                "id": "rs_1",
+                "encrypted_content": "blob",
+                "summary": []
+            })]),
+        }];
+        let ResponseInput::Items(items) = chat_messages_to_response_input(&messages) else {
+            panic!("expected items");
+        };
+        assert_eq!(items.len(), 2);
+        let ResponseInputItem::Raw(reasoning) = &items[0] else {
+            panic!("expected raw reasoning");
+        };
+        assert_eq!(reasoning["encrypted_content"], "blob");
+        let ResponseInputItem::FunctionCall { call_id, .. } = &items[1] else {
+            panic!("expected function call");
+        };
+        assert_eq!(call_id, "call_1");
+        let wire = serde_json::to_value(&items[0]).unwrap();
+        assert!(wire.get("Raw").is_none());
+        assert_eq!(wire["type"], "reasoning");
+        assert_eq!(wire["id"], "rs_1");
     }
 
     #[test]

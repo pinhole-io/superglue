@@ -1,5 +1,13 @@
 //! OpenAI-compatible chat completion types (full `POST /v1/chat/completions` spec).
 
+#[path = "traces.rs"]
+mod traces;
+
+pub(crate) use traces::{
+    ReasoningTrace, anthropic_content_blocks, openai_wire_messages, provider_blocks_from_chat_json,
+    reasoning_items_from_output, responses_reasoning_items,
+};
+
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
@@ -621,7 +629,7 @@ fn nonempty_text(s: Option<&str>) -> Option<&str> {
     s.filter(|text| !text.is_empty())
 }
 
-fn text_from_reasoning_value(value: &Value) -> Option<String> {
+pub(crate) fn text_from_reasoning_value(value: &Value) -> Option<String> {
     match value {
         Value::String(text) if !text.is_empty() => Some(text.clone()),
         Value::Object(_) => ["text", "content", "summary"]

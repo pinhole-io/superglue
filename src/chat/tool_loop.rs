@@ -353,6 +353,7 @@ where
         };
         let mut anthropic_acc =
             crate::providers::anthropic_stream::AnthropicStreamAccumulator::new();
+        let mut reasoning_trace = crate::openai::ReasoningTrace::default();
         let mut round_finish: Option<String> = None;
         let mut round_usage: Option<proto::Usage> = None;
         let mut stream_done = false;
@@ -518,6 +519,7 @@ where
                                     fail_partial(ChatError::Serde(e), &messages, injected_prefix)
                                 })?;
                             for choice in &chunk.choices {
+                                reasoning_trace.observe_delta(&choice.delta);
                                 if let Some(text) = choice.delta.reasoning_text() {
                                     on_reasoning_delta(text.clone());
                                     emit_reasoning_delta(
@@ -594,7 +596,7 @@ where
                 tool_calls,
                 finish_reason: round_finish,
                 usage: round_usage,
-                provider_blocks: None,
+                provider_blocks: reasoning_trace.to_provider_blocks(),
             }
         };
         finish_llm_round(

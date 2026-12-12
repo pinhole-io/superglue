@@ -10,8 +10,8 @@ use serde_json::{Value, json};
 use crate::chat::reasoning::{normalize_reasoning_effort_str, supports_chat_sampling_params};
 use crate::http::join_base_url;
 use crate::openai::{
-    ChatCompletionResponse, ChatMessage, ChatTool, ResponseFormat, StopSequence, StreamOptions,
-    ToolChoice,
+    ChatCompletionResponse, ChatTool, ResponseFormat, StopSequence, StreamOptions, ToolChoice,
+    openai_wire_messages, provider_blocks_from_chat_json, reasoning_items_from_output,
 };
 
 use super::adapter::{
@@ -109,9 +109,10 @@ impl LlmProvider for OpenAiCompatProvider {
         let sampling = supports_chat_sampling_params(&ctx.model_ref.model)
             && supports_chat_sampling_params(&ctx.model_ref.raw);
 
+        let wire_messages = openai_wire_messages(ctx.messages);
         let req_ref = ChatCompletionRequestRef {
             model: &wire_model,
-            messages: ctx.messages,
+            messages: &wire_messages,
             tools: tools_ref,
             tool_choice: options.tool_choice.as_ref(),
             parallel_tool_calls: options.parallel_tool_calls,
@@ -174,7 +175,7 @@ impl LlmProvider for OpenAiCompatProvider {
             usage,
             finish_reason: choice.finish_reason.clone(),
             stop_reason: None,
-            provider_blocks: None,
+            provider_blocks: provider_blocks_from_chat_json(json),
         })
     }
 
@@ -259,7 +260,7 @@ impl LlmProvider for OpenAiCompatProvider {
             id,
             output,
             usage,
-            provider_blocks: None,
+            provider_blocks: json.get("output").and_then(reasoning_items_from_output),
         })
     }
 
@@ -310,7 +311,7 @@ fn merge_extra_json(body: &mut Value, extra: &Value) {
 #[derive(Serialize)]
 struct ChatCompletionRequestRef<'a> {
     model: &'a str,
-    messages: &'a [ChatMessage],
+    messages: &'a [Value],
     #[serde(skip_serializing_if = "Option::is_none")]
     tools: Option<&'a [ChatTool]>,
     #[serde(skip_serializing_if = "Option::is_none")]
