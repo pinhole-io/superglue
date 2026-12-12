@@ -170,6 +170,25 @@ pub fn supported_reasoning_efforts(model: &str) -> &'static [&'static str] {
     }
 }
 
+/// Levels a tool-using Chat Completions caller may offer.
+///
+/// `gpt-6-luna` rejects function tools unless the effort is `none`.
+/// The Responses path can still send the wider [`supported_reasoning_efforts`] table.
+#[must_use]
+pub fn chat_tool_reasoning_efforts(model: &str) -> &'static [&'static str] {
+    if chat_tools_require_none(model) {
+        &["none"]
+    } else {
+        supported_reasoning_efforts(model)
+    }
+}
+
+/// `gpt-6-luna` and a dated snapshot of that id.
+fn chat_tools_require_none(model: &str) -> bool {
+    let name = model_name(model);
+    name == "gpt-6-luna" || name.starts_with("gpt-6-luna-")
+}
+
 /// Normalize a parsed effort for the given model, downgrading to the nearest
 /// lower supported value when the model does not accept the requested level.
 #[must_use]
@@ -253,6 +272,20 @@ mod tests {
         assert!(!supports_chat_sampling_params("gpt-6-luna"));
         assert_eq!(
             supported_reasoning_efforts("openai:gpt-6-luna"),
+            ["none", "minimal", "low", "medium", "high", "xhigh"]
+        );
+    }
+
+    #[test]
+    fn gpt6_luna_chat_tools_accept_only_none() {
+        assert_eq!(chat_tool_reasoning_efforts("gpt-6-luna"), ["none"]);
+        assert_eq!(chat_tool_reasoning_efforts("openai:gpt-6-luna"), ["none"]);
+        assert_eq!(
+            chat_tool_reasoning_efforts("openai:gpt-6-luna-2026-12-01"),
+            ["none"]
+        );
+        assert_eq!(
+            chat_tool_reasoning_efforts("openai:gpt-5.4"),
             ["none", "minimal", "low", "medium", "high", "xhigh"]
         );
     }
