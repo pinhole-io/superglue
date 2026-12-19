@@ -291,13 +291,20 @@ struct ResponseCreateRequest {
 }
 
 fn reasoning_from_options(options: &ChatOptions) -> Option<ResponseReasoning> {
-    options
-        .reasoning_effort
-        .as_ref()
-        .map(|effort| ResponseReasoning {
-            effort: effort.clone(),
-            summary: options.reasoning_summary.api_value().map(str::to_string),
-        })
+    let effort = options.reasoning_effort.as_deref()?.trim();
+    if effort.is_empty() {
+        return None;
+    }
+    let normalized = crate::chat::reasoning::normalize_reasoning_effort_str(&options.model, effort)
+        .or_else(|| {
+            let is_none = crate::chat::reasoning::ReasoningEffort::parse(effort)
+                == Some(crate::chat::reasoning::ReasoningEffort::None);
+            (!is_none).then(|| effort.to_string())
+        })?;
+    Some(ResponseReasoning {
+        effort: normalized,
+        summary: options.reasoning_summary.api_value().map(str::to_string),
+    })
 }
 
 fn response_cache_key(options: &ChatOptions) -> Option<String> {
@@ -2270,8 +2277,38 @@ pub async fn stream_complete_with_tools<FO, FR>(
     guardrails: &GuardrailRegistry,
     caller_messages: Vec<ChatMessage>,
     options: &ChatOptions,
+    on_delta: FO,
+    on_reasoning_delta: FR,
+) -> Result<StreamToolOutcome, ResponseError>
+where
+    FO: FnMut(String) + Send,
+    FR: FnMut(String) + Send,
+{
+    stream_complete_with_tools_at_boundary(
+        http,
+        registry,
+        hooks,
+        guardrails,
+        caller_messages,
+        options,
+        on_delta,
+        on_reasoning_delta,
+        None,
+    )
+    .await
+}
+
+/// Stream a Responses API tool loop and allow bounded messages at each safe round boundary.
+pub async fn stream_complete_with_tools_at_boundary<FO, FR>(
+    http: &HttpClient,
+    registry: &ToolRegistry,
+    hooks: &HookRegistry,
+    guardrails: &GuardrailRegistry,
+    caller_messages: Vec<ChatMessage>,
+    options: &ChatOptions,
     mut on_delta: FO,
     mut on_reasoning_delta: FR,
+    round_boundary: Option<crate::chat::RoundBoundary>,
 ) -> Result<StreamToolOutcome, ResponseError>
 where
     FO: FnMut(String) + Send,
@@ -2629,15 +2666,16 @@ where
                 });
             }
 
+            let mut chain_reset = false;
             if let Some(store) = &options.image_store {
                 let store = store.lock().await;
                 if crate::images::attach_vision_from_tool_results(&mut messages, &store) > 0 {
                     reset_chain_after_context_mutation(&mut previous_response_id, &mut tool_input);
-                    continue;
+                    chain_reset = true;
                 }
             }
 
-            if options.condense_tool_messages {
+            if !chain_reset && options.condense_tool_messages {
                 let len_before = messages.len();
                 condense_tool_round(
                     &mut messages,
@@ -2647,19 +2685,30 @@ where
                 );
                 if messages.len() != len_before {
                     reset_chain_after_context_mutation(&mut previous_response_id, &mut tool_input);
-                    continue;
+                    chain_reset = true;
                 }
             }
-            if previous_response_id
-                .as_ref()
-                .is_some_and(|id| !id.is_empty())
-            {
-                tool_input = Some(outputs);
-            } else {
-                tracing::warn!(
-                    "responses: missing response_id after tool round; next call uses full history"
-                );
-                tool_input = None;
+            if !chain_reset {
+                if previous_response_id
+                    .as_ref()
+                    .is_some_and(|id| !id.is_empty())
+                {
+                    tool_input = Some(outputs);
+                } else {
+                    tracing::warn!(
+                        "responses: missing response_id after tool round; next call uses full history"
+                    );
+                    tool_input = None;
+                }
+            }
+            if let Some(boundary) = &round_boundary {
+                let injected = boundary().await.map_err(|e| {
+                    fail_response_partial(ResponseError::Chat(e), &messages, injected_prefix)
+                })?;
+                if !injected.is_empty() {
+                    messages.extend(injected);
+                    reset_chain_after_context_mutation(&mut previous_response_id, &mut tool_input);
+                }
             }
             continue;
         }

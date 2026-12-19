@@ -86,6 +86,21 @@ const GPT5_EFFORTS: [ReasoningEffort; 6] = [
     ReasoningEffort::XHigh,
 ];
 
+const GPT6_2_ASTRA_EFFORTS: [ReasoningEffort; 5] = [
+    ReasoningEffort::Low,
+    ReasoningEffort::Medium,
+    ReasoningEffort::High,
+    ReasoningEffort::XHigh,
+    ReasoningEffort::Max,
+];
+
+const GPT6_ASTRA_EFFORTS: [ReasoningEffort; 4] = [
+    ReasoningEffort::Low,
+    ReasoningEffort::Medium,
+    ReasoningEffort::High,
+    ReasoningEffort::XHigh,
+];
+
 const O_SERIES_EFFORTS: [ReasoningEffort; 3] = [
     ReasoningEffort::Low,
     ReasoningEffort::Medium,
@@ -111,6 +126,22 @@ fn model_name(model: &str) -> String {
         Some((_, rest)) if !rest.is_empty() => rest.to_string(),
         _ => lower,
     }
+}
+
+fn bare_model_name(model: &str) -> String {
+    let name = model_name(model);
+    name.rsplit('/').next().unwrap_or(name.as_str()).to_string()
+}
+
+fn is_gpt6_2_astra(model: &str) -> bool {
+    let bare = bare_model_name(model);
+    bare == "gpt-6.2-astra" || bare.starts_with("gpt-6.2-astra-")
+}
+
+fn is_gpt6_astra(model: &str) -> bool {
+    let bare = bare_model_name(model);
+    (bare.starts_with("gpt-6.") || bare.starts_with("gpt-6-"))
+        && (bare.ends_with("-astra") || bare.contains("-astra-"))
 }
 
 fn is_gpt5_family(model: &str) -> bool {
@@ -143,7 +174,11 @@ pub fn supports_chat_sampling_params(model: &str) -> bool {
 }
 
 fn supported_efforts(model: &str) -> &'static [ReasoningEffort] {
-    if is_gpt5_family(model) {
+    if is_gpt6_2_astra(model) {
+        &GPT6_2_ASTRA_EFFORTS
+    } else if is_gpt6_astra(model) {
+        &GPT6_ASTRA_EFFORTS
+    } else if is_gpt5_family(model) {
         &GPT5_EFFORTS
     } else if is_o_series(model) {
         &O_SERIES_EFFORTS
@@ -159,7 +194,11 @@ fn supported_efforts(model: &str) -> &'static [ReasoningEffort] {
 /// An empty slice means SuperGlue has no table for the model.
 #[must_use]
 pub fn supported_reasoning_efforts(model: &str) -> &'static [&'static str] {
-    if is_gpt5_family(model) {
+    if is_gpt6_2_astra(model) {
+        &["low", "medium", "high", "xhigh", "max"]
+    } else if is_gpt6_astra(model) {
+        &["low", "medium", "high", "xhigh"]
+    } else if is_gpt5_family(model) {
         &["none", "minimal", "low", "medium", "high", "xhigh"]
     } else if is_o_series(model) {
         &["low", "medium", "high"]
@@ -287,6 +326,58 @@ mod tests {
         assert_eq!(
             chat_tool_reasoning_efforts("openai:gpt-5.4"),
             ["none", "minimal", "low", "medium", "high", "xhigh"]
+        );
+    }
+
+    #[test]
+    fn gpt6_astra_rejects_none_and_supports_low_through_xhigh() {
+        assert_eq!(
+            supported_reasoning_efforts("openai:gpt-6.3-astra"),
+            ["low", "medium", "high", "xhigh"]
+        );
+        assert_eq!(
+            supported_reasoning_efforts("gpt-6.3-astra-2026-12-01"),
+            ["low", "medium", "high", "xhigh"]
+        );
+        assert_eq!(
+            normalize_reasoning_effort_str("openai:gpt-6.3-astra", "none").as_deref(),
+            Some("low")
+        );
+        assert_eq!(
+            normalize_reasoning_effort_str("openai:gpt-6.3-astra", "minimal").as_deref(),
+            Some("low")
+        );
+        assert_eq!(
+            normalize_reasoning_effort_str("openai:gpt-6.3-astra", "high").as_deref(),
+            Some("high")
+        );
+    }
+
+    #[test]
+    fn gpt6_2_astra_rejects_none_and_supports_low_through_max() {
+        assert_eq!(
+            supported_reasoning_efforts("openai:gpt-6.2-astra"),
+            ["low", "medium", "high", "xhigh", "max"]
+        );
+        assert_eq!(
+            supported_reasoning_efforts("gpt-6.2-astra-2026-12-01"),
+            ["low", "medium", "high", "xhigh", "max"]
+        );
+        assert_eq!(
+            normalize_reasoning_effort_str("openai:gpt-6.2-astra", "none").as_deref(),
+            Some("low")
+        );
+        assert_eq!(
+            normalize_reasoning_effort_str("openai:gpt-6.2-astra", "minimal").as_deref(),
+            Some("low")
+        );
+        assert_eq!(
+            normalize_reasoning_effort_str("openai:gpt-6.2-astra", "max").as_deref(),
+            Some("max")
+        );
+        assert_eq!(
+            normalize_reasoning_effort_str("openai:gpt-6.4-astra", "none").as_deref(),
+            Some("low")
         );
     }
 
