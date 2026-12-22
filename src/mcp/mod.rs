@@ -176,6 +176,11 @@ impl McpSession {
         &self.label
     }
 
+    /// List tools from the server once.
+    pub(crate) async fn list_tools(&self) -> Result<Vec<McpToolDef>, McpError> {
+        self.peer.list_all_tools().await.map_err(McpError::from)
+    }
+
     /// List tools from the server and register each as [`McpTool`] in `registry`.
     pub async fn register_tools(
         self: &Arc<Self>,
@@ -192,7 +197,19 @@ impl McpSession {
         prefix: Option<&str>,
         include: impl Fn(&str) -> bool,
     ) -> Result<Vec<String>, McpError> {
-        let tools = self.peer.list_all_tools().await?;
+        let tools = self.list_tools().await?;
+        self.register_tools_from_list(registry, prefix, &tools, include)
+            .await
+    }
+
+    /// Register a subset of already-fetched MCP tools into `registry`.
+    pub(crate) async fn register_tools_from_list(
+        self: &Arc<Self>,
+        registry: &ToolRegistry,
+        prefix: Option<&str>,
+        tools: &[McpToolDef],
+        include: impl Fn(&str) -> bool,
+    ) -> Result<Vec<String>, McpError> {
         let prefix = prefix.unwrap_or(&self.label);
         let mut registered = Vec::new();
         for tool in tools {
@@ -205,7 +222,7 @@ impl McpSession {
                 session: Arc::clone(self),
                 registered_name: reg_name.clone(),
                 mcp_name: tool.name.to_string(),
-                spec: mcp_tool_to_spec(&tool, &reg_name),
+                spec: mcp_tool_to_spec(tool, &reg_name),
             };
             registry.register(Arc::new(mcp_tool)).await?;
             registered.push(reg_name);

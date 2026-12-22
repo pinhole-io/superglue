@@ -1,10 +1,22 @@
 //! Example 10: Rich structured JSON from multiple tools.
 
-mod support;
+#[path = "support/api_key.rs"]
+mod api_key;
+#[path = "support/base_url.rs"]
+mod base_url_support;
+#[path = "support/fn_tool.rs"]
+mod fn_tool;
+#[path = "support/model.rs"]
+mod model_support;
+#[path = "support/usage.rs"]
+mod usage_support;
 
+use api_key::require_api_key;
+use fn_tool::FnTool;
+use model_support::model;
 use serde_json::json;
 use superglue::tools::ToolSpec;
-use support::{FnTool, model, require_api_key, usage_line};
+use usage_support::usage_line;
 
 fn quote(ticker: &str) -> Option<serde_json::Value> {
     match ticker {
@@ -41,7 +53,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = superglue::Client::builder()
         .api_key(require_api_key())
         .model(model())
-        .base_url(support::base_url())
+        .base_url(base_url_support::base_url())
         .system_prompt(
             "You are a financial assistant. Always use the available tools to retrieve real data before answering.",
         )

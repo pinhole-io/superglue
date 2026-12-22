@@ -139,9 +139,10 @@ impl From<proto::ToolSpec> for ToolSpec {
 // ---------------------------------------------------------------------------
 
 /// What the chat loop should do when a tool's handler returns an error.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum OnToolError {
     /// Propagate the error immediately, aborting the run. (default)
+    #[default]
     FailFast,
     /// Append the error as the tool result and let the model continue.
     Skip,
@@ -153,12 +154,6 @@ pub enum OnToolError {
         /// Base delay in milliseconds for the first retry. Doubles each attempt.
         initial_delay_ms: u64,
     },
-}
-
-impl Default for OnToolError {
-    fn default() -> Self {
-        OnToolError::FailFast
-    }
 }
 
 /// Per-tool error policy attached to a registered tool.

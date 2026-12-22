@@ -9,8 +9,22 @@
  */
 export declare const __napiBindingTarget: 'native' | 'wasm32-wasi' | 'wasm32-wasip1'
 
+export interface AgentEngineInit {
+  baseUrl?: string | undefined | null
+  model?: string | undefined | null
+  maxRetries?: number | undefined | null
+  retryInitialDelayMs?: number | undefined | null
+  retryMaxDelayMs?: number | undefined | null
+  retryMultiplier?: number | undefined | null
+  requestsPerSecond?: number | undefined | null
+  timeoutSecs?: number | undefined | null
+  connectTimeoutSecs?: number | undefined | null
+  poolMaxIdlePerHost?: number | undefined | null
+  poolIdleTimeoutSecs?: number | undefined | null
+  reasoningEffort?: string | undefined | null
+}
 export declare class AgentEngine {
-  constructor(spec: AgentSpecJs, apiKey: string, baseUrl?: string | undefined | null, model?: string | undefined | null, maxRetries?: number | undefined | null, retryInitialDelayMs?: number | undefined | null, retryMaxDelayMs?: number | undefined | null, retryMultiplier?: number | undefined | null, requestsPerSecond?: number | undefined | null, timeoutSecs?: number | undefined | null, connectTimeoutSecs?: number | undefined | null, poolMaxIdlePerHost?: number | undefined | null, poolIdleTimeoutSecs?: number | undefined | null, reasoningEffort?: string | undefined | null, statusEmitter?: StatusEmitterJs | undefined | null)
+  constructor(spec: AgentSpecJs, apiKey: string, init?: AgentEngineInit | undefined | null, statusEmitter?: StatusEmitterJs | undefined | null)
   registerTool(name: string, description: string, parameters: any, callback: JsonCallback, staticTool?: boolean | undefined | null): Promise<void>
   registerHook(stage: string, handler: JsonCallback, name?: string | undefined | null, errorStrategy?: string | undefined | null): Promise<void>
   registerGuardrail(handler: GuardrailCallback, stage?: string | undefined | null, name?: string | undefined | null): Promise<void>
@@ -19,8 +33,17 @@ export declare class AgentEngine {
 }
 export type JsAgentEngine = AgentEngine
 
+export interface AgentSpecInit {
+  goals?: Array<string> | undefined | null
+  constraints?: Array<string> | undefined | null
+  model?: string | undefined | null
+  maxToolRounds?: number | undefined | null
+  maxOutputRetries?: number | undefined | null
+  systemPrompt?: string | undefined | null
+  reasoningEffort?: string | undefined | null
+}
 export declare class AgentSpecJs {
-  constructor(name: string, persona: string, goals: Array<string> | undefined | null, constraints: Array<string> | undefined | null, model: string, maxToolRounds: number, maxOutputRetries: number, systemPrompt?: string | undefined | null, reasoningEffort?: string | undefined | null)
+  constructor(name: string, persona: string, init?: AgentSpecInit | undefined | null)
   get name(): string
   get persona(): string
   get goals(): Array<string>
@@ -32,8 +55,37 @@ export declare class AgentSpecJs {
   compileSystemPrompt(): string
 }
 
+export interface ClientInit {
+  baseUrl?: string | undefined | null
+  systemPrompt?: string | undefined | null
+  maxToolRounds?: number | undefined | null
+  maxRetries?: number | undefined | null
+  retryInitialDelayMs?: number | undefined | null
+  retryMaxDelayMs?: number | undefined | null
+  retryMultiplier?: number | undefined | null
+  requestsPerSecond?: number | undefined | null
+  timeoutSecs?: number | undefined | null
+  connectTimeoutSecs?: number | undefined | null
+  maxOutputRetries?: number | undefined | null
+  poolMaxIdlePerHost?: number | undefined | null
+  poolIdleTimeoutSecs?: number | undefined | null
+  reasoningEffort?: string | undefined | null
+  modelFallbackModels?: Array<string> | undefined | null
+  apiKeys?: Record<string, string> | undefined | null
+  requestsPerSecondFor?: Record<string, number> | undefined | null
+  maxUploadBytes?: number | undefined | null
+  toolMode?: string | undefined | null
+  toolRouteModel?: string | undefined | null
+  condenseToolMessages?: boolean | undefined | null
+  aaakToolCondensing?: boolean | undefined | null
+  summarizeContextEnabled?: boolean | undefined | null
+  summarizeContextThreshold?: number | undefined | null
+  summarizeContextKeepRecent?: number | undefined | null
+  aaakCompressionEnabled?: boolean | undefined | null
+  aaakCompressionModel?: string | undefined | null
+}
 export declare class Client {
-  constructor(apiKey: string, model?: string | undefined, baseUrl?: string | undefined, systemPrompt?: string | undefined | null, maxToolRounds?: number | undefined | null, maxRetries?: number | undefined | null, retryInitialDelayMs?: number | undefined | null, retryMaxDelayMs?: number | undefined | null, retryMultiplier?: number | undefined | null, requestsPerSecond?: number | undefined | null, timeoutSecs?: number | undefined | null, connectTimeoutSecs?: number | undefined | null, maxOutputRetries?: number | undefined | null, poolMaxIdlePerHost?: number | undefined | null, poolIdleTimeoutSecs?: number | undefined | null, reasoningEffort?: string | undefined | null, statusEmitter?: StatusEmitterJs | undefined | null, modelFallbackModels?: Array<string> | undefined | null, apiKeys?: Record<string, string> | undefined | null, requestsPerSecondFor?: Record<string, number> | undefined | null, maxUploadBytes?: number | undefined | null, toolMode?: string | undefined, toolRouteModel?: string | undefined | null, condenseToolMessages?: boolean | undefined | null, aaakToolCondensing?: boolean | undefined | null, summarizeContextEnabled?: boolean | undefined | null, summarizeContextThreshold?: number | undefined | null, summarizeContextKeepRecent?: number | undefined | null, aaakCompressionEnabled?: boolean | undefined | null, aaakCompressionModel?: string | undefined | null)
+  constructor(apiKey: string, model?: string | undefined, init?: ClientInit | undefined | null, statusEmitter?: StatusEmitterJs | undefined | null)
   uploadFile(path: string, purpose?: string | undefined | null, provider?: string | undefined | null): Promise<UploadedFileJs>
   static messageWithFileBytes(filename: string, fileBytes: Buffer, text?: string | undefined | null): any
   /** Register a tool: `callback` receives JSON args and returns a JSON object (or Promise of). */

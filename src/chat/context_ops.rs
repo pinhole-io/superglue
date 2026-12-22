@@ -16,7 +16,10 @@ use crate::providers::{ProviderCredentials, parse_model_ref};
 use crate::systemone::{Noul, Questions, SystemOneRequest, clip_state, noul_yes, system_one};
 use crate::tools::ToolSpec;
 
-use super::{ChatError, ChatOptions, ContextBlockProvider, ContextEventLogger, provider_chat_post};
+use super::{
+    ChatError, ChatOptions, ContextBlockProvider, ContextEventLogger, ProviderChatCall,
+    provider_chat_post_normalized,
+};
 
 /// Use a fast LLM to select relevant tools; falls back to all dynamic tools on error.
 pub async fn resolve_tool_route(
@@ -81,47 +84,26 @@ pub async fn resolve_tool_route(
     route_options.model = route_model.to_string();
     route_options.max_completion_tokens = Some(256);
 
-    let response = match provider_chat_post(
+    let normalized = match provider_chat_post_normalized(ProviderChatCall {
         http,
         credentials,
-        &messages,
-        None,
-        None,
-        &route_options,
+        messages: &messages,
+        tool_specs: None,
+        chat_tools: None,
+        chat_tools_raw: None,
+        options: &route_options,
         request_id,
-        0,
-        false,
-    )
+        round: 0,
+    })
     .await
     {
-        Ok((val, _)) => val,
+        Ok((n, _)) => n,
         Err(e) => {
             warn!(
                 error = %e,
                 count = dynamic_specs.len(),
                 "tool routing failed; falling back to all dynamic tools"
             );
-            return dynamic_specs.to_vec();
-        }
-    };
-
-    let provider = match crate::chat::resolve_chat_provider(
-        &crate::providers::parse_model_ref(route_model),
-        credentials,
-    ) {
-        Ok(provider) => provider,
-        Err(e) => {
-            warn!(
-                error = %e,
-                "tool routing provider unavailable; falling back to all dynamic tools"
-            );
-            return dynamic_specs.to_vec();
-        }
-    };
-    let normalized = match provider.parse_chat_response(&response) {
-        Ok(n) => n,
-        Err(e) => {
-            warn!(error = %e, "tool routing parse failed; falling back to all dynamic tools");
             return dynamic_specs.to_vec();
         }
     };
@@ -243,53 +225,65 @@ fn auxiliary_chat_options(base: &ChatOptions, model: &str) -> ChatOptions {
     opts
 }
 
+#[inline]
+fn count_utf8_chars(s: &str) -> usize {
+    s.bytes().filter(|&b| (b & 0xc0) != 0x80).count()
+}
+
+fn estimate_single_message_chars(message: &ChatMessage) -> usize {
+    let content_chars = message
+        .content
+        .as_ref()
+        .map_or(0, estimate_message_content_chars);
+    let tool_call_chars = message.tool_calls.as_ref().map_or(0, |calls| {
+        calls
+            .iter()
+            .map(|call| {
+                count_utf8_chars(&call.function.name)
+                    + count_utf8_chars(&call.function.arguments)
+                    + count_utf8_chars(&call.id)
+            })
+            .sum()
+    });
+    count_utf8_chars(&message.role) + content_chars + tool_call_chars + 16
+}
+
 /// Approximate the serialized context size without depending on a tokenizer.
 pub(crate) fn estimate_context_chars(messages: &[ChatMessage]) -> usize {
-    messages
-        .iter()
-        .map(|message| {
-            let content_chars = message
-                .content
-                .as_ref()
-                .map_or(0, estimate_message_content_chars);
-            let tool_call_chars = message.tool_calls.as_ref().map_or(0, |calls| {
-                calls
-                    .iter()
-                    .map(|call| {
-                        call.function.name.chars().count()
-                            + call.function.arguments.chars().count()
-                            + call.id.chars().count()
-                    })
-                    .sum()
-            });
-            message.role.chars().count() + content_chars + tool_call_chars + 16
-        })
-        .sum()
+    messages.iter().map(estimate_single_message_chars).sum()
+}
+
+fn context_chars_exceeds(messages: &[ChatMessage], max_chars: usize) -> bool {
+    let mut total = 0usize;
+    for message in messages {
+        total = total.saturating_add(estimate_single_message_chars(message));
+        if total > max_chars {
+            return true;
+        }
+    }
+    false
 }
 
 fn estimate_message_content_chars(content: &MessageContent) -> usize {
     match content {
-        MessageContent::Text(text) => text.chars().count(),
+        MessageContent::Text(text) => count_utf8_chars(text),
         MessageContent::Parts(parts) => parts.iter().map(estimate_content_part_chars).sum(),
     }
 }
 
 fn estimate_content_part_chars(part: &ContentPart) -> usize {
     match part {
-        ContentPart::Text { text } => text.chars().count(),
-        ContentPart::ImageUrl { image_url } => image_url.url.chars().count(),
+        ContentPart::Text { text } => count_utf8_chars(text),
+        ContentPart::ImageUrl { image_url } => count_utf8_chars(&image_url.url),
         ContentPart::ImageRef { hash, filename } => {
-            hash.chars().count() + filename.as_deref().map_or(0, |name| name.chars().count())
+            count_utf8_chars(hash) + filename.as_deref().map_or(0, count_utf8_chars)
         }
         ContentPart::File { file } => {
-            file.file_data.as_deref().map_or(0, |d| d.chars().count())
-                + file.file_id.as_deref().map_or(0, |id| id.chars().count())
-                + file
-                    .filename
-                    .as_deref()
-                    .map_or(0, |name| name.chars().count())
+            file.file_data.as_deref().map_or(0, count_utf8_chars)
+                + file.file_id.as_deref().map_or(0, count_utf8_chars)
+                + file.filename.as_deref().map_or(0, count_utf8_chars)
         }
-        ContentPart::InputAudio { input_audio } => input_audio.data.chars().count(),
+        ContentPart::InputAudio { input_audio } => count_utf8_chars(&input_audio.data),
     }
 }
 
@@ -314,7 +308,7 @@ fn over_size_budget(
         (Some(window), fill, Some(tokens)) if fill > 0 && window > 0 => {
             context_fill_percent(tokens, window) >= fill
         }
-        _ => config.max_chars == 0 || estimate_context_chars(messages) > config.max_chars,
+        _ => config.max_chars == 0 || context_chars_exceeds(messages, config.max_chars),
     }
 }
 
@@ -384,20 +378,35 @@ fn transcript_line(message: &ChatMessage) -> String {
     format!("{role}: {text}")
 }
 
+/// Inputs for [`maybe_summarize_messages`] besides the mutable message list.
+pub(crate) struct SummarizeMessagesCall<'a> {
+    pub http: &'a HttpClient,
+    pub credentials: &'a ProviderCredentials,
+    pub config: &'a SummarizeContextConfig,
+    pub aaak_enabled: bool,
+    pub aaak_model: Option<&'a str>,
+    pub summarize_model: &'a str,
+    pub options: &'a ChatOptions,
+    pub request_id: &'a str,
+    pub last_prompt_tokens: Option<u32>,
+}
+
 /// Compress old messages when over the configured context-size budget.
-#[allow(clippy::too_many_arguments)]
 pub async fn maybe_summarize_messages(
-    http: &HttpClient,
-    credentials: &ProviderCredentials,
     messages: &mut Vec<ChatMessage>,
-    config: &SummarizeContextConfig,
-    aaak_enabled: bool,
-    aaak_model: Option<&str>,
-    summarize_model: &str,
-    options: &ChatOptions,
-    request_id: &str,
-    last_prompt_tokens: Option<u32>,
+    call: SummarizeMessagesCall<'_>,
 ) -> Result<bool, ChatError> {
+    let SummarizeMessagesCall {
+        http,
+        credentials,
+        config,
+        aaak_enabled,
+        aaak_model,
+        summarize_model,
+        options,
+        request_id,
+        last_prompt_tokens,
+    } = call;
     if !should_summarize(messages, config, last_prompt_tokens) {
         return Ok(false);
     }
@@ -456,26 +465,18 @@ pub async fn maybe_summarize_messages(
 
         let sum_options = auxiliary_chat_options(options, summarize_model);
 
-        let (val, _) = provider_chat_post(
+        let (normalized, _) = provider_chat_post_normalized(ProviderChatCall {
             http,
             credentials,
-            &api_messages,
-            None,
-            None,
-            &sum_options,
+            messages: &api_messages,
+            tool_specs: None,
+            chat_tools: None,
+            chat_tools_raw: None,
+            options: &sum_options,
             request_id,
-            0,
-            false,
-        )
+            round: 0,
+        })
         .await?;
-
-        let provider = crate::chat::resolve_chat_provider(
-            &crate::providers::parse_model_ref(summarize_model),
-            credentials,
-        )?;
-        let normalized = provider
-            .parse_chat_response(&val)
-            .map_err(|e| ChatError::Http(crate::http::Error::InvalidJson(e.to_string())))?;
         let text = normalized.content.unwrap_or_default();
         if text.trim().is_empty() {
             return Ok(false);
@@ -549,26 +550,18 @@ async fn compress_messages_aaak(
     let mut compress_options = auxiliary_chat_options(options, compress_model);
     compress_options.max_completion_tokens = Some(512);
 
-    let (val, _) = provider_chat_post(
+    let (normalized, _) = provider_chat_post_normalized(ProviderChatCall {
         http,
         credentials,
-        &messages,
-        None,
-        None,
-        &compress_options,
+        messages: &messages,
+        tool_specs: None,
+        chat_tools: None,
+        chat_tools_raw: None,
+        options: &compress_options,
         request_id,
-        0,
-        false,
-    )
+        round: 0,
+    })
     .await?;
-
-    let provider = crate::chat::resolve_chat_provider(
-        &crate::providers::parse_model_ref(compress_model),
-        credentials,
-    )?;
-    let normalized = provider
-        .parse_chat_response(&val)
-        .map_err(|e| ChatError::Http(crate::http::Error::InvalidJson(e.to_string())))?;
 
     Ok(normalized.content.unwrap_or_default().trim().to_string())
 }
@@ -587,14 +580,61 @@ pub fn condense_tool_round(
     context_block_provider: Option<&ContextBlockProvider>,
     context_event_logger: Option<&ContextEventLogger>,
 ) {
+    let Some(assistant_idx) = crate::context::condensable_round_start(messages) else {
+        if let Some(provider) = context_block_provider {
+            let context_block = provider.render();
+            if !context_block.trim().is_empty()
+                && let Some(message) = messages.last_mut()
+                && message.role == "user"
+                && let Some(MessageContent::Text(content)) = message.content.as_mut()
+            {
+                content.push_str("\n\n");
+                content.push_str(&context_block);
+            }
+        }
+        return;
+    };
+
     let len_before = messages.len();
-    let chars_before = estimate_context_chars(messages);
-    let original = messages.clone();
+    let round_chars_before = estimate_context_chars(&messages[assistant_idx..]);
+    let saved_sys0_content =
+        if aaak_tool_condensing && messages.first().is_some_and(|m| m.role == "system") {
+            messages[0].content.clone()
+        } else {
+            None
+        };
+    let has_sys0 = aaak_tool_condensing && messages.first().is_some_and(|m| m.role == "system");
+    let sys_chars_before = if has_sys0 {
+        estimate_context_chars(&messages[..1])
+    } else {
+        0
+    };
+    let saved_round = messages[assistant_idx..].to_vec();
+
     condense_round(messages, aaak_tool_condensing);
-    let chars_after = estimate_context_chars(messages);
-    if messages.len() != len_before && !condense_saves_enough(chars_before, chars_after) {
-        *messages = original;
+
+    let round_chars_after = if messages.len() > assistant_idx {
+        estimate_context_chars(&messages[assistant_idx..])
+    } else {
+        0
+    };
+    let sys_chars_after = if has_sys0 {
+        estimate_context_chars(&messages[..1])
+    } else {
+        0
+    };
+    let delta_before = round_chars_before + sys_chars_before;
+    let delta_after = round_chars_after + sys_chars_after;
+
+    if messages.len() != len_before && !condense_saves_enough(delta_before, delta_after) {
+        messages.truncate(assistant_idx);
+        messages.extend(saved_round);
+        if has_sys0 && let Some(sys) = messages.first_mut() {
+            sys.content = saved_sys0_content;
+        }
         if let Some(logger) = context_event_logger {
+            let chars_before = estimate_context_chars(messages);
+            let chars_after = chars_before - delta_before + delta_after;
             logger.log(format!(
                 "context condense skipped before_messages={} before_chars={} after_chars={} aaak={}",
                 len_before, chars_before, chars_after, aaak_tool_condensing
@@ -611,6 +651,8 @@ pub fn condense_tool_round(
     if messages.len() != len_before
         && let Some(logger) = context_event_logger
     {
+        let chars_after = estimate_context_chars(messages);
+        let chars_before = chars_after - delta_after + delta_before;
         logger.log(format!(
             "context condense before_messages={} after_messages={} before_chars={} after_chars={} aaak={}",
             len_before,

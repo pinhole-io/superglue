@@ -1175,12 +1175,24 @@ class AgentSpec:
         the persona, goals, and constraints are formatted into a structured
         prompt.
         """
-        rust_spec = self._to_rust()
-        return rust_spec.compile_system_prompt()
+        return self._rust.compile_system_prompt()
 
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
+
+    def _rust_cache_key(self) -> tuple[Any, ...]:
+        return (
+            self.name,
+            self.persona,
+            tuple(self.goals),
+            tuple(self.constraints),
+            self.model,
+            self.max_tool_rounds,
+            self.max_output_retries,
+            self.system_prompt,
+            self.reasoning_effort,
+        )
 
     def _to_rust(self) -> _RustAgentSpec:
         return _RustAgentSpec(
@@ -1198,7 +1210,13 @@ class AgentSpec:
     # Keep a cached property so Client.run_agent can reach the Rust object.
     @property
     def _rust(self) -> _RustAgentSpec:
-        return self._to_rust()
+        key = self._rust_cache_key()
+        cached = getattr(self, "_cached_rust_entry", None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        rust_spec = self._to_rust()
+        object.__setattr__(self, "_cached_rust_entry", (key, rust_spec))
+        return rust_spec
 
 
 # ---------------------------------------------------------------------------
@@ -2443,6 +2461,9 @@ class GlueLLM:
             status_emitter=client_kwargs.get("status_emitter"),
             **{k: v for k, v in client_kwargs.items() if k != "status_emitter"},
         )
+        self._clients: dict[tuple[str, str | None], Client] = {
+            (self._default_model, self._default_system_prompt): self._client
+        }
         self._embed_http: httpx.AsyncClient | None = None
 
     def _embed_client(self) -> httpx.AsyncClient:
@@ -2468,16 +2489,23 @@ class GlueLLM:
     def _client_for(self, *, model: str | None, system_prompt: str | None) -> Client:
         m = _strip_provider(model) if model else self._default_model
         sp = system_prompt if system_prompt is not None else self._default_system_prompt
-        if m == self._default_model and sp == self._default_system_prompt:
-            return self._client
-        return Client(
+        key = (m or self._default_model, sp)
+        cached = self._clients.get(key)
+        if cached is not None:
+            return cached
+        client = Client(
             api_key=self._api_key,
-            model=m or self._default_model,
+            model=key[0],
             base_url=self._base_url,
             system_prompt=sp,
             status_emitter=self._status_emitter,
             **self._client_kwargs,
         )
+        if len(self._clients) >= 64:
+            self._clients.clear()
+            self._clients[(self._default_model, self._default_system_prompt)] = self._client
+        self._clients[key] = client
+        return client
 
     async def complete(self, *args: Any, **kwargs: Any) -> CompleteResult:
         """Run a chat completion (gluellm-compatible kwargs)."""

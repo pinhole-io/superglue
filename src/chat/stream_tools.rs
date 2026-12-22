@@ -18,6 +18,64 @@ struct PartialToolCall {
     kind: String,
     name: String,
     arguments: String,
+    json_state: JsonFragmentState,
+}
+
+#[derive(Debug, Default)]
+struct JsonFragmentState {
+    started: bool,
+    is_container: bool,
+    depth: usize,
+    in_string: bool,
+    escaped: bool,
+}
+
+impl JsonFragmentState {
+    fn feed(&mut self, chunk: &str) {
+        for &b in chunk.as_bytes() {
+            if !self.started {
+                if b.is_ascii_whitespace() {
+                    continue;
+                }
+                self.started = true;
+                if b == b'{' || b == b'[' {
+                    self.is_container = true;
+                    self.depth = 1;
+                }
+                continue;
+            }
+            if !self.is_container || self.depth == 0 {
+                continue;
+            }
+            if self.in_string {
+                if self.escaped {
+                    self.escaped = false;
+                } else if b == b'\\' {
+                    self.escaped = true;
+                } else if b == b'"' {
+                    self.in_string = false;
+                }
+            } else {
+                match b {
+                    b'"' => self.in_string = true,
+                    b'{' | b'[' => self.depth += 1,
+                    b'}' | b']' => self.depth = self.depth.saturating_sub(1),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn might_be_complete(&self) -> bool {
+        if !self.started {
+            return false;
+        }
+        if self.is_container {
+            self.depth == 0 && !self.in_string
+        } else {
+            true
+        }
+    }
 }
 
 impl PartialToolCall {
@@ -41,20 +99,17 @@ fn partial_is_ready(partial: &PartialToolCall, boundary: bool) -> bool {
     if partial.name.is_empty() {
         return false;
     }
-    let raw = partial.arguments.trim();
-    if raw.is_empty() {
-        return boundary;
+    if boundary {
+        return true;
     }
-    serde_json::from_str::<Value>(raw).is_ok() || boundary
+    if !partial.json_state.might_be_complete() {
+        return false;
+    }
+    let raw = partial.arguments.trim();
+    !raw.is_empty() && serde_json::from_str::<Value>(raw).is_ok()
 }
 
 impl ToolCallAccumulator {
-    #[must_use]
-    #[allow(dead_code)]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     #[must_use]
     pub fn max_index(&self) -> Option<u32> {
         self.by_index.keys().next_back().copied()
@@ -75,12 +130,12 @@ impl ToolCallAccumulator {
                 }
                 if let Some(args) = &func.arguments {
                     entry.arguments.push_str(args);
+                    entry.json_state.feed(args);
                 }
             }
         }
     }
 
-    #[must_use]
     pub fn indices(&self) -> impl Iterator<Item = u32> + '_ {
         self.by_index.keys().copied()
     }
@@ -121,18 +176,21 @@ impl StreamingToolDispatch {
         if let (Some(prior), Some(current)) = (prior_max, new_max)
             && current > prior
         {
-            for index in 0..current {
+            let earlier: Vec<u32> = self
+                .accumulator
+                .indices()
+                .take_while(|&index| index < current)
+                .collect();
+            for index in earlier {
                 if let Some(tc) = self.take_if_ready(index, true) {
                     ready.push(tc);
                 }
             }
         }
 
-        if let Some(max_index) = new_max {
-            for index in 0..=max_index {
-                if let Some(tc) = self.take_if_ready(index, false) {
-                    ready.push(tc);
-                }
+        for delta in deltas {
+            if let Some(tc) = self.take_if_ready(delta.index, false) {
+                ready.push(tc);
             }
         }
 
@@ -204,7 +262,7 @@ mod tests {
 
     #[test]
     fn accumulator_merges_fragments_by_index() {
-        let mut acc = ToolCallAccumulator::new();
+        let mut acc = ToolCallAccumulator::default();
         acc.push_deltas(&[
             StreamToolCallDelta {
                 index: 0,

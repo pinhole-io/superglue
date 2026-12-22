@@ -56,16 +56,14 @@ console.log("=".repeat(60));
 const spec = new AgentSpecJs(
   "DeepThinker",
   "a careful analyst who thinks step-by-step",
-  ["Give precise, well-reasoned answers"],
-  null,
-  model,
-  16,
-  3,
-  null,
-  "high",
+  {
+    goals: ["Give precise, well-reasoned answers"],
+    model,
+    reasoningEffort: "high",
+  },
 );
 
-const agent = new AgentEngine(spec, apiKey, undefined, model);
+const agent = new AgentEngine(spec, apiKey, { model });
 const agentResult = await agent.run(
   "Why might exponential backoff beat fixed-interval retry?",
 );

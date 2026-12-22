@@ -56,29 +56,49 @@ impl ModelCatalogCache {
         credentials: &ProviderCredentials,
         provider: ProviderId,
     ) -> GatewayResult<Vec<Value>> {
-        if let Some(models) = self.cached(provider) {
+        self.provider_models_arc(http, credentials, provider)
+            .await
+            .map(|models| models.as_ref().clone())
+    }
+
+    /// Shared model list for one provider without cloning the cached vector.
+    pub async fn provider_models_arc(
+        &self,
+        http: &HttpClient,
+        credentials: &ProviderCredentials,
+        provider: ProviderId,
+    ) -> GatewayResult<Arc<Vec<Value>>> {
+        if let Some(models) = self.cached_arc(provider) {
             return Ok(models);
         }
         let _guard = self.gate.lock().await;
-        if let Some(models) = self.cached(provider) {
+        if let Some(models) = self.cached_arc(provider) {
             return Ok(models);
         }
-        let models = fetch_provider_models(http, credentials, provider).await?;
-        self.store(provider, models.clone());
+        let models = Arc::new(fetch_provider_models(http, credentials, provider).await?);
+        self.store_arc(provider, Arc::clone(&models));
         Ok(models)
     }
 
-    /// Fetch every configured provider. Keep the previous list when a fetch fails.
+    /// Fetch every configured provider concurrently. Keep the previous list when a fetch fails.
     pub async fn refresh_all(&self, http: &HttpClient, credentials: &ProviderCredentials) {
         let _guard = self.gate.lock().await;
-        let mut configured = 0_u32;
+        let providers: Vec<ProviderId> = ProviderId::ALL
+            .into_iter()
+            .filter(|provider| credentials.has_key(*provider))
+            .collect();
+        let configured = providers.len();
+        let results =
+            futures_util::future::join_all(providers.into_iter().map(|provider| async move {
+                (
+                    provider,
+                    fetch_provider_models(http, credentials, provider).await,
+                )
+            }))
+            .await;
         let mut stored = 0_u32;
-        for provider in ProviderId::ALL {
-            if !credentials.has_key(provider) {
-                continue;
-            }
-            configured += 1;
-            match fetch_provider_models(http, credentials, provider).await {
+        for (provider, result) in results {
+            match result {
                 Ok(models) => {
                     self.store(provider, models);
                     stored += 1;
@@ -101,33 +121,48 @@ impl ModelCatalogCache {
         http: &HttpClient,
         target: &ProxyListTarget,
     ) -> GatewayResult<Vec<Value>> {
-        if let Some(models) = self.cached_proxy(&target.slug) {
+        self.proxy_models_arc(http, target)
+            .await
+            .map(|models| models.as_ref().clone())
+    }
+
+    /// Shared model list for one proxy slug without cloning the cached vector.
+    pub async fn proxy_models_arc(
+        &self,
+        http: &HttpClient,
+        target: &ProxyListTarget,
+    ) -> GatewayResult<Arc<Vec<Value>>> {
+        if let Some(models) = self.cached_proxy_arc(&target.slug) {
             return Ok(models);
         }
         let _guard = self.gate.lock().await;
-        if let Some(models) = self.cached_proxy(&target.slug) {
+        if let Some(models) = self.cached_proxy_arc(&target.slug) {
             return Ok(models);
         }
-        let models = fetch_proxy_models(http, target).await?;
-        self.store_proxy(&target.slug, models.clone());
+        let models = Arc::new(fetch_proxy_models(http, target).await?);
+        self.store_proxy_arc(&target.slug, Arc::clone(&models));
         Ok(models)
     }
 
-    /// Fetch every enabled proxy. Keep the previous list when a fetch fails.
+    /// Fetch every enabled proxy concurrently. Keep the previous list when a fetch fails.
     pub async fn refresh_proxies(&self, http: &HttpClient, targets: &[ProxyListTarget]) {
         if targets.is_empty() {
             return;
         }
         let _guard = self.gate.lock().await;
+        let results = futures_util::future::join_all(targets.iter().map(|target| async move {
+            (target.slug.as_str(), fetch_proxy_models(http, target).await)
+        }))
+        .await;
         let mut stored = 0_u32;
-        for target in targets {
-            match fetch_proxy_models(http, target).await {
+        for (slug, result) in results {
+            match result {
                 Ok(models) => {
-                    self.store_proxy(&target.slug, models);
+                    self.store_proxy(slug, models);
                     stored += 1;
                 }
                 Err(err) => warn!(
-                    slug = %target.slug,
+                    slug = %slug,
                     error = %err,
                     "failed to refresh the proxy model catalog"
                 ),
@@ -146,34 +181,42 @@ impl ModelCatalogCache {
             .remove(slug);
     }
 
-    fn cached(&self, provider: ProviderId) -> Option<Vec<Value>> {
+    fn cached_arc(&self, provider: ProviderId) -> Option<Arc<Vec<Value>>> {
         self.slots
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(&provider)
-            .map(|models| models.as_ref().clone())
+            .cloned()
     }
 
     fn store(&self, provider: ProviderId, models: Vec<Value>) {
+        self.store_arc(provider, Arc::new(models));
+    }
+
+    fn store_arc(&self, provider: ProviderId, models: Arc<Vec<Value>>) {
         self.slots
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(provider, Arc::new(models));
+            .insert(provider, models);
     }
 
-    fn cached_proxy(&self, slug: &str) -> Option<Vec<Value>> {
+    fn cached_proxy_arc(&self, slug: &str) -> Option<Arc<Vec<Value>>> {
         self.proxy_slots
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(slug)
-            .map(|models| models.as_ref().clone())
+            .cloned()
     }
 
     fn store_proxy(&self, slug: &str, models: Vec<Value>) {
+        self.store_proxy_arc(slug, Arc::new(models));
+    }
+
+    fn store_proxy_arc(&self, slug: &str, models: Arc<Vec<Value>>) {
         self.proxy_slots
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(slug.to_string(), Arc::new(models));
+            .insert(slug.to_string(), models);
     }
 }
 

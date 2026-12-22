@@ -8,8 +8,8 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 use crate::gateway::db::{
-    ApiKeyListItem, BudgetRecord, ProfileRecord, ProfileRouteStep, ProxyProviderRecord,
-    UsageRecord, UserRecord,
+    ApiKeyListItem, BudgetRecord, CreateProfileParams, ProfileRecord, ProfileRouteStep,
+    ProxyProviderRecord, UpdateProfileParams, UsageRecord, UserRecord,
 };
 use crate::gateway::error::{GatewayError, GatewayResult};
 
@@ -197,26 +197,23 @@ impl RemoteClient {
             #[serde(skip_serializing_if = "Option::is_none")]
             profile_id: Option<Option<&'a str>>,
         }
-        self.patch_json(
-            &format!("/v1/users/{user_id}"),
-            &Body {
-                alias,
-                profile_id: profile_id.map(|p| p),
-            },
-        )
-        .await
+        self.patch_json(&format!("/v1/users/{user_id}"), &Body { alias, profile_id })
+            .await
     }
 
     pub async fn create_profile(
         &self,
-        name: &str,
-        description: Option<&str>,
-        allowed_models: &[String],
-        routes: &[ProfileRouteStep],
-        budget_id: Option<&str>,
-        max_reasoning_effort: Option<&str>,
-        enabled: bool,
+        params: CreateProfileParams<'_>,
     ) -> GatewayResult<ProfileRecord> {
+        let CreateProfileParams {
+            name,
+            description,
+            allowed_models,
+            routes,
+            budget_id,
+            max_reasoning_effort,
+            enabled,
+        } = params;
         #[derive(serde::Serialize)]
         struct Body<'a> {
             name: &'a str,
@@ -252,15 +249,18 @@ impl RemoteClient {
 
     pub async fn update_profile(
         &self,
-        profile_id: &str,
-        name: Option<&str>,
-        description: Option<Option<&str>>,
-        allowed_models: Option<&[String]>,
-        routes: Option<&[ProfileRouteStep]>,
-        budget_id: Option<Option<&str>>,
-        max_reasoning_effort: Option<Option<&str>>,
-        enabled: Option<bool>,
+        params: UpdateProfileParams<'_>,
     ) -> GatewayResult<ProfileRecord> {
+        let UpdateProfileParams {
+            profile_id,
+            name,
+            description,
+            allowed_models,
+            routes,
+            budget_id,
+            max_reasoning_effort,
+            enabled,
+        } = params;
         #[derive(serde::Serialize)]
         struct Body<'a> {
             #[serde(skip_serializing_if = "Option::is_none")]
@@ -372,7 +372,7 @@ impl RemoteClient {
             &Body {
                 active,
                 allowed_models: models,
-                expires_at: expires_at.map(|e| e),
+                expires_at,
                 metadata,
             },
         )

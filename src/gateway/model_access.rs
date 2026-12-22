@@ -25,31 +25,30 @@ fn glob_match(pattern: &str, value: &str) -> bool {
         return pattern == value;
     }
 
-    let parts: Vec<&str> = pattern.split('*').collect();
-    if parts.is_empty() {
+    let trailing_star = pattern.ends_with('*');
+    let mut parts = pattern.split('*').peekable();
+    let Some(first) = parts.next() else {
         return true;
+    };
+    let mut rest = value;
+    if !first.is_empty() {
+        let Some(after) = rest.strip_prefix(first) else {
+            return false;
+        };
+        rest = after;
     }
 
-    let mut rest = value;
-    for (i, part) in parts.iter().enumerate() {
+    while let Some(part) = parts.next() {
         if part.is_empty() {
             continue;
         }
-        if i == 0 {
-            if !rest.starts_with(part) {
-                return false;
-            }
-            rest = &rest[part.len()..];
-        } else if i == parts.len() - 1 && !pattern.ends_with('*') {
-            if !rest.ends_with(part) {
-                return false;
-            }
-        } else {
-            let Some(idx) = rest.find(part) else {
-                return false;
-            };
-            rest = &rest[idx + part.len()..];
+        if parts.peek().is_none() && !trailing_star {
+            return rest.ends_with(part);
         }
+        let Some(idx) = rest.find(part) else {
+            return false;
+        };
+        rest = &rest[idx + part.len()..];
     }
     true
 }

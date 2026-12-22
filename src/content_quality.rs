@@ -1,5 +1,10 @@
 //! Shared heuristics for bot-block and low-signal web text.
 
+use std::borrow::Cow;
+use std::sync::LazyLock;
+
+use memchr::memmem;
+
 use crate::http::HttpClient;
 use crate::providers::{ProviderCredentials, ProviderId};
 use crate::systemone::{Noul, Questions, SystemOneRequest, clip_state, noul_yes, system_one};
@@ -53,6 +58,31 @@ const GRAY_MAX_ALNUM: usize = 400;
 const PAGE_SYSTEM_ONE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(400);
 const PAGE_NOUL: f64 = 0.5;
 
+static BLOCK_FINDERS: LazyLock<Vec<memmem::Finder<'static>>> = LazyLock::new(|| {
+    BLOCK_PHRASES
+        .iter()
+        .map(|p| memmem::Finder::new(p.as_bytes()))
+        .collect()
+});
+
+static ALL_REGIONS_FINDER: LazyLock<memmem::Finder<'static>> =
+    LazyLock::new(|| memmem::Finder::new(b"all regions"));
+
+static REGION_FINDERS: LazyLock<Vec<memmem::Finder<'static>>> = LazyLock::new(|| {
+    REGION_PICKER_COUNTRIES
+        .iter()
+        .map(|p| memmem::Finder::new(p.as_bytes()))
+        .collect()
+});
+
+fn ascii_lower_cow(text: &str) -> Cow<'_, str> {
+    if text.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(text.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
 /// Returns true when `text` looks like a bot-block page, region picker, or other non-content chrome.
 #[must_use]
 pub fn is_low_signal_web_text(text: &str) -> bool {
@@ -67,8 +97,9 @@ pub fn is_low_signal_web_text(text: &str) -> bool {
 /// True when a shared block phrase is present.
 #[must_use]
 pub fn has_block_phrase(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    BLOCK_PHRASES.iter().any(|phrase| lower.contains(phrase))
+    let lower = ascii_lower_cow(text);
+    let bytes = lower.as_bytes();
+    BLOCK_FINDERS.iter().any(|f| f.find(bytes).is_some())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,21 +117,31 @@ fn classify_web_text(text: &str) -> WebTextClass {
     if trimmed.is_empty() {
         return WebTextClass::Empty;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if BLOCK_PHRASES.iter().any(|phrase| lower.contains(phrase)) {
+    let lower = ascii_lower_cow(trimmed);
+    let bytes = lower.as_bytes();
+    if BLOCK_FINDERS.iter().any(|f| f.find(bytes).is_some()) {
         return WebTextClass::Phrase;
     }
-    if lower.contains("all regions") {
-        let head: String = lower.chars().take(2000).collect();
-        let country_hits = REGION_PICKER_COUNTRIES
+    if ALL_REGIONS_FINDER.find(bytes).is_some() {
+        let head = match lower.char_indices().nth(2000) {
+            Some((idx, _)) => &lower[..idx],
+            None => lower.as_ref(),
+        };
+        let head_bytes = head.as_bytes();
+        let countries = REGION_FINDERS
             .iter()
-            .filter(|country| head.contains(*country))
+            .filter(|f| f.find(head_bytes).is_some())
+            .take(3)
             .count();
-        if country_hits >= 3 {
+        if countries >= 3 {
             return WebTextClass::Region;
         }
     }
-    let alnum = trimmed.chars().filter(|c| c.is_alphanumeric()).count();
+    let alnum = trimmed
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .take(GRAY_MAX_ALNUM)
+        .count();
     if alnum < MIN_ALPHANUMERIC_CHARS {
         return WebTextClass::Thin;
     }

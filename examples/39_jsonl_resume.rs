@@ -12,13 +12,24 @@
 //! The JSONL file holds the prompt and the tool output in plain text.
 //! It never holds the API key.
 
-mod support;
+#[path = "support/api_key.rs"]
+mod api_key;
+#[path = "support/base_url.rs"]
+mod base_url_support;
+#[path = "support/fn_tool.rs"]
+mod fn_tool;
+#[path = "support/model.rs"]
+mod model_support;
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use api_key::require_api_key;
 use async_trait::async_trait;
+use base_url_support::base_url;
+use fn_tool::FnTool;
+use model_support::model;
 use serde_json::json;
 use superglue::audit::{AuditStore, JsonlRunStore, resume_context_from_record};
 use superglue::chat::ChatOptions;
@@ -27,7 +38,6 @@ use superglue::hooks::{
 };
 use superglue::tools::ToolSpec;
 use superglue::{CallOptions, Client};
-use support::{FnTool, base_url, model, require_api_key};
 
 const REQUEST_ID: &str = "order-42-lookup";
 const CRASH_FLAG: &str = "--crash";

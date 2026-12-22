@@ -1,6 +1,8 @@
 //! Dynamic OpenAI-compatible upstreams addressed as `slug:model`.
 
+use std::collections::HashMap;
 use std::str::FromStr;
+use std::sync::RwLock;
 
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
@@ -32,6 +34,48 @@ pub struct ProxyListTarget {
     pub api_key: Option<SecretString>,
 }
 
+#[derive(Clone)]
+struct CachedProxyProvider {
+    base_url: String,
+    api_key: Option<SecretString>,
+    enabled: bool,
+}
+
+/// Process-local cache of decrypted proxy provider targets, keyed by slug.
+#[derive(Default)]
+pub(crate) struct ProxyTargetCache {
+    inner: RwLock<HashMap<String, CachedProxyProvider>>,
+}
+
+impl ProxyTargetCache {
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    fn get(&self, slug: &str) -> Option<CachedProxyProvider> {
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(slug)
+            .cloned()
+    }
+
+    fn insert(&self, slug: String, entry: CachedProxyProvider) {
+        self.inner
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(slug, entry);
+    }
+
+    pub(crate) fn invalidate(&self, slug: &str) {
+        self.inner
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(slug);
+    }
+}
+
 /// Fields for `POST /v1/proxy-providers`.
 pub struct ProxyProviderInput {
     pub slug: String,
@@ -60,8 +104,9 @@ pub fn is_proxy_model(model: &str) -> bool {
     !prefix.is_empty() && ProviderId::from_str(prefix).is_err()
 }
 
-/// Load one proxy row for a `slug:model` reference.
-pub fn load_proxy_target(
+/// Load a proxy target using the process-local cache before querying SQLite or decrypting.
+pub(crate) async fn load_proxy_target_cached(
+    cache: &ProxyTargetCache,
     db: &Database,
     master_key: &str,
     model: &str,
@@ -74,27 +119,54 @@ pub fn load_proxy_target(
         return Err(GatewayError::bad_request("proxy model id is empty"));
     }
     let slug = prefix.to_ascii_lowercase();
-    let Some(row) = db.get_proxy_provider_secret(&slug)? else {
-        return Err(GatewayError::bad_request(format!(
-            "unknown provider '{slug}'"
-        )));
-    };
-    if !row.enabled {
-        return Err(GatewayError::forbidden(format!(
-            "proxy provider '{slug}' is disabled"
-        )));
-    }
     let (embedding, wire_model) = split_wire_model(rest);
     if wire_model.is_empty() {
         return Err(GatewayError::bad_request("proxy model id is empty"));
     }
-    let api_key = open_stored_key(&row, master_key)?;
+    if let Some(entry) = cache.get(&slug) {
+        if !entry.enabled {
+            return Err(GatewayError::forbidden(format!(
+                "proxy provider '{slug}' is disabled"
+            )));
+        }
+        return Ok(ProxyTarget {
+            raw: trimmed.to_string(),
+            wire_model,
+            embedding,
+            base_url: entry.base_url,
+            api_key: entry.api_key,
+        });
+    }
+
+    let slug_owned = slug.clone();
+    let master = master_key.to_string();
+    let entry = db
+        .run_blocking(move |db| {
+            let Some(row) = db.get_proxy_provider_secret(&slug_owned)? else {
+                return Err(GatewayError::bad_request(format!(
+                    "unknown provider '{slug_owned}'"
+                )));
+            };
+            let api_key = open_stored_key(&row, &master)?;
+            Ok(CachedProxyProvider {
+                base_url: row.base_url,
+                api_key,
+                enabled: row.enabled,
+            })
+        })
+        .await?;
+    cache.insert(slug.clone(), entry.clone());
+    if !entry.enabled {
+        return Err(GatewayError::forbidden(format!(
+            "proxy provider '{slug}' is disabled"
+        )));
+    }
     Ok(ProxyTarget {
         raw: trimmed.to_string(),
         wire_model,
         embedding,
-        base_url: row.base_url,
-        api_key,
+        base_url: entry.base_url,
+        api_key: entry.api_key,
     })
 }
 
@@ -185,9 +257,26 @@ pub fn delete_proxy_provider(db: &Database, slug: &str) -> GatewayResult<String>
 }
 
 /// Rewrite `model` and clamp `reasoning_effort` on a chat body.
+#[cfg(test)]
 pub fn prepare_chat_body(body: &mut Value, target: &ProxyTarget, auth: &AuthContext) {
     body["model"] = json!(target.wire_model);
     cap_string_field(body, "reasoning_effort", auth);
+}
+
+/// Resolve the clamped `reasoning_effort` value for a forwarded chat body without DOM patching.
+#[must_use]
+pub(crate) fn resolved_chat_reasoning_effort<'a>(
+    effort: Option<&'a str>,
+    auth: &AuthContext,
+) -> Option<std::borrow::Cow<'a, str>> {
+    let effort = effort?;
+    if !auth.is_master
+        && let Some(max) = auth.max_reasoning_effort.as_deref()
+        && let Some(clamped) = crate::chat::reasoning::clamp_reasoning_effort_str(effort, max)
+    {
+        return Some(std::borrow::Cow::Owned(clamped));
+    }
+    Some(std::borrow::Cow::Borrowed(effort))
 }
 
 /// Rewrite `model` and clamp `reasoning.effort` on a Responses body.
@@ -237,6 +326,7 @@ pub fn join_proxy_url(base: &str, path: &str) -> String {
     }
 }
 
+#[cfg(test)]
 fn cap_string_field(body: &mut Value, field: &str, auth: &AuthContext) {
     if auth.is_master {
         return;

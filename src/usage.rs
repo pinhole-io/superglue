@@ -78,7 +78,7 @@ pub(crate) fn breakdown_from_compat_usage(u: &crate::openai::Usage) -> UsageBrea
 #[must_use]
 pub fn accumulate_usage(prev: Option<&proto::Usage>, round: &proto::Usage) -> proto::Usage {
     let Some(prev) = prev else {
-        return round.clone();
+        return *round;
     };
     proto::Usage {
         prompt_tokens: prev.prompt_tokens.saturating_add(round.prompt_tokens),

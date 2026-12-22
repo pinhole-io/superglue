@@ -58,6 +58,7 @@ pub async fn create_proxy_provider(
         })
         .await?;
     state.catalog.invalidate_proxy(&record.slug);
+    state.proxy_cache.invalidate(&record.slug);
     Ok(json_ok(record))
 }
 
@@ -96,6 +97,7 @@ pub async fn update_proxy_provider(
         })
         .await?;
     state.catalog.invalidate_proxy(&record.slug);
+    state.proxy_cache.invalidate(&record.slug);
     Ok(json_ok(record))
 }
 
@@ -109,5 +111,6 @@ pub async fn delete_proxy_provider(
         .run_blocking(move |db| proxy_provider::delete_proxy_provider(db, &slug))
         .await?;
     state.catalog.invalidate_proxy(&deleted);
+    state.proxy_cache.invalidate(&deleted);
     Ok(json_ok(serde_json::json!({ "deleted": deleted })))
 }

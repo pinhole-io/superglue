@@ -1,15 +1,19 @@
 //! Example 19: Guardrails (blocklist, max length, PII, custom handlers).
 
-mod support;
+#[path = "support/api_key.rs"]
+mod api_key;
+#[path = "support/model.rs"]
+mod model_support;
 
 use std::sync::Arc;
 
+use api_key::require_api_key;
 use async_trait::async_trait;
+use model_support::model;
 use superglue::guardrails::{
     BlocklistAction, GuardrailHandler, GuardrailOutcome, GuardrailRegistry, GuardrailStage,
     LengthStrategy,
 };
-use support::{model, require_api_key};
 
 struct CompetitorGuardrail;
 

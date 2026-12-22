@@ -31,8 +31,6 @@ use superglue::tools::{CODE_TOOL_NAME, ROUTER_TOOL_NAME, ToolMode, ToolRegistry}
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-use conversation_profiles::ToolExecutionStyle;
-
 /// Aggregated metrics for one benchmark scenario.
 #[derive(Debug, Clone, Default)]
 pub struct ScenarioMetrics {
@@ -149,27 +147,6 @@ fn route_resolve_response(tools: &[&str]) -> Value {
     })
 }
 
-fn tool_call_response(tool_name: &str, idx: u32) -> Value {
-    json!({
-        "model": "mock",
-        "choices": [{
-            "message": {
-                "role": "assistant",
-                "content": null,
-                "tool_calls": [{
-                    "id": format!("call_{idx}"),
-                    "type": "function",
-                    "function": {
-                        "name": tool_name,
-                        "arguments": "{}"
-                    }
-                }]
-            },
-            "finish_reason": "tool_calls"
-        }]
-    })
-}
-
 fn multi_tool_call_response(tools: &[&str]) -> Value {
     let tool_calls: Vec<Value> = tools
         .iter()
@@ -254,7 +231,6 @@ fn scripted_response(call_index: u32, mode: ToolMode, profile: ConversationProfi
     let expected = profile.expected_tools();
     let uses_router = mode.uses_router();
     let tool_offset = if uses_router { 2 } else { 0 };
-    let parallel = profile.execution_style() == ToolExecutionStyle::Parallel;
 
     if mode == ToolMode::Code {
         return match call_index {
@@ -271,31 +247,17 @@ fn scripted_response(call_index: u32, mode: ToolMode, profile: ConversationProfi
             1 => return route_resolve_response(expected),
             _ => {
                 let ti = call_index.saturating_sub(tool_offset);
-                if parallel {
-                    return if ti == 0 {
-                        multi_tool_call_response(expected)
-                    } else {
-                        final_text_response()
-                    };
-                }
-                if (ti as usize) < expected.len() {
-                    return tool_call_response(expected[ti as usize], ti);
-                }
-                return final_text_response();
+                return if ti == 0 {
+                    multi_tool_call_response(expected)
+                } else {
+                    final_text_response()
+                };
             }
         }
     }
 
-    if parallel {
-        return if call_index == 0 {
-            multi_tool_call_response(expected)
-        } else {
-            final_text_response()
-        };
-    }
-
-    if (call_index as usize) < expected.len() {
-        tool_call_response(expected[call_index as usize], call_index)
+    if call_index == 0 {
+        multi_tool_call_response(expected)
     } else {
         final_text_response()
     }

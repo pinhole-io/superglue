@@ -5,7 +5,6 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use serde::Deserialize;
-use serde_json::Value;
 
 use superglue::agents::AgentSpec;
 use superglue::client::{BindingBootstrapConfig, bootstrap_from_parts, provider_id_from_str};
@@ -331,10 +330,4 @@ pub fn build_engine_state(spec_json: &str, http_json: &str) -> Result<EngineStat
         guardrails,
         http: Arc::new(http),
     })
-}
-
-// --- JSON value parsing (e.g. batch requests) ---
-
-pub fn value_from_str(s: &str) -> Result<Value, String> {
-    serde_json::from_str(s).map_err(|e| e.to_string())
 }

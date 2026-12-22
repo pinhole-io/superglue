@@ -1,15 +1,21 @@
 //! Example 15: Rate limiting via `requests_per_second`.
 
-mod support;
+#[path = "support/api_key.rs"]
+mod api_key;
+#[path = "support/base_url.rs"]
+mod base_url_support;
+#[path = "support/model.rs"]
+mod model_support;
 
-use support::{model, require_api_key};
+use api_key::require_api_key;
+use model_support::model;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = superglue::Client::builder()
         .api_key(require_api_key())
         .model(model())
-        .base_url(support::base_url())
+        .base_url(base_url_support::base_url())
         .requests_per_second(2)
         .build()?;
 

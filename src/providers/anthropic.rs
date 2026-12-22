@@ -1,7 +1,10 @@
 //! Anthropic Messages API adapter.
 
+use std::borrow::Cow;
+
 use secrecy::ExposeSecret;
-use serde::Deserialize;
+use serde::ser::SerializeMap;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::chat::SystemPromptBlock;
@@ -13,7 +16,7 @@ use crate::tools::ToolSpec;
 
 use super::adapter::{
     LlmProvider, NormalizedCompletion, NormalizedResponse, ProviderParseError, ProviderRequest,
-    ProviderRequestContext, ProviderResponsesContext, rate_limit_key_for,
+    ProviderRequestBytes, ProviderRequestContext, ProviderResponsesContext, rate_limit_key_for,
 };
 use super::model_ref::wire_model_id;
 use super::provider_id::ProviderId;
@@ -29,14 +32,16 @@ impl AnthropicProvider {
     pub fn new() -> Self {
         Self
     }
-}
 
-impl LlmProvider for AnthropicProvider {
-    fn provider_id(&self) -> ProviderId {
-        ProviderId::Anthropic
-    }
-
-    fn build_chat_request(&self, ctx: &ProviderRequestContext<'_>) -> ProviderRequest {
+    fn build_chat_meta(
+        &self,
+        ctx: &ProviderRequestContext<'_>,
+    ) -> (
+        String,
+        Vec<(String, String)>,
+        String,
+        super::rate_limit::RateLimitKey,
+    ) {
         let base_url = ctx.credentials.base_url_for(ProviderId::Anthropic);
         let url = join_base_url(&base_url, "/v1/messages");
         let api_key = ctx
@@ -51,11 +56,24 @@ impl LlmProvider for AnthropicProvider {
             ),
             ("Content-Type".to_string(), "application/json".to_string()),
         ];
+        let wire_model = wire_model_id(ctx.model_ref, &base_url, ProviderId::Anthropic);
+        let rate_limit_key =
+            rate_limit_key_for(ctx.model_ref, ctx.credentials).expect("credentials checked");
+        (url, headers, wire_model, rate_limit_key)
+    }
+}
+
+impl LlmProvider for AnthropicProvider {
+    fn provider_id(&self) -> ProviderId {
+        ProviderId::Anthropic
+    }
+
+    fn build_chat_request(&self, ctx: &ProviderRequestContext<'_>) -> ProviderRequest {
+        let (url, headers, wire_model, rate_limit_key) = self.build_chat_meta(ctx);
 
         let (legacy_system, messages) = map_messages(ctx.messages);
         let max_tokens = ctx.options.max_completion_tokens.unwrap_or(4096);
         let cache_tools = should_cache_tools(ctx);
-        let wire_model = wire_model_id(ctx.model_ref, &base_url, ProviderId::Anthropic);
 
         let mut body = json!({
             "model": wire_model,
@@ -83,9 +101,6 @@ impl LlmProvider for AnthropicProvider {
 
         apply_thinking_and_extra(&mut body, ctx.options, max_tokens);
 
-        let rate_limit_key =
-            rate_limit_key_for(ctx.model_ref, ctx.credentials).expect("credentials checked");
-
         ProviderRequest {
             url,
             headers,
@@ -96,74 +111,90 @@ impl LlmProvider for AnthropicProvider {
         }
     }
 
+    fn build_chat_request_bytes(&self, ctx: &ProviderRequestContext<'_>) -> ProviderRequestBytes {
+        let extra_map = ctx
+            .options
+            .extra_json
+            .as_ref()
+            .and_then(|v| v.as_object())
+            .filter(|m| !m.is_empty());
+        let overrides_required = extra_map.is_some_and(|m| {
+            m.contains_key("model") || m.contains_key("max_tokens") || m.contains_key("messages")
+        });
+        if overrides_required {
+            let req = self.build_chat_request(ctx);
+            let body = bytes::Bytes::from(
+                serde_json::to_vec(&req.body).expect("Anthropic request body serializes"),
+            );
+            return ProviderRequestBytes {
+                url: req.url,
+                headers: req.headers,
+                body,
+                rate_limit_key: req.rate_limit_key,
+            };
+        }
+
+        let (url, headers, wire_model, rate_limit_key) = self.build_chat_meta(ctx);
+        let (legacy_system, messages) = map_messages_ref(ctx.messages);
+        let max_tokens = ctx.options.max_completion_tokens.unwrap_or(4096);
+        let cache_tools = should_cache_tools(ctx);
+
+        let system = build_system_ref(ctx, legacy_system);
+        let tools = ctx.tools.map(|specs| build_tools_ref(specs, cache_tools));
+        let stream = ctx.stream.then_some(true);
+        let temperature = anthropic_supports_sampling_params(&ctx.model_ref.model)
+            .then_some(ctx.options.temperature)
+            .flatten();
+        let thinking = ctx
+            .options
+            .reasoning_effort
+            .as_deref()
+            .and_then(|effort| {
+                crate::chat::reasoning::anthropic_thinking_budget_tokens(effort, max_tokens)
+            })
+            .map(|budget_tokens| AnthropicThinkingRef {
+                kind: "enabled",
+                budget_tokens,
+            });
+
+        let omit = |key: &str| extra_map.is_none_or(|m| !m.contains_key(key));
+        let req_ref = AnthropicChatRequestRef {
+            model: &wire_model,
+            max_tokens,
+            messages,
+            system: omit("system").then_some(system).flatten(),
+            tools: omit("tools").then_some(tools).flatten(),
+            stream: omit("stream").then_some(stream).flatten(),
+            temperature: omit("temperature").then_some(temperature).flatten(),
+            thinking: omit("thinking").then_some(thinking).flatten(),
+            extra_json: extra_map,
+        };
+        let body = bytes::Bytes::from(
+            serde_json::to_vec(&req_ref).expect("AnthropicChatRequestRef serializes"),
+        );
+
+        ProviderRequestBytes {
+            url,
+            headers,
+            body,
+            rate_limit_key,
+        }
+    }
+
     fn parse_chat_response(
         &self,
         json: &Value,
     ) -> Result<NormalizedCompletion, ProviderParseError> {
         let resp = AnthropicMessageResponse::deserialize(json)?;
-        let mut text_parts = Vec::new();
-        let mut tool_calls = Vec::new();
-        let mut provider_blocks = Vec::new();
-        for block in &resp.content {
-            match block {
-                AnthropicContentBlock::Text { text } => {
-                    text_parts.push(text.clone());
-                    provider_blocks.push(json!({"type": "text", "text": text}));
-                }
-                AnthropicContentBlock::Thinking {
-                    thinking,
-                    signature,
-                } => {
-                    let mut value = json!({"type": "thinking", "thinking": thinking});
-                    if let Some(sig) = signature {
-                        value["signature"] = json!(sig);
-                    }
-                    provider_blocks.push(value);
-                }
-                AnthropicContentBlock::RedactedThinking { data } => {
-                    provider_blocks.push(json!({"type": "redacted_thinking", "data": data}));
-                }
-                AnthropicContentBlock::ToolUse { id, name, input } => {
-                    tool_calls.push(ToolCall {
-                        id: id.clone(),
-                        kind: "function".to_string(),
-                        function: FunctionCall {
-                            name: name.clone(),
-                            arguments: input.to_string(),
-                        },
-                    });
-                    provider_blocks.push(json!({
-                        "type": "tool_use",
-                        "id": id,
-                        "name": name,
-                        "input": input,
-                    }));
-                }
-            }
-        }
-        let content = if text_parts.is_empty() {
-            None
-        } else {
-            Some(text_parts.join(""))
-        };
-        let usage = resp.usage.map(usage_from_anthropic);
-        let finish_reason = if resp.stop_reason == "tool_use" {
-            Some("tool_calls".to_string())
-        } else {
-            Some("stop".to_string())
-        };
-        Ok(NormalizedCompletion {
-            content,
-            tool_calls,
-            usage,
-            finish_reason,
-            stop_reason: Some(resp.stop_reason),
-            provider_blocks: if provider_blocks.is_empty() {
-                None
-            } else {
-                Some(provider_blocks)
-            },
-        })
+        Ok(normalize_anthropic_response(resp))
+    }
+
+    fn parse_chat_response_bytes(
+        &self,
+        bytes: &[u8],
+    ) -> Result<NormalizedCompletion, ProviderParseError> {
+        let resp: AnthropicMessageResponse = serde_json::from_slice(bytes)?;
+        Ok(normalize_anthropic_response(resp))
     }
 
     fn build_responses_request(&self, ctx: &ProviderResponsesContext<'_>) -> ProviderRequest {
@@ -178,6 +209,7 @@ impl LlmProvider for AnthropicProvider {
             messages: ctx.messages,
             tools: ctx.tools,
             chat_tools: None,
+            chat_tools_raw: None,
             stream: ctx.stream,
             options: ctx.options,
         };
@@ -229,6 +261,72 @@ impl LlmProvider for AnthropicProvider {
     }
 }
 
+fn normalize_anthropic_response(resp: AnthropicMessageResponse) -> NormalizedCompletion {
+    let mut text_parts = Vec::new();
+    let mut tool_calls = Vec::new();
+    let mut provider_blocks = Vec::new();
+    for block in &resp.content {
+        match block {
+            AnthropicContentBlock::Text { text } => {
+                text_parts.push(text.clone());
+                provider_blocks.push(json!({"type": "text", "text": text}));
+            }
+            AnthropicContentBlock::Thinking {
+                thinking,
+                signature,
+            } => {
+                let mut value = json!({"type": "thinking", "thinking": thinking});
+                if let Some(sig) = signature {
+                    value["signature"] = json!(sig);
+                }
+                provider_blocks.push(value);
+            }
+            AnthropicContentBlock::RedactedThinking { data } => {
+                provider_blocks.push(json!({"type": "redacted_thinking", "data": data}));
+            }
+            AnthropicContentBlock::ToolUse { id, name, input } => {
+                tool_calls.push(ToolCall {
+                    id: id.clone(),
+                    kind: "function".to_string(),
+                    function: FunctionCall {
+                        name: name.clone(),
+                        arguments: input.to_string(),
+                    },
+                });
+                provider_blocks.push(json!({
+                    "type": "tool_use",
+                    "id": id,
+                    "name": name,
+                    "input": input,
+                }));
+            }
+        }
+    }
+    let content = if text_parts.is_empty() {
+        None
+    } else {
+        Some(text_parts.join(""))
+    };
+    let usage = resp.usage.map(usage_from_anthropic);
+    let finish_reason = if resp.stop_reason == "tool_use" {
+        Some("tool_calls".to_string())
+    } else {
+        Some("stop".to_string())
+    };
+    NormalizedCompletion {
+        content,
+        tool_calls,
+        usage,
+        finish_reason,
+        stop_reason: Some(resp.stop_reason),
+        provider_blocks: if provider_blocks.is_empty() {
+            None
+        } else {
+            Some(provider_blocks)
+        },
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct AnthropicMessageResponse {
     content: Vec<AnthropicContentBlock>,
@@ -277,25 +375,6 @@ fn usage_from_anthropic(u: AnthropicUsage) -> crate::proto::Usage {
         cached_tokens: u.cache_read_input_tokens.filter(|&n| n > 0),
         reasoning_tokens: None,
     })
-}
-
-pub(crate) fn usage_from_anthropic_json(u: &Value) -> Option<crate::proto::Usage> {
-    let input = u.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
-    let output = u.get("output_tokens").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
-    let cached = u
-        .get("cache_read_input_tokens")
-        .and_then(|x| x.as_u64())
-        .map(|n| n as u32)
-        .filter(|&n| n > 0);
-    Some(crate::usage::usage_from_breakdown(
-        crate::usage::UsageBreakdown {
-            prompt_tokens: input,
-            completion_tokens: output,
-            total_tokens: None,
-            cached_tokens: cached,
-            reasoning_tokens: None,
-        },
-    ))
 }
 
 fn should_cache_tools(ctx: &ProviderRequestContext<'_>) -> bool {
@@ -663,6 +742,376 @@ fn merge_extra_json(body: &mut Value, extra: &Value) {
     }
 }
 
+#[derive(Serialize)]
+struct AnthropicChatRequestRef<'a> {
+    model: &'a str,
+    max_tokens: u32,
+    messages: Vec<AnthropicMessageRef<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    system: Option<AnthropicSystemRef<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<Vec<AnthropicToolRef<'a>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temperature: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thinking: Option<AnthropicThinkingRef>,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    extra_json: Option<&'a serde_json::Map<String, Value>>,
+}
+
+#[derive(Serialize)]
+struct AnthropicThinkingRef {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    budget_tokens: u32,
+}
+
+#[derive(Serialize)]
+struct CacheControlRef {
+    #[serde(rename = "type")]
+    kind: &'static str,
+}
+
+const EPHEMERAL_CACHE_CONTROL: CacheControlRef = CacheControlRef {
+    kind: CACHE_CONTROL_EPHEMERAL,
+};
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum AnthropicSystemRef<'a> {
+    Text(Cow<'a, str>),
+    Blocks(Vec<AnthropicSystemBlockRef<'a>>),
+}
+
+#[derive(Serialize)]
+struct AnthropicSystemBlockRef<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    text: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_control: Option<CacheControlRef>,
+}
+
+#[derive(Serialize)]
+struct AnthropicToolRef<'a> {
+    name: &'a str,
+    description: &'a Option<String>,
+    input_schema: &'a Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_control: Option<CacheControlRef>,
+}
+
+#[derive(Serialize)]
+struct AnthropicMessageRef<'a> {
+    role: &'static str,
+    content: AnthropicWireContentRef<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum AnthropicWireContentRef<'a> {
+    Text(&'a str),
+    Blocks(Vec<AnthropicBlockRef<'a>>),
+    Values(Vec<Value>),
+}
+
+struct RawObjectOrEmpty<'a>(Option<&'a serde_json::value::RawValue>);
+
+impl Serialize for RawObjectOrEmpty<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            Some(raw) => raw.serialize(s),
+            None => s.serialize_map(Some(0))?.end(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum AnthropicBlockRef<'a> {
+    Text {
+        text: Cow<'a, str>,
+    },
+    ToolUse {
+        id: &'a str,
+        name: &'a str,
+        input: RawObjectOrEmpty<'a>,
+    },
+    ToolResult {
+        tool_use_id: Option<&'a str>,
+        content: &'a str,
+    },
+    Image {
+        source: AnthropicSourceRef<'a>,
+    },
+    Document {
+        source: AnthropicSourceRef<'a>,
+    },
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum AnthropicSourceRef<'a> {
+    Base64 { media_type: &'a str, data: &'a str },
+    Url { url: &'a str },
+}
+
+fn build_system_ref<'a>(
+    ctx: &'a ProviderRequestContext<'a>,
+    legacy_system: Option<Cow<'a, str>>,
+) -> Option<AnthropicSystemRef<'a>> {
+    if let Some(blocks) = &ctx.options.system_prompt_blocks {
+        let payload: Vec<AnthropicSystemBlockRef<'a>> = blocks
+            .iter()
+            .filter(|b| !b.text.is_empty())
+            .map(|block| AnthropicSystemBlockRef {
+                kind: "text",
+                text: &block.text,
+                cache_control: block.cache.then_some(EPHEMERAL_CACHE_CONTROL),
+            })
+            .collect();
+        if payload.is_empty() {
+            None
+        } else {
+            Some(AnthropicSystemRef::Blocks(payload))
+        }
+    } else if let Some(sys) = legacy_system.filter(|s| !s.is_empty()) {
+        Some(AnthropicSystemRef::Text(sys))
+    } else {
+        ctx.options
+            .system_prompt
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|sp| AnthropicSystemRef::Text(Cow::Borrowed(sp)))
+    }
+}
+
+fn build_tools_ref<'a>(specs: &'a [ToolSpec], cache_last: bool) -> Vec<AnthropicToolRef<'a>> {
+    let mut sorted: Vec<&'a ToolSpec> = specs.iter().collect();
+    sorted.sort_by(|a, b| a.name.cmp(&b.name));
+    let last = sorted.len().saturating_sub(1);
+    sorted
+        .into_iter()
+        .enumerate()
+        .map(|(idx, s)| AnthropicToolRef {
+            name: &s.name,
+            description: &s.description,
+            input_schema: &s.parameters_schema,
+            cache_control: (cache_last && idx == last).then_some(EPHEMERAL_CACHE_CONTROL),
+        })
+        .collect()
+}
+
+#[derive(Default)]
+struct PendingUserTurnRef<'a> {
+    tool_blocks: Vec<AnthropicBlockRef<'a>>,
+    user_messages: Vec<&'a ChatMessage>,
+}
+
+impl<'a> PendingUserTurnRef<'a> {
+    fn is_empty(&self) -> bool {
+        self.tool_blocks.is_empty() && self.user_messages.is_empty()
+    }
+
+    fn flush(&mut self, out: &mut Vec<AnthropicMessageRef<'a>>) {
+        if self.is_empty() {
+            return;
+        }
+        if self.tool_blocks.is_empty() && self.user_messages.len() == 1 {
+            let msg = self
+                .user_messages
+                .pop()
+                .expect("user_messages length checked");
+            out.push(AnthropicMessageRef {
+                role: "user",
+                content: map_user_content_ref(msg),
+            });
+            return;
+        }
+        let mut blocks = std::mem::take(&mut self.tool_blocks);
+        for msg in self.user_messages.drain(..) {
+            append_user_blocks_ref(&mut blocks, msg);
+        }
+        let content = if blocks.is_empty() {
+            AnthropicWireContentRef::Text("")
+        } else {
+            AnthropicWireContentRef::Blocks(blocks)
+        };
+        out.push(AnthropicMessageRef {
+            role: "user",
+            content,
+        });
+    }
+}
+
+fn map_messages_ref<'a>(
+    messages: &'a [ChatMessage],
+) -> (Option<Cow<'a, str>>, Vec<AnthropicMessageRef<'a>>) {
+    let mut system_parts: Vec<&'a str> = Vec::new();
+    let mut out = Vec::with_capacity(messages.len());
+    let mut pending_user = PendingUserTurnRef::default();
+
+    for msg in messages {
+        match msg.role.as_str() {
+            "system" => {
+                if let Some(c) = &msg.content
+                    && let Some(t) = c.as_text()
+                {
+                    system_parts.push(t);
+                }
+            }
+            "user" => {
+                pending_user.user_messages.push(msg);
+            }
+            "assistant" => {
+                if let Some(blocks) = &msg.provider_blocks {
+                    let mut content = crate::openai::anthropic_content_blocks(blocks);
+                    if !content.is_empty() {
+                        merge_assistant_tool_calls_into_blocks(
+                            &mut content,
+                            msg.tool_calls.as_ref(),
+                        );
+                        merge_assistant_text_into_blocks(&mut content, msg.content.as_ref());
+                        pending_user.flush(&mut out);
+                        out.push(AnthropicMessageRef {
+                            role: "assistant",
+                            content: AnthropicWireContentRef::Values(content),
+                        });
+                        continue;
+                    }
+                }
+                let mut blocks = Vec::new();
+                if let Some(c) = &msg.content
+                    && let Some(t) = c.as_text()
+                {
+                    blocks.push(AnthropicBlockRef::Text {
+                        text: Cow::Borrowed(t),
+                    });
+                }
+                if let Some(tcs) = &msg.tool_calls {
+                    for tc in tcs {
+                        if tc.kind == "function" {
+                            let raw = serde_json::from_str::<&serde_json::value::RawValue>(
+                                &tc.function.arguments,
+                            )
+                            .ok();
+                            blocks.push(AnthropicBlockRef::ToolUse {
+                                id: &tc.id,
+                                name: &tc.function.name,
+                                input: RawObjectOrEmpty(raw),
+                            });
+                        }
+                    }
+                }
+                if !blocks.is_empty() {
+                    pending_user.flush(&mut out);
+                    out.push(AnthropicMessageRef {
+                        role: "assistant",
+                        content: AnthropicWireContentRef::Blocks(blocks),
+                    });
+                }
+            }
+            "tool" => {
+                let content = msg.content.as_ref().and_then(|c| c.as_text()).unwrap_or("");
+                pending_user
+                    .tool_blocks
+                    .push(AnthropicBlockRef::ToolResult {
+                        tool_use_id: msg.tool_call_id.as_deref(),
+                        content,
+                    });
+            }
+            _ => {}
+        }
+    }
+
+    pending_user.flush(&mut out);
+
+    let system = match system_parts.len() {
+        0 => None,
+        1 => Some(Cow::Borrowed(system_parts[0])),
+        _ => Some(Cow::Owned(system_parts.join("\n\n"))),
+    };
+    (system, out)
+}
+
+fn append_user_blocks_ref<'a>(blocks: &mut Vec<AnthropicBlockRef<'a>>, msg: &'a ChatMessage) {
+    match &msg.content {
+        None => {}
+        Some(MessageContent::Text(t)) => {
+            if !t.is_empty() {
+                blocks.push(AnthropicBlockRef::Text {
+                    text: Cow::Borrowed(t),
+                });
+            }
+        }
+        Some(MessageContent::Parts(parts)) => {
+            blocks.extend(parts.iter().map(map_content_part_ref));
+        }
+    }
+}
+
+fn map_user_content_ref<'a>(msg: &'a ChatMessage) -> AnthropicWireContentRef<'a> {
+    match &msg.content {
+        None => AnthropicWireContentRef::Text(""),
+        Some(MessageContent::Text(t)) => AnthropicWireContentRef::Text(t),
+        Some(MessageContent::Parts(parts)) => {
+            AnthropicWireContentRef::Blocks(parts.iter().map(map_content_part_ref).collect())
+        }
+    }
+}
+
+fn map_content_part_ref<'a>(part: &'a ContentPart) -> AnthropicBlockRef<'a> {
+    match part {
+        ContentPart::Text { text } => AnthropicBlockRef::Text {
+            text: Cow::Borrowed(text),
+        },
+        ContentPart::ImageUrl { image_url } => map_image_url_ref(&image_url.url),
+        ContentPart::File { file } => map_file_part_ref(file),
+        ContentPart::ImageRef { hash, .. } => AnthropicBlockRef::Text {
+            text: Cow::Owned(format!("[unresolved image_ref: {hash}]")),
+        },
+        ContentPart::InputAudio { .. } => AnthropicBlockRef::Text {
+            text: Cow::Borrowed("[audio input not supported on anthropic adapter]"),
+        },
+    }
+}
+
+fn map_image_url_ref<'a>(url: &'a str) -> AnthropicBlockRef<'a> {
+    if let Some(rest) = url.strip_prefix("data:")
+        && let Some((media_type, data)) = rest.split_once(";base64,")
+        && !media_type.is_empty()
+    {
+        return AnthropicBlockRef::Image {
+            source: AnthropicSourceRef::Base64 { media_type, data },
+        };
+    }
+    AnthropicBlockRef::Image {
+        source: AnthropicSourceRef::Url { url },
+    }
+}
+
+fn map_file_part_ref<'a>(file: &'a FileContent) -> AnthropicBlockRef<'a> {
+    if let Some(data) = &file.file_data {
+        let media_type = infer_media_type(file.filename.as_deref());
+        let source = AnthropicSourceRef::Base64 { media_type, data };
+        if media_type == "application/pdf" {
+            AnthropicBlockRef::Document { source }
+        } else {
+            AnthropicBlockRef::Image { source }
+        }
+    } else if let Some(id) = &file.file_id {
+        AnthropicBlockRef::Text {
+            text: Cow::Owned(format!("[file_id: {id}]")),
+        }
+    } else {
+        AnthropicBlockRef::Text {
+            text: Cow::Borrowed("[empty file part]"),
+        }
+    }
+}
+
 /// Newer Anthropic models reject `temperature` / `top_p` / `top_k` entirely.
 fn anthropic_supports_sampling_params(model: &str) -> bool {
     let model = model.to_ascii_lowercase();
@@ -752,6 +1201,7 @@ mod tests {
             messages: &[ChatMessage::text("user", "hi")],
             tools: Some(&specs),
             chat_tools: None,
+            chat_tools_raw: None,
             stream: false,
             options: &options,
         };
@@ -1131,5 +1581,86 @@ mod tests {
                 }
             })
         );
+    }
+
+    #[test]
+    fn build_chat_request_bytes_matches_build_chat_request() {
+        let mut creds = ProviderCredentials::new();
+        creds.insert_key(ProviderId::Anthropic, "sk-ant-test");
+        let model_ref = ModelRef {
+            provider: ProviderId::Anthropic,
+            capability: None,
+            model: "claude-sonnet-4-20250514".into(),
+            raw: "anthropic:claude-sonnet-4-20250514".into(),
+        };
+        let options = ChatOptions {
+            system_prompt_blocks: Some(vec![SystemPromptBlock::cached("base")]),
+            temperature: Some(0.5),
+            reasoning_effort: Some("medium".into()),
+            extra_json: Some(json!({"metadata": {"user_id": "u1"}})),
+            ..Default::default()
+        };
+        let specs = vec![ToolSpec {
+            name: "echo".into(),
+            description: Some("echo text".into()),
+            parameters_schema: json!({"type": "object"}),
+            static_tool: false,
+        }];
+        let messages = vec![
+            ChatMessage::text("user", "hi"),
+            ChatMessage {
+                role: "assistant".into(),
+                content: Some(MessageContent::Text("calling".into())),
+                tool_calls: Some(vec![ToolCall {
+                    id: "call_1".into(),
+                    kind: "function".into(),
+                    function: FunctionCall {
+                        name: "echo".into(),
+                        arguments: r#"{"text":"hi"}"#.into(),
+                    },
+                }]),
+                tool_call_id: None,
+                name: None,
+                refusal: None,
+                provider_blocks: None,
+            },
+            ChatMessage {
+                role: "tool".into(),
+                content: Some(MessageContent::Text("ok".into())),
+                tool_calls: None,
+                tool_call_id: Some("call_1".into()),
+                name: None,
+                refusal: None,
+                provider_blocks: None,
+            },
+        ];
+        let ctx = ProviderRequestContext {
+            model_ref: &model_ref,
+            credentials: &creds,
+            messages: &messages,
+            tools: Some(&specs),
+            chat_tools: None,
+            chat_tools_raw: None,
+            stream: true,
+            options: &options,
+        };
+        let provider = AnthropicProvider::new();
+        let req = provider.build_chat_request(&ctx);
+        let req_bytes = provider.build_chat_request_bytes(&ctx);
+        let parsed: Value = serde_json::from_slice(&req_bytes.body).unwrap();
+        assert_eq!(parsed, req.body);
+    }
+
+    #[test]
+    fn parse_chat_response_bytes_matches_parse_chat_response() {
+        let raw = br#"{"id":"m1","content":[{"type":"thinking","thinking":"hmm","signature":"sig1"},{"type":"text","text":"done"}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":5,"cache_read_input_tokens":4}}"#;
+        let val: Value = serde_json::from_slice(raw).unwrap();
+        let provider = AnthropicProvider::new();
+        let a = provider.parse_chat_response(&val).unwrap();
+        let b = provider.parse_chat_response_bytes(raw).unwrap();
+        assert_eq!(a.content, b.content);
+        assert_eq!(a.finish_reason, b.finish_reason);
+        assert_eq!(a.stop_reason, b.stop_reason);
+        assert_eq!(a.provider_blocks, b.provider_blocks);
     }
 }

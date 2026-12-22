@@ -1,11 +1,20 @@
 //! Example 20: Agent system (`AgentSpec`, `AgentEngine`, `Client::run_agent`).
 
-mod support;
+#[path = "support/api_key.rs"]
+mod api_key;
+#[path = "support/base_url.rs"]
+mod base_url_support;
+#[path = "support/fn_tool.rs"]
+mod fn_tool;
+#[path = "support/model.rs"]
+mod model_support;
 
+use api_key::require_api_key;
+use fn_tool::FnTool;
+use model_support::model;
 use serde_json::json;
 use superglue::agents::{AgentEngine, AgentSpec};
 use superglue::tools::ToolSpec;
-use support::{FnTool, model, require_api_key};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -107,8 +116,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
 
     let engine = AgentEngine::new(agent_spec);
-    let mut opts =
-        superglue::chat::ChatOptions::new(support::base_url(), api_key.clone(), model.clone());
+    let mut opts = superglue::chat::ChatOptions::new(
+        base_url_support::base_url(),
+        api_key.clone(),
+        model.clone(),
+    );
     opts.reasoning_effort = Some("none".to_string());
     let outcome = engine
         .run(

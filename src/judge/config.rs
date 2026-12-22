@@ -263,6 +263,13 @@ impl JudgeConfig {
         Ok(config)
     }
 
+    /// Parse one judge from an already-parsed JSON value.
+    pub fn from_value(value: Value) -> Result<Self, JudgeError> {
+        let config: Self = serde_json::from_value(value).map_err(|_| JudgeError::Config("json"))?;
+        config.validate()?;
+        Ok(config)
+    }
+
     /// Reject a config whose output source does not name a question.
     pub fn validate(&self) -> Result<(), JudgeError> {
         if self.id.trim().is_empty() {
@@ -304,6 +311,73 @@ pub fn configs_from_json(text: &str) -> Result<BTreeMap<String, JudgeConfig>, Ju
     }
     Ok(map)
 }
+
+#[cfg(test)]
+const TRIAGE_JSON: &str = r#"{
+  "id": "example.triage",
+  "state_chars": 240,
+  "on_error": "error",
+  "questions": {
+    "department": {
+      "type": "choice",
+      "instructions": "Which team should handle this ticket?",
+      "options": {
+        "billing": "Payment or subscription issues",
+        "sales": "Pricing or account questions",
+        "technical": "Bugs or integration problems"
+      }
+    },
+    "frustration": {
+      "type": "score",
+      "instructions": "How frustrated the customer appears",
+      "levels": [
+        "Calm, just stating facts",
+        "Frustrated but civil",
+        "Very angry, strong language"
+      ]
+    },
+    "is_urgent": {
+      "type": "noul",
+      "instructions": "The message conveys urgency or time-sensitivity"
+    }
+  },
+  "outputs": [
+    {
+      "kind": "choice",
+      "name": "team",
+      "from": "department",
+      "map": {
+        "billing": "Billing",
+        "sales": "Sales",
+        "technical": "Support"
+      },
+      "emit_confidence": true
+    },
+    {
+      "kind": "noul",
+      "name": "urgent",
+      "from": "is_urgent",
+      "threshold": 0.5
+    },
+    {
+      "kind": "score",
+      "name": "frustration",
+      "from": "frustration"
+    }
+  ],
+  "repeat": {
+    "id_prefix": "issue:",
+    "template": {
+      "type": "noul",
+      "instructions": "Does this ticket match the known issue in the item?"
+    },
+    "output": {
+      "kind": "noul",
+      "name": "matches",
+      "threshold": 0.5
+    }
+  }
+}"#;
 
 #[cfg(test)]
 mod tests {
@@ -438,70 +512,3 @@ mod tests {
         assert_eq!(built, loaded);
     }
 }
-
-#[cfg(test)]
-const TRIAGE_JSON: &str = r#"{
-  "id": "example.triage",
-  "state_chars": 240,
-  "on_error": "error",
-  "questions": {
-    "department": {
-      "type": "choice",
-      "instructions": "Which team should handle this ticket?",
-      "options": {
-        "billing": "Payment or subscription issues",
-        "sales": "Pricing or account questions",
-        "technical": "Bugs or integration problems"
-      }
-    },
-    "frustration": {
-      "type": "score",
-      "instructions": "How frustrated the customer appears",
-      "levels": [
-        "Calm, just stating facts",
-        "Frustrated but civil",
-        "Very angry, strong language"
-      ]
-    },
-    "is_urgent": {
-      "type": "noul",
-      "instructions": "The message conveys urgency or time-sensitivity"
-    }
-  },
-  "outputs": [
-    {
-      "kind": "choice",
-      "name": "team",
-      "from": "department",
-      "map": {
-        "billing": "Billing",
-        "sales": "Sales",
-        "technical": "Support"
-      },
-      "emit_confidence": true
-    },
-    {
-      "kind": "noul",
-      "name": "urgent",
-      "from": "is_urgent",
-      "threshold": 0.5
-    },
-    {
-      "kind": "score",
-      "name": "frustration",
-      "from": "frustration"
-    }
-  ],
-  "repeat": {
-    "id_prefix": "issue:",
-    "template": {
-      "type": "noul",
-      "instructions": "Does this ticket match the known issue in the item?"
-    },
-    "output": {
-      "kind": "noul",
-      "name": "matches",
-      "threshold": 0.5
-    }
-  }
-}"#;

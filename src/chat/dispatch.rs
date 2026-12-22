@@ -255,6 +255,9 @@ async fn run_pre_tool_hooks(
     raw_arguments: &str,
     parent_tool_call_id: Option<&str>,
 ) -> Result<(String, Option<String>), ChatError> {
+    if hooks.is_empty_for(&HookStage::PreTool).await {
+        return Ok((raw_arguments.trim().to_string(), None));
+    }
     let mut pre_ctx = HookContext::with_meta(
         HookStage::PreTool,
         raw_arguments.trim(),
@@ -272,11 +275,7 @@ async fn run_pre_tool_hooks(
             .metadata
             .insert("parent_tool_call_id".into(), json!(parent));
     }
-    let pre_ctx = if hooks.is_empty_for(&HookStage::PreTool).await {
-        pre_ctx
-    } else {
-        hooks.run(HookStage::PreTool, pre_ctx).await?
-    };
+    let pre_ctx = hooks.run(HookStage::PreTool, pre_ctx).await?;
     if pre_ctx.metadata.get("tool_skip").and_then(|v| v.as_bool()) == Some(true) {
         let skip_result = pre_ctx
             .metadata
@@ -297,6 +296,9 @@ async fn run_post_tool_hooks(
     result_json: &str,
     parent_tool_call_id: Option<&str>,
 ) -> Result<String, ChatError> {
+    if hooks.is_empty_for(&HookStage::PostTool).await {
+        return Ok(result_json.to_string());
+    }
     let mut post_ctx =
         HookContext::with_meta(HookStage::PostTool, result_json, "tool_name", tool_name);
     post_ctx
@@ -316,34 +318,32 @@ async fn run_post_tool_hooks(
             .metadata
             .insert("parent_tool_call_id".into(), json!(parent));
     }
-    let post_ctx = if hooks.is_empty_for(&HookStage::PostTool).await {
-        post_ctx
-    } else {
-        hooks.run(HookStage::PostTool, post_ctx).await?
-    };
-    let offload_ref = serde_json::from_str::<Value>(&post_ctx.content)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("notepad_ref")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .or_else(|| {
-                    value
-                        .get("notepad_refs")
-                        .and_then(Value::as_array)
-                        .and_then(|refs| refs.first())
-                        .and_then(|reference| reference.get("notepad_ref"))
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                })
-        });
-    if post_ctx.content != result_json && offload_ref.is_some() {
+    let post_ctx = hooks.run(HookStage::PostTool, post_ctx).await?;
+    if post_ctx.content != result_json
+        && post_ctx.content.contains("notepad_ref")
+        && let Some(offload_ref) = serde_json::from_str::<Value>(&post_ctx.content)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("notepad_ref")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .or_else(|| {
+                        value
+                            .get("notepad_refs")
+                            .and_then(Value::as_array)
+                            .and_then(|refs| refs.first())
+                            .and_then(|reference| reference.get("notepad_ref"))
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    })
+            })
+    {
         tracing::info!(
             tool = %tool_name,
             source_chars = result_json.chars().count(),
             stub_chars = post_ctx.content.chars().count(),
-            entry_id = %offload_ref.as_deref().unwrap_or(""),
+            entry_id = %offload_ref,
             "tool result offloaded to notepad"
         );
     }
@@ -364,9 +364,12 @@ async fn invoke_registered_tool(
         Err(err) => return Err(ChatError::Tool(err)),
     };
 
-    if let Some(guard) = ctx.loop_guard {
+    if let Some(guard) = ctx.loop_guard
+        && file_locks::is_file_mutating_tool(tool_name)
+    {
+        let key_hash = super::loop_guard::args_hash(&args);
         let mut g = guard.lock().await;
-        if let Some(suppressed) = g.check_suppressed(tool_name, &args) {
+        if let Some(suppressed) = g.check_suppressed_hashed(tool_name, key_hash) {
             return Ok(Ok(suppressed));
         }
     }

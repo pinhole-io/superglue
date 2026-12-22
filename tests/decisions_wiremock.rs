@@ -44,10 +44,12 @@ fn openai_creds(base_url: &str) -> ProviderCredentials {
 }
 
 fn no_retry_http() -> HttpClient {
-    let mut config = ClientConfig::default();
-    config.retry = RetryPolicy {
-        max_retries: 0,
-        ..RetryPolicy::default()
+    let config = ClientConfig {
+        retry: RetryPolicy {
+            max_retries: 0,
+            ..RetryPolicy::default()
+        },
+        ..ClientConfig::default()
     };
     HttpClient::new(config).expect("http")
 }
@@ -92,8 +94,7 @@ async fn decisions_validation_error() {
         action_request(),
     )
     .await
-    .err()
-    .expect("422");
+    .expect_err("422");
     assert!(matches!(err, DecisionError::Validation(_)));
 }
 
@@ -105,8 +106,7 @@ async fn decisions_rejects_an_empty_question_list() {
         DecisionRequest::new("Hero holds 3.", Vec::new()),
     )
     .await
-    .err()
-    .expect("empty");
+    .expect_err("empty");
     assert!(matches!(err, DecisionError::Validation(_)));
 }
 
@@ -128,8 +128,7 @@ async fn decisions_rate_limit_without_retry() {
         action_request(),
     )
     .await
-    .err()
-    .expect("429");
+    .expect_err("429");
     assert!(matches!(err, DecisionError::Http(_)));
     server.verify().await;
 }
@@ -142,8 +141,7 @@ async fn decisions_missing_key() {
         action_request(),
     )
     .await
-    .err()
-    .expect("missing key");
+    .expect_err("missing key");
     assert!(matches!(err, DecisionError::Credentials(_)));
 }
 

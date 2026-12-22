@@ -29,8 +29,10 @@ async fn rate_limiter_caps_throughput() {
         .mount(&server)
         .await;
 
-    let mut cfg = ClientConfig::default();
-    cfg.quota_per_second = Some(NonZeroU32::new(2).unwrap());
+    let cfg = ClientConfig {
+        quota_per_second: Some(NonZeroU32::new(2).unwrap()),
+        ..ClientConfig::default()
+    };
     let http = HttpClient::new(cfg).unwrap();
 
     let url = server.uri();
@@ -59,8 +61,10 @@ async fn rate_limiter_post_caps_throughput() {
         .mount(&server)
         .await;
 
-    let mut cfg = ClientConfig::default();
-    cfg.quota_per_second = Some(NonZeroU32::new(2).unwrap());
+    let cfg = ClientConfig {
+        quota_per_second: Some(NonZeroU32::new(2).unwrap()),
+        ..ClientConfig::default()
+    };
     let http = HttpClient::new(cfg).unwrap();
 
     let url = server.uri();
@@ -122,8 +126,10 @@ async fn rate_limited_requests_all_succeed() {
         .mount(&server)
         .await;
 
-    let mut cfg = ClientConfig::default();
-    cfg.quota_per_second = Some(NonZeroU32::new(5).unwrap());
+    let cfg = ClientConfig {
+        quota_per_second: Some(NonZeroU32::new(5).unwrap()),
+        ..ClientConfig::default()
+    };
     let http = HttpClient::new(cfg).unwrap();
 
     let url = server.uri();
@@ -145,8 +151,10 @@ async fn two_clients_independent_limits() {
         .mount(&server)
         .await;
 
-    let mut cfg1 = ClientConfig::default();
-    cfg1.quota_per_second = Some(NonZeroU32::new(2).unwrap());
+    let cfg1 = ClientConfig {
+        quota_per_second: Some(NonZeroU32::new(2).unwrap()),
+        ..ClientConfig::default()
+    };
 
     let cfg2 = ClientConfig::default(); // uncapped
 

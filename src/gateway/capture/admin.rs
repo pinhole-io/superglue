@@ -9,6 +9,7 @@ use axum::extract::{Path as AxumPath, Query, State};
 use base64::Engine;
 use chrono::{DateTime, Duration, Timelike, Utc};
 use flate2::read::GzDecoder;
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
@@ -426,47 +427,51 @@ async fn list_s3_capture_files(
     from: DateTime<Utc>,
     to: DateTime<Utc>,
 ) -> Vec<CaptureFile> {
-    let mut files = Vec::new();
-    for prefix in hour_prefixes(&config.s3_prefix, from, to) {
-        let mut continuation = None;
-        loop {
-            let mut req = s3
-                .list_objects_v2()
-                .bucket(&config.s3_bucket)
-                .prefix(&prefix);
-            if let Some(token) = continuation.as_ref() {
-                req = req.continuation_token(token);
-            }
-            let resp = match req.send().await {
-                Ok(resp) => resp,
-                Err(_) => break,
-            };
-            for obj in resp.contents() {
-                let Some(key) = obj.key() else { continue };
-                if !is_capture_object_name(key) {
-                    continue;
+    let prefixes = hour_prefixes(&config.s3_prefix, from, to);
+    let bucket = &config.s3_bucket;
+    let chunks: Vec<Vec<CaptureFile>> = futures_util::stream::iter(prefixes)
+        .map(|prefix| async move {
+            let mut prefix_files = Vec::new();
+            let mut continuation = None;
+            loop {
+                let mut req = s3.list_objects_v2().bucket(bucket).prefix(&prefix);
+                if let Some(token) = continuation.as_ref() {
+                    req = req.continuation_token(token);
                 }
-                let modified = obj
-                    .last_modified()
-                    .and_then(|t| {
-                        t.secs()
-                            .try_into()
-                            .ok()
-                            .map(|secs| UNIX_EPOCH + std::time::Duration::from_secs(secs))
-                    })
-                    .unwrap_or(UNIX_EPOCH);
-                files.push(CaptureFile::S3 {
-                    key: key.to_string(),
-                    modified,
-                });
+                let resp = match req.send().await {
+                    Ok(resp) => resp,
+                    Err(_) => break,
+                };
+                for obj in resp.contents() {
+                    let Some(key) = obj.key() else { continue };
+                    if !is_capture_object_name(key) {
+                        continue;
+                    }
+                    let modified = obj
+                        .last_modified()
+                        .and_then(|t| {
+                            t.secs()
+                                .try_into()
+                                .ok()
+                                .map(|secs| UNIX_EPOCH + std::time::Duration::from_secs(secs))
+                        })
+                        .unwrap_or(UNIX_EPOCH);
+                    prefix_files.push(CaptureFile::S3 {
+                        key: key.to_string(),
+                        modified,
+                    });
+                }
+                continuation = resp.next_continuation_token().map(str::to_string);
+                if continuation.is_none() {
+                    break;
+                }
             }
-            continuation = resp.next_continuation_token().map(str::to_string);
-            if continuation.is_none() {
-                break;
-            }
-        }
-    }
-    files
+            prefix_files
+        })
+        .buffer_unordered(8)
+        .collect()
+        .await;
+    chunks.into_iter().flatten().collect()
 }
 
 fn is_capture_object_name(name: &str) -> bool {
@@ -532,6 +537,23 @@ fn parse_cursor(cursor: Option<&str>, files: &[CaptureFile]) -> Result<ScanCurso
     })
 }
 
+#[derive(Debug, Deserialize)]
+struct CaptureRecordHeader {
+    request_id: String,
+    ts_start: String,
+    duration_ms: u64,
+    user_id: String,
+    key_id: Option<String>,
+    api: CaptureApi,
+    model_requested: String,
+    model_resolved: Option<String>,
+    stream: bool,
+    sse_truncated: bool,
+    usage: Option<CaptureUsage>,
+    cost_usd: Option<f64>,
+    error: Option<String>,
+}
+
 async fn scan_records(
     s3: &S3Client,
     config: &super::CaptureConfig,
@@ -558,14 +580,14 @@ async fn scan_records(
             0
         };
         for (line_idx, line) in lines.into_iter().enumerate().skip(skip as usize) {
-            let record: CaptureRecord = match serde_json::from_str(&line) {
+            let record: CaptureRecordHeader = match serde_json::from_str(&line) {
                 Ok(record) => record,
                 Err(_) => continue,
             };
-            if !record_matches(&record, filters) {
+            if !header_matches(&record, filters) {
                 continue;
             }
-            records.push(record_to_summary(&record, file.source()));
+            records.push(header_to_summary(record, file.source()));
             if records.len() >= limit as usize {
                 let next_line = line_idx as u64 + 1;
                 if (next_line as usize) < line_count {
@@ -587,27 +609,30 @@ async fn scan_records(
     })
 }
 
-fn record_to_summary(record: &CaptureRecord, source: CaptureRecordSource) -> CaptureRecordSummary {
+fn header_to_summary(
+    record: CaptureRecordHeader,
+    source: CaptureRecordSource,
+) -> CaptureRecordSummary {
     CaptureRecordSummary {
-        request_id: record.request_id.clone(),
-        ts_start: record.ts_start.clone(),
+        request_id: record.request_id,
+        ts_start: record.ts_start,
         duration_ms: record.duration_ms,
-        user_id: record.user_id.clone(),
-        key_id: record.key_id.clone(),
+        user_id: record.user_id,
+        key_id: record.key_id,
         api: record.api,
-        model_requested: record.model_requested.clone(),
-        model_resolved: record.model_resolved.clone(),
+        model_requested: record.model_requested,
+        model_resolved: record.model_resolved,
         stream: record.stream,
-        usage: record.usage.clone(),
+        usage: record.usage,
         cost_usd: record.cost_usd,
-        error: record.error.clone(),
+        error: record.error,
         sse_truncated: record.sse_truncated,
         source,
     }
 }
 
-fn record_matches(record: &CaptureRecord, filters: &RecordFilters<'_>) -> bool {
-    if !record_in_time_range(record, filters.from, filters.to) {
+fn header_matches(record: &CaptureRecordHeader, filters: &RecordFilters<'_>) -> bool {
+    if !ts_in_time_range(&record.ts_start, filters.from, filters.to) {
         return false;
     }
     if let Some(user_id) = filters.user_id
@@ -621,26 +646,31 @@ fn record_matches(record: &CaptureRecord, filters: &RecordFilters<'_>) -> bool {
         return false;
     }
     if let Some(model) = filters.model {
-        let haystack = format!(
-            "{} {}",
-            record.model_requested,
-            record.model_resolved.as_deref().unwrap_or("")
-        );
-        if !haystack
+        let model_lower = model.to_ascii_lowercase();
+        let req_match = record
+            .model_requested
             .to_ascii_lowercase()
-            .contains(&model.to_ascii_lowercase())
-        {
+            .contains(&model_lower);
+        let res_match = record
+            .model_resolved
+            .as_deref()
+            .is_some_and(|r| r.to_ascii_lowercase().contains(&model_lower));
+        if !req_match && !res_match {
             return false;
         }
     }
     true
 }
 
-fn record_in_time_range(record: &CaptureRecord, from: DateTime<Utc>, to: DateTime<Utc>) -> bool {
-    match parse_rfc3339(&record.ts_start) {
+fn ts_in_time_range(ts_start: &str, from: DateTime<Utc>, to: DateTime<Utc>) -> bool {
+    match parse_rfc3339(ts_start) {
         Ok(ts) => ts >= from && ts <= to,
         Err(_) => true,
     }
+}
+
+fn record_in_time_range(record: &CaptureRecord, from: DateTime<Utc>, to: DateTime<Utc>) -> bool {
+    ts_in_time_range(&record.ts_start, from, to)
 }
 
 async fn read_capture_file_lines(
@@ -677,18 +707,26 @@ async fn read_capture_file_lines(
     };
 
     if file.is_encrypted() {
-        let private_key = config.decryption_private_key.as_ref().ok_or_else(|| {
+        let private_key = config.decryption_private_key.clone().ok_or_else(|| {
             ReadCaptureError::Fatal(
                 "encrypted capture archive requires SUPERGLUE_CAPTURE_PRIVATE_KEY".into(),
             )
         })?;
-        let mut decrypted = open_envelope(private_key, &bytes)
-            .map_err(|e| ReadCaptureError::Fatal(format!("decrypt capture archive: {e}")))?;
-        let lines = decode_gzip_lines(&decrypted);
-        decrypted.zeroize();
-        lines.map_err(ReadCaptureError::Fatal)
+        tokio::task::spawn_blocking(move || {
+            let mut decrypted = open_envelope(&private_key, &bytes)
+                .map_err(|e| ReadCaptureError::Fatal(format!("decrypt capture archive: {e}")))?;
+            let lines = decode_gzip_lines(&decrypted);
+            decrypted.zeroize();
+            lines.map_err(ReadCaptureError::Fatal)
+        })
+        .await
+        .map_err(|e| ReadCaptureError::Fatal(format!("capture decode task panicked: {e}")))?
     } else {
-        decode_gzip_lines(&bytes).map_err(|_| ReadCaptureError::Unreadable)
+        tokio::task::spawn_blocking(move || {
+            decode_gzip_lines(&bytes).map_err(|_| ReadCaptureError::Unreadable)
+        })
+        .await
+        .map_err(|_| ReadCaptureError::Unreadable)?
     }
 }
 

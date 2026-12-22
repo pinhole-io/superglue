@@ -30,8 +30,12 @@ pub async fn chat_completions(
             .body(body)
             .unwrap())
     } else {
-        let (val, _request_id) = proxy::proxy_completion(&state, &auth, body).await?;
-        Ok(Json(val).into_response())
+        let (bytes, _request_id) = proxy::proxy_completion(&state, &auth, body).await?;
+        Ok(Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(bytes))
+            .unwrap())
     }
 }
 

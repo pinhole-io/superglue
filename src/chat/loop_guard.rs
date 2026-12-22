@@ -22,13 +22,27 @@ impl ToolLoopGuard {
     /// Returns a suppression payload when this exact file mutation already ran.
     ///
     /// Observation tools always return `None` so the caller executes them.
+    #[cfg(test)]
     pub fn check_suppressed(&mut self, tool_name: &str, args: &Value) -> Option<String> {
         if !is_file_mutating_tool(tool_name) {
             return None;
         }
+        self.check_suppressed_hashed(tool_name, args_hash(args))
+    }
 
-        let key = call_key(tool_name, args);
-        if !self.seen_mutations.insert(key) {
+    pub(crate) fn check_suppressed_hashed(
+        &mut self,
+        tool_name: &str,
+        args_digest: u64,
+    ) -> Option<String> {
+        if !is_file_mutating_tool(tool_name) {
+            return None;
+        }
+
+        if !self
+            .seen_mutations
+            .insert((tool_name.to_string(), args_digest))
+        {
             tracing::info!(
                 tool = tool_name,
                 "tool loop guard suppressed identical file mutation"
@@ -56,12 +70,53 @@ pub fn new_tool_loop_guard() -> SharedToolLoopGuard {
     Arc::new(Mutex::new(ToolLoopGuard::default()))
 }
 
-fn call_key(tool_name: &str, args: &Value) -> (String, u64) {
+pub(crate) fn args_hash(args: &Value) -> u64 {
     use std::collections::hash_map::DefaultHasher;
-    let canonical = serde_json::to_string(args).unwrap_or_default();
     let mut hasher = DefaultHasher::new();
-    canonical.hash(&mut hasher);
-    (tool_name.to_string(), hasher.finish())
+    hash_json_value(args, &mut hasher);
+    hasher.finish()
+}
+
+fn hash_json_value<H: Hasher>(value: &Value, hasher: &mut H) {
+    match value {
+        Value::Null => 0u8.hash(hasher),
+        Value::Bool(b) => {
+            1u8.hash(hasher);
+            b.hash(hasher);
+        }
+        Value::Number(n) => {
+            2u8.hash(hasher);
+            if let Some(i) = n.as_i64() {
+                0u8.hash(hasher);
+                i.hash(hasher);
+            } else if let Some(u) = n.as_u64() {
+                1u8.hash(hasher);
+                u.hash(hasher);
+            } else if let Some(f) = n.as_f64() {
+                2u8.hash(hasher);
+                f.to_bits().hash(hasher);
+            }
+        }
+        Value::String(s) => {
+            3u8.hash(hasher);
+            s.hash(hasher);
+        }
+        Value::Array(arr) => {
+            4u8.hash(hasher);
+            arr.len().hash(hasher);
+            for item in arr {
+                hash_json_value(item, hasher);
+            }
+        }
+        Value::Object(map) => {
+            5u8.hash(hasher);
+            map.len().hash(hasher);
+            for (k, v) in map {
+                k.hash(hasher);
+                hash_json_value(v, hasher);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

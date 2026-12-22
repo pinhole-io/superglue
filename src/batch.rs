@@ -33,14 +33,13 @@
 //! ```
 
 use std::collections::HashMap;
+use std::fmt;
+use std::str::FromStr;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use tokio::sync::Semaphore;
-use tokio::task::JoinSet;
+use futures_util::StreamExt;
 use tracing::info;
-
-use std::time::Duration;
 
 use crate::cancel::CancellationToken;
 use crate::chat::{ChatOptions, complete_with_tools};
@@ -67,14 +66,28 @@ pub enum ErrorStrategy {
     FailFast,
 }
 
-impl ErrorStrategy {
+/// Unknown batch error strategy string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownErrorStrategy(pub String);
+
+impl fmt::Display for UnknownErrorStrategy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "unknown error strategy '{}'", self.0)
+    }
+}
+
+impl std::error::Error for UnknownErrorStrategy {}
+
+impl FromStr for ErrorStrategy {
+    type Err = UnknownErrorStrategy;
+
     /// Parse from a case-insensitive string (`"continue"`, `"skip"`, `"fail_fast"`).
-    pub fn from_str(s: &str) -> Option<Self> {
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.to_lowercase().as_str() {
-            "continue" => Some(Self::Continue),
-            "skip" => Some(Self::Skip),
-            "fail_fast" | "failfast" => Some(Self::FailFast),
-            _ => None,
+            "continue" => Ok(Self::Continue),
+            "skip" => Ok(Self::Skip),
+            "fail_fast" | "failfast" => Ok(Self::FailFast),
+            _ => Err(UnknownErrorStrategy(s.to_string())),
         }
     }
 }
@@ -310,7 +323,7 @@ pub async fn batch_complete(
 
     metrics::histogram!(crate::telemetry::metrics::BATCH_SIZE).record(total_requests as f64);
 
-    let sem = Arc::new(Semaphore::new(config.max_concurrent));
+    let max_concurrent = config.max_concurrent.max(1);
     let base_options = Arc::new(options.clone());
     let error_strategy = config.error_strategy.clone();
 
@@ -318,116 +331,127 @@ pub async fn batch_complete(
         total_requests,
         model = %options.model,
         error_strategy = ?error_strategy,
-        max_concurrent = config.max_concurrent,
+        max_concurrent,
         "batch_complete started"
     );
     let cancel_token = config.cancel.clone();
+    let has_pre_batch_hook = !hooks.is_empty_for(&HookStage::PreBatchItem).await;
+    let has_post_batch_hook = !hooks.is_empty_for(&HookStage::PostBatchItem).await;
 
-    // Spawn one task per request.
-    let mut join_set: JoinSet<TaskOutcome> = JoinSet::new();
+    let mut stream =
+        futures_util::stream::iter(requests.into_iter().enumerate().map(|(idx, request)| {
+            let http = Arc::clone(&http);
+            let registry = Arc::clone(&registry);
+            let hooks = Arc::clone(&hooks);
+            let guardrails = Arc::clone(&guardrails);
+            let base_options = Arc::clone(&base_options);
+            let cancel_token = cancel_token.clone();
 
-    for (idx, request) in requests.into_iter().enumerate() {
-        let sem = Arc::clone(&sem);
-        let http = Arc::clone(&http);
-        let registry = Arc::clone(&registry);
-        let hooks = Arc::clone(&hooks);
-        let guardrails = Arc::clone(&guardrails);
-        let mut opts = (*base_options).clone();
+            async move {
+                let mut opts = (*base_options).clone();
 
-        // Per-request system prompt override.
-        if let Some(sp) = request.system_prompt.clone() {
-            opts.system_prompt = Some(sp);
-        }
+                if let Some(sp) = request.system_prompt {
+                    opts.system_prompt = Some(sp);
+                }
 
-        let id = request.id.clone().unwrap_or_else(|| format!("batch-{idx}"));
-        let prompt = request.prompt.clone();
-        let metadata = request.metadata.clone();
-        let messages = request.messages.clone();
-        if let Some(format) = request.response_format.clone() {
-            opts.response_format = Some(format);
-        }
+                let id = request.id.unwrap_or_else(|| format!("batch-{idx}"));
+                let prompt = request.prompt;
+                let metadata = request.metadata;
+                let messages = request.messages;
+                if let Some(format) = request.response_format {
+                    opts.response_format = Some(format);
+                }
 
-        // Wire the batch item's id as the request_id for correlation.
-        opts.request_id = Some(id.clone());
-        // Propagate the batch-level cancellation token into each per-item options.
-        if let Some(ref token) = cancel_token {
-            opts.cancel = Some(token.child_token());
-        }
+                // Wire the batch item's id as the request_id for correlation.
+                opts.request_id = Some(id.clone());
+                // Propagate the batch-level cancellation token into each per-item options.
+                if let Some(ref token) = cancel_token {
+                    opts.cancel = Some(token.child_token());
+                }
 
-        join_set.spawn(async move {
-            let _permit = sem.acquire_owned().await.expect("semaphore closed");
-            let item_start = Instant::now();
+                let item_start = Instant::now();
 
-            // --- PreBatchItem hook (observation only) ---
-            let _ = hooks
-                .run(
-                    HookStage::PreBatchItem,
-                    HookContext::with_meta(HookStage::PreBatchItem, &prompt, "id", id.as_str()),
-                )
-                .await;
-
-            let messages = messages.unwrap_or_else(|| vec![ChatMessage::text("user", prompt)]);
-            let outcome =
-                complete_with_tools(&http, &registry, &hooks, &guardrails, messages, &opts).await;
-
-            let elapsed_secs = item_start.elapsed().as_secs_f64();
-
-            let result = match outcome {
-                Ok(out) => {
-                    let content_str = out.content.clone().unwrap_or_default();
-                    // --- PostBatchItem hook (observation only) ---
+                // --- PreBatchItem hook (observation only) ---
+                if has_pre_batch_hook {
                     let _ = hooks
                         .run(
-                            HookStage::PostBatchItem,
+                            HookStage::PreBatchItem,
                             HookContext::with_meta(
-                                HookStage::PostBatchItem,
-                                &content_str,
+                                HookStage::PreBatchItem,
+                                &prompt,
                                 "id",
                                 id.as_str(),
                             ),
                         )
                         .await;
-                    BatchResult {
-                        id,
-                        success: true,
-                        content: out.content,
-                        error: None,
-                        rounds: out.rounds,
-                        usage: out.usage,
-                        elapsed_secs,
-                        metadata,
-                    }
                 }
-                Err(e) => {
-                    let err_str = e.to_string();
-                    // --- PostBatchItem hook (observation only, error case) ---
-                    let _ = hooks
-                        .run(
-                            HookStage::PostBatchItem,
-                            HookContext::with_meta(
-                                HookStage::PostBatchItem,
-                                &err_str,
-                                "id",
-                                id.as_str(),
-                            ),
-                        )
-                        .await;
-                    BatchResult {
-                        id,
-                        success: false,
-                        content: None,
-                        error: Some(err_str),
-                        rounds: 0,
-                        usage: None,
-                        elapsed_secs,
-                        metadata,
-                    }
-                }
-            };
 
-            TaskOutcome { idx, result }
-        });
-    }
+                let messages = messages.unwrap_or_else(|| vec![ChatMessage::text("user", prompt)]);
+                let outcome =
+                    complete_with_tools(&http, &registry, &hooks, &guardrails, messages, &opts)
+                        .await;
+
+                let elapsed_secs = item_start.elapsed().as_secs_f64();
+
+                let result = match outcome {
+                    Ok(out) => {
+                        if has_post_batch_hook {
+                            let content_str = out.content.as_deref().unwrap_or("");
+                            let _ = hooks
+                                .run(
+                                    HookStage::PostBatchItem,
+                                    HookContext::with_meta(
+                                        HookStage::PostBatchItem,
+                                        content_str,
+                                        "id",
+                                        id.as_str(),
+                                    ),
+                                )
+                                .await;
+                        }
+                        BatchResult {
+                            id,
+                            success: true,
+                            content: out.content,
+                            error: None,
+                            rounds: out.rounds,
+                            usage: out.usage,
+                            elapsed_secs,
+                            metadata,
+                        }
+                    }
+                    Err(e) => {
+                        let err_str = e.to_string();
+                        if has_post_batch_hook {
+                            let _ = hooks
+                                .run(
+                                    HookStage::PostBatchItem,
+                                    HookContext::with_meta(
+                                        HookStage::PostBatchItem,
+                                        &err_str,
+                                        "id",
+                                        id.as_str(),
+                                    ),
+                                )
+                                .await;
+                        }
+                        BatchResult {
+                            id,
+                            success: false,
+                            content: None,
+                            error: Some(err_str),
+                            rounds: 0,
+                            usage: None,
+                            elapsed_secs,
+                            metadata,
+                        }
+                    }
+                };
+
+                TaskOutcome { idx, result }
+            }
+        }))
+        .buffer_unordered(max_concurrent);
 
     // Collect results as tasks complete, in whatever order they finish.
     let mut indexed: Vec<(usize, BatchResult)> = Vec::with_capacity(total_requests);
@@ -437,23 +461,22 @@ pub async fn batch_complete(
             tokio::select! {
                 biased;
                 _ = token.cancelled() => {
-                    join_set.abort_all();
+                    drop(stream);
                     return Err(BatchError::Cancelled);
                 }
-                joined = join_set.join_next() => joined,
+                joined = stream.next() => joined,
             }
         } else {
-            join_set.join_next().await
+            stream.next().await
         };
 
-        let Some(joined) = next else { break };
-
-        let TaskOutcome { idx, result } =
-            joined.map_err(|e| BatchError::Internal(e.to_string()))?;
+        let Some(TaskOutcome { idx, result }) = next else {
+            break;
+        };
 
         // FailFast: propagate immediately, cancelling remaining tasks implicitly.
         if !result.success && error_strategy == ErrorStrategy::FailFast {
-            join_set.abort_all();
+            drop(stream);
             return Err(BatchError::FailFast {
                 id: result.id,
                 message: result.error.unwrap_or_else(|| "unknown error".into()),

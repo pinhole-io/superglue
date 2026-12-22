@@ -3,14 +3,14 @@
 use std::sync::Arc;
 
 use jni::JNIEnv;
-use jni::objects::{JClass, JObject, JString, JValue};
+use jni::objects::{JClass, JObject, JString};
 use jni::sys::{jboolean, jlong, jstring};
 use serde_json::Value;
 use serde_json::json;
 use superglue::agents::AgentEngine as SgAgentEngine;
 use superglue::batch::{BatchConfig, BatchRequest, ErrorStrategy, batch_complete};
 use superglue::chat::{
-    ChatOptions, complete_with_tools, stream_complete, stream_complete_with_tools,
+    ChatOptions, StreamCallbacks, complete_with_tools, stream_complete, stream_complete_with_tools,
 };
 use superglue::guardrails::{
     BlocklistAction, BlocklistGuardrail, GuardrailConfig, GuardrailHandler, GuardrailStage,
@@ -28,7 +28,6 @@ use crate::adapters::{GuardrailStateFilter, KotlinGuardrail, KotlinHook, KotlinJ
 use crate::config::apply_status_emitter;
 use crate::config::build_client_state;
 use crate::config::parse_agent_spec;
-use crate::config::value_from_str;
 use crate::handle::KHandle;
 use crate::handle::alloc;
 use crate::handle::get_client;
@@ -36,7 +35,8 @@ use crate::handle::get_status_emitter;
 use crate::handle::remove;
 use crate::jni_base::{
     completion_outcome_json, effective_http, ensure_jvm, jstr_from_str, jthrow, opt_i64,
-    response_outcome_json, response_stream_outcome_json, runtime, stream_outcome_json,
+    response_outcome_json, response_stream_outcome_json, runtime, spawn_token_stream,
+    stream_outcome_json,
 };
 
 pub(crate) fn jstring_to_rust(env: &mut JNIEnv, s: &JString) -> Result<String, jni::errors::Error> {
@@ -244,9 +244,9 @@ pub unsafe extern "system" fn Java_com_superglue_kt_SuperglueNativeJni_clientReg
         }
     };
     let stage_s = jstring_to_rust(&mut env, &stage).unwrap_or_default();
-    let hook_stage = match HookStage::from_str(&stage_s) {
-        Some(s) => s,
-        None => {
+    let hook_stage = match stage_s.parse::<HookStage>() {
+        Ok(s) => s,
+        Err(_) => {
             jthrow(
                 &mut env,
                 "invalid hook stage: expected pre_completion, post_completion, pre_tool, post_tool, on_retry, pre_batch_item, post_batch_item",
@@ -261,9 +261,9 @@ pub unsafe extern "system" fn Java_com_superglue_kt_SuperglueNativeJni_clientReg
         name_s
     };
     let es = jstring_to_rust(&mut env, &error_strategy).unwrap_or_default();
-    let strategy = match HookErrorStrategy::from_str(if es.is_empty() { "skip" } else { &es }) {
-        Some(s) => s,
-        None => {
+    let strategy = match (if es.is_empty() { "skip" } else { &es }).parse::<HookErrorStrategy>() {
+        Ok(s) => s,
+        Err(_) => {
             jthrow(
                 &mut env,
                 "invalid error_strategy; expected 'skip' or 'abort'",
@@ -418,34 +418,31 @@ pub unsafe extern "system" fn Java_com_superglue_kt_SuperglueNativeJni_clientAdd
     };
     let name_str = jstring_to_rust(&mut env, &name).unwrap_or_else(|_| "blocklist".to_string());
     let patterns_ref: Vec<&str> = patterns.iter().map(|s| s.as_str()).collect();
+    let handler: Arc<dyn GuardrailHandler> = match BlocklistGuardrail::new(&patterns_ref, bl_action)
+    {
+        Ok(b) => Arc::new(b.for_stages(stages.clone())),
+        Err(e) => {
+            jthrow(&mut env, &e.to_string());
+            return;
+        }
+    };
     let gds = Arc::clone(&state.guardrails);
-    if let Err(e) = runtime().block_on(async move {
+    runtime().block_on(async move {
         if stages.contains(&GuardrailStage::Input) {
-            let h_in = match BlocklistGuardrail::new(&patterns_ref, bl_action) {
-                Ok(b) => b.for_stages(vec![GuardrailStage::Input]),
-                Err(e) => return Err(e.to_string()),
-            };
             gds.add_input(GuardrailConfig {
                 name: name_str.clone(),
-                handler: Arc::new(h_in),
+                handler: Arc::clone(&handler),
             })
             .await;
         }
         if stages.contains(&GuardrailStage::Output) {
-            let h_out = match BlocklistGuardrail::new(&patterns_ref, bl_action) {
-                Ok(b) => b.for_stages(vec![GuardrailStage::Output]),
-                Err(e) => return Err(e.to_string()),
-            };
             gds.add_output(GuardrailConfig {
                 name: name_str,
-                handler: Arc::new(h_out),
+                handler,
             })
             .await;
         }
-        Ok::<(), String>(())
-    }) {
-        jthrow(&mut env, &e);
-    }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -717,14 +714,7 @@ pub unsafe extern "system" fn Java_com_superglue_kt_SuperglueNativeJni_clientJud
             return std::ptr::null_mut();
         }
     };
-    let state_value: Value = match serde_json::from_str(&state_raw) {
-        Ok(value) => value,
-        Err(_) => {
-            jthrow(&mut env, "judge state is invalid");
-            return std::ptr::null_mut();
-        }
-    };
-    let judge_state: superglue::systemone::State = match serde_json::from_value(state_value) {
+    let judge_state: superglue::systemone::State = match serde_json::from_str(&state_raw) {
         Ok(value) => value,
         Err(_) => {
             jthrow(&mut env, "judge state is invalid");
@@ -1246,14 +1236,7 @@ pub unsafe extern "system" fn Java_com_superglue_kt_SuperglueNativeJni_clientCom
         }
     };
     let mj = jstring_to_rust(&mut env, &messages_json).unwrap_or_default();
-    let v: Value = match value_from_str(&mj) {
-        Ok(v) => v,
-        Err(e) => {
-            jthrow(&mut env, &e);
-            return std::ptr::null_mut();
-        }
-    };
-    let rust_messages: Vec<ChatMessage> = match serde_json::from_value(v) {
+    let rust_messages: Vec<ChatMessage> = match serde_json::from_str(&mj) {
         Ok(m) => m,
         Err(e) => {
             jthrow(&mut env, &e.to_string());
@@ -1337,26 +1320,11 @@ pub unsafe extern "system" fn Java_com_superglue_kt_SuperglueNativeJni_clientStr
     let hooks = Arc::clone(&state.hooks);
     let guardrails = Arc::clone(&state.guardrails);
     let registry = Arc::clone(&state.registry);
-    let has_tools = !runtime().block_on(registry.list_specs()).is_empty();
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let has_tools = !runtime().block_on(registry.is_empty());
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let jvm2 = jvm.clone();
     let g2 = g_cb.clone();
-    let consumer = std::thread::spawn(move || {
-        let jvm2 = jvm2;
-        let g2 = g2;
-        if let Ok(mut env) = jvm2.attach_current_thread() {
-            while let Some(delta) = rx.blocking_recv() {
-                if let Ok(jdelta) = env.new_string(&delta) {
-                    let _ = env.call_method(
-                        &g2,
-                        "onToken",
-                        "(Ljava/lang/String;)V",
-                        &[JValue::Object(&jdelta)],
-                    );
-                }
-            }
-        }
-    });
+    let consumer = spawn_token_stream(jvm2, g2, rx);
     let on_delta = move |delta: String| {
         let _ = tx.send(delta);
     };
@@ -1369,8 +1337,7 @@ pub unsafe extern "system" fn Java_com_superglue_kt_SuperglueNativeJni_clientStr
                 &guardrails,
                 messages,
                 &options,
-                on_delta,
-                |_| {},
+                StreamCallbacks::new(on_delta, |_| {}),
             ))
             .map(|o| superglue::chat::StreamOutcome {
                 content: o.content,
@@ -1388,7 +1355,7 @@ pub unsafe extern "system" fn Java_com_superglue_kt_SuperglueNativeJni_clientStr
             on_delta,
         ))
     };
-    let _ = consumer.join();
+    consumer.join();
     let outcome = match stream_result {
         Ok(o) => o,
         Err(e) => {
@@ -1445,11 +1412,12 @@ pub unsafe extern "system" fn Java_com_superglue_kt_SuperglueNativeJni_clientBat
                 return std::ptr::null_mut();
             }
         };
-    let strategy = match ErrorStrategy::from_str(
-        &jstring_to_rust(&mut env, &error_strategy).unwrap_or_else(|_| "continue".to_string()),
-    ) {
-        Some(s) => s,
-        None => {
+    let strategy = match jstring_to_rust(&mut env, &error_strategy)
+        .unwrap_or_else(|_| "continue".to_string())
+        .parse::<ErrorStrategy>()
+    {
+        Ok(s) => s,
+        Err(_) => {
             jthrow(
                 &mut env,
                 "invalid error_strategy: expected 'continue', 'skip', or 'fail_fast'",
@@ -1614,23 +1582,10 @@ pub unsafe extern "system" fn Java_com_superglue_kt_SuperglueNativeJni_clientStr
     options.request_id = opt_request_id(&mut env, &request_id);
     let hooks = Arc::clone(&state.hooks);
     let guardrails = Arc::clone(&state.guardrails);
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let jvm2 = jvm.clone();
     let g2 = g_cb.clone();
-    let consumer = std::thread::spawn(move || {
-        if let Ok(mut env) = jvm2.attach_current_thread() {
-            while let Some(delta) = rx.blocking_recv() {
-                if let Ok(jdelta) = env.new_string(&delta) {
-                    let _ = env.call_method(
-                        &g2,
-                        "onToken",
-                        "(Ljava/lang/String;)V",
-                        &[JValue::Object(&jdelta)],
-                    );
-                }
-            }
-        }
-    });
+    let consumer = spawn_token_stream(jvm2, g2, rx);
     let on_delta = move |delta: String| {
         let _ = tx.send(delta);
     };
@@ -1642,7 +1597,7 @@ pub unsafe extern "system" fn Java_com_superglue_kt_SuperglueNativeJni_clientStr
         &options,
         on_delta,
     ));
-    let _ = consumer.join();
+    consumer.join();
     let outcome = match stream_result {
         Ok(o) => o,
         Err(e) => {
@@ -1672,18 +1627,13 @@ pub unsafe extern "system" fn Java_com_superglue_kt_SuperglueNativeJni_clientCon
     };
     let command = jstring_to_rust(&mut env, &command).unwrap_or_default();
     let args_raw = jstring_to_rust(&mut env, &args_json).unwrap_or_else(|_| "[]".to_string());
-    let args: Vec<String> = match value_from_str(&args_raw) {
-        Ok(v) => serde_json::from_value(v).unwrap_or_default(),
-        Err(_) => Vec::new(),
-    };
+    let args: Vec<String> = serde_json::from_str(&args_raw).unwrap_or_default();
     let env_map: Option<std::collections::HashMap<String, String>> = {
         let raw = jstring_to_rust(&mut env, &env_json).unwrap_or_default();
         if raw.is_empty() {
             None
         } else {
-            value_from_str(&raw)
-                .ok()
-                .and_then(|v| serde_json::from_value(v).ok())
+            serde_json::from_str(&raw).ok()
         }
     };
     let prefix = opt_request_id(&mut env, &prefix);

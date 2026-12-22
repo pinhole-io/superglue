@@ -19,6 +19,13 @@ impl BudgetGuard {
         }
     }
 
+    pub(crate) fn unarmed() -> Self {
+        Self {
+            db: None,
+            request_id: String::new(),
+        }
+    }
+
     /// Leave the reservation row in place. [`Database::record_usage`] settles it.
     pub(crate) fn disarm(&mut self) {
         self.db.take();
@@ -96,8 +103,7 @@ pub fn message_prompt_chars(messages: &[ChatMessage]) -> usize {
             message
                 .content
                 .as_ref()
-                .map(|content| content.text_for_summary().len())
-                .unwrap_or(0)
+                .map_or(0, |content| content.text_summary_len())
         })
         .sum()
 }

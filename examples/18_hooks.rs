@@ -1,16 +1,23 @@
 //! Example 18: Lifecycle hooks (observe / mutate pipeline).
 
-mod support;
+#[path = "support/api_key.rs"]
+mod api_key;
+#[path = "support/fn_tool.rs"]
+mod fn_tool;
+#[path = "support/model.rs"]
+mod model_support;
 
 use std::sync::Arc;
 
+use api_key::require_api_key;
 use async_trait::async_trait;
+use fn_tool::FnTool;
+use model_support::model;
 use serde_json::json;
 use superglue::hooks::{
     HookConfig, HookContext, HookError, HookErrorStrategy, HookHandler, HookRegistry, HookStage,
 };
 use superglue::tools::ToolSpec;
-use support::{FnTool, model, require_api_key};
 
 struct LogHook {
     prefix: String,
@@ -30,13 +37,12 @@ struct PreToolUnitHook;
 #[async_trait]
 impl HookHandler for PreToolUnitHook {
     async fn execute(&self, mut ctx: HookContext) -> Result<HookContext, HookError> {
-        if ctx.stage == HookStage::PreTool {
-            if let Ok(mut args) = serde_json::from_str::<serde_json::Value>(&ctx.content) {
-                if args.get("unit").is_none() {
-                    args["unit"] = json!("celsius");
-                    ctx.content = args.to_string();
-                }
-            }
+        if ctx.stage == HookStage::PreTool
+            && let Ok(mut args) = serde_json::from_str::<serde_json::Value>(&ctx.content)
+            && args.get("unit").is_none()
+        {
+            args["unit"] = json!("celsius");
+            ctx.content = args.to_string();
         }
         Ok(ctx)
     }

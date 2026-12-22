@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use clap::{Args, Subcommand};
 use serde::Serialize;
 
-use crate::gateway::db::{Database, ProfileRouteStep};
+use crate::gateway::db::{CreateProfileParams, Database, ProfileRouteStep, UpdateProfileParams};
 use crate::gateway::error::{GatewayError, GatewayResult};
 use crate::gateway::remote::RemoteClient;
 use crate::gateway::{GatewayConfig, serve};
@@ -765,15 +765,15 @@ fn run_profile(path: &PathBuf, command: ProfileCommand) -> GatewayResult<()> {
             output,
         } => {
             let routes = parse_route_steps(&routes)?;
-            let profile = db.create_profile(
-                &name,
-                description.as_deref(),
-                &models,
-                &routes,
-                budget_id.as_deref(),
-                max_reasoning_effort.as_deref(),
+            let profile = db.create_profile(CreateProfileParams {
+                name: &name,
+                description: description.as_deref(),
+                allowed_models: &models,
+                routes: &routes,
+                budget_id: budget_id.as_deref(),
+                max_reasoning_effort: max_reasoning_effort.as_deref(),
                 enabled,
-            )?;
+            })?;
             print_value(&profile, output, |p| {
                 println!(
                     "Created profile {} ({})  models=[{}]  routes=[{}]  budget={}  reasoning={}  enabled={}",
@@ -827,16 +827,16 @@ fn run_profile(path: &PathBuf, command: ProfileCommand) -> GatewayResult<()> {
             };
             let parsed_routes = parse_route_steps(&routes)?;
             let routes_update = route_update(clear_routes, &routes, &parsed_routes)?;
-            let profile = db.update_profile(
-                &id,
-                name.as_deref(),
-                description.as_ref().map(|d| Some(d.as_str())),
-                models_update,
-                routes_update,
-                budget_id.as_ref().map(|b| Some(b.as_str())),
-                max_reasoning_effort.as_ref().map(|e| Some(e.as_str())),
+            let profile = db.update_profile(UpdateProfileParams {
+                profile_id: &id,
+                name: name.as_deref(),
+                description: description.as_ref().map(|d| Some(d.as_str())),
+                allowed_models: models_update,
+                routes: routes_update,
+                budget_id: budget_id.as_ref().map(|b| Some(b.as_str())),
+                max_reasoning_effort: max_reasoning_effort.as_ref().map(|e| Some(e.as_str())),
                 enabled,
-            )?;
+            })?;
             print_value(&profile, output, |p| {
                 println!("Updated profile {} ({})", p.id, p.name);
             });
@@ -1291,15 +1291,15 @@ async fn run_profile_remote(db_args: &DbArgs, command: ProfileCommand) -> Gatewa
         } => {
             let routes = parse_route_steps(&routes)?;
             let profile = client
-                .create_profile(
-                    &name,
-                    description.as_deref(),
-                    &models,
-                    &routes,
-                    budget_id.as_deref(),
-                    max_reasoning_effort.as_deref(),
+                .create_profile(CreateProfileParams {
+                    name: &name,
+                    description: description.as_deref(),
+                    allowed_models: &models,
+                    routes: &routes,
+                    budget_id: budget_id.as_deref(),
+                    max_reasoning_effort: max_reasoning_effort.as_deref(),
                     enabled,
-                )
+                })
                 .await?;
             print_value(&profile, output, |p| {
                 println!(
@@ -1355,16 +1355,16 @@ async fn run_profile_remote(db_args: &DbArgs, command: ProfileCommand) -> Gatewa
             let parsed_routes = parse_route_steps(&routes)?;
             let routes_update = route_update(clear_routes, &routes, &parsed_routes)?;
             let profile = client
-                .update_profile(
-                    &id,
-                    name.as_deref(),
-                    description.as_ref().map(|d| Some(d.as_str())),
-                    models_update,
-                    routes_update,
-                    budget_id.as_ref().map(|b| Some(b.as_str())),
-                    max_reasoning_effort.as_ref().map(|e| Some(e.as_str())),
+                .update_profile(UpdateProfileParams {
+                    profile_id: &id,
+                    name: name.as_deref(),
+                    description: description.as_ref().map(|d| Some(d.as_str())),
+                    allowed_models: models_update,
+                    routes: routes_update,
+                    budget_id: budget_id.as_ref().map(|b| Some(b.as_str())),
+                    max_reasoning_effort: max_reasoning_effort.as_ref().map(|e| Some(e.as_str())),
                     enabled,
-                )
+                })
                 .await?;
             print_value(&profile, output, |p| {
                 println!("Updated profile {} ({})", p.id, p.name);

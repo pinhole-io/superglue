@@ -2,7 +2,12 @@
 //!
 //! A bad schema fails before any provider call. A bad object retries once.
 
+use std::collections::HashMap;
+use std::io::Write;
+use std::sync::{Arc, LazyLock, RwLock};
+
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::chat::{ChatError, ChatOptions, CompletionOutcome, complete_with_tools};
 use crate::guardrails::GuardrailRegistry;
@@ -12,7 +17,11 @@ use crate::openai::{ChatMessage, JsonSchemaFormat, ResponseFormat};
 use crate::tools::ToolRegistry;
 
 const SCHEMA_MAX_BYTES: usize = 64 * 1024;
+const SCHEMA_CACHE_MAX_ENTRIES: usize = 256;
 const PATH_MAX_CHARS: usize = 200;
+
+static SCHEMA_CACHE: LazyLock<RwLock<HashMap<[u8; 32], Arc<jsonschema::Validator>>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
 
 /// The JSON value and the completion that produced it.
 #[derive(Debug, Clone)]
@@ -23,7 +32,30 @@ pub struct ObjectOutcome {
 
 struct PreparedSchema {
     format: JsonSchemaFormat,
-    validator: jsonschema::Validator,
+    validator: Arc<jsonschema::Validator>,
+}
+
+struct CountingSha256Writer {
+    hasher: Sha256,
+    len: usize,
+}
+
+impl Write for CountingSha256Writer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let Some(next) = self.len.checked_add(buf.len()) else {
+            return Err(std::io::Error::other("schema exceeds size limit"));
+        };
+        if next > SCHEMA_MAX_BYTES {
+            return Err(std::io::Error::other("schema exceeds size limit"));
+        }
+        self.len = next;
+        self.hasher.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 struct Miss {
@@ -99,13 +131,35 @@ pub async fn complete_object(
 }
 
 fn prepare_schema(schema: &JsonSchemaFormat) -> Result<PreparedSchema, ChatError> {
-    let bytes = serde_json::to_vec(&schema.schema)
+    let mut writer = CountingSha256Writer {
+        hasher: Sha256::new(),
+        len: 0,
+    };
+    serde_json::to_writer(&mut writer, &schema.schema)
         .map_err(|_| ChatError::Object("schema document".to_string()))?;
-    if bytes.len() > SCHEMA_MAX_BYTES {
-        return Err(ChatError::Object("schema document".to_string()));
-    }
-    let validator = jsonschema::validator_for(&schema.schema)
-        .map_err(|_| ChatError::Object("schema document".to_string()))?;
+    let digest: [u8; 32] = writer.hasher.finalize().into();
+
+    let validator = if let Some(cached) = SCHEMA_CACHE
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&digest)
+        .cloned()
+    {
+        cached
+    } else {
+        let compiled = Arc::new(
+            jsonschema::validator_for(&schema.schema)
+                .map_err(|_| ChatError::Object("schema document".to_string()))?,
+        );
+        let mut cache = SCHEMA_CACHE
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache.len() >= SCHEMA_CACHE_MAX_ENTRIES && !cache.contains_key(&digest) {
+            cache.clear();
+        }
+        Arc::clone(cache.entry(digest).or_insert_with(|| Arc::clone(&compiled)))
+    };
+
     let mut format = schema.clone();
     format.strict = Some(true);
     Ok(PreparedSchema { format, validator })
@@ -133,13 +187,13 @@ fn check_outcome(
 
 fn parse_assistant_json(text: &str) -> Result<Value, Miss> {
     let stripped = strip_one_fence(text);
-    serde_json::from_str(&stripped).map_err(|_| Miss::json())
+    serde_json::from_str(stripped).map_err(|_| Miss::json())
 }
 
-fn strip_one_fence(text: &str) -> String {
+fn strip_one_fence(text: &str) -> &str {
     let trimmed = text.trim();
     let Some(rest) = trimmed.strip_prefix("```") else {
-        return trimmed.to_string();
+        return trimmed;
     };
     let rest = if let Some(rest) = rest.strip_prefix('\n') {
         rest
@@ -151,15 +205,15 @@ fn strip_one_fence(text: &str) -> String {
         {
             &rest[newline + 1..]
         } else {
-            return trimmed.to_string();
+            return trimmed;
         }
     } else {
-        return trimmed.to_string();
+        return trimmed;
     };
     let Some(body) = rest.trim_end().strip_suffix("```") else {
-        return trimmed.to_string();
+        return trimmed;
     };
-    body.trim().to_string()
+    body.trim()
 }
 
 fn clip_path(path: &str) -> String {

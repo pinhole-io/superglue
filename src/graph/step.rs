@@ -49,11 +49,11 @@ pub(crate) enum Step {
         runner: Arc<dyn GraphCall>,
     },
     Subgraph {
-        graph: Graph,
+        graph: Arc<Graph>,
     },
     Fanout {
         items: String,
-        graph: Graph,
+        graph: Arc<Graph>,
     },
 }
 
@@ -91,11 +91,11 @@ impl Clone for Step {
                 runner: Arc::clone(runner),
             },
             Self::Subgraph { graph } => Self::Subgraph {
-                graph: graph.clone(),
+                graph: Arc::clone(graph),
             },
             Self::Fanout { items, graph } => Self::Fanout {
                 items: items.clone(),
-                graph: graph.clone(),
+                graph: Arc::clone(graph),
             },
         }
     }

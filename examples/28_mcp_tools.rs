@@ -1,8 +1,9 @@
 //! Example 28: MCP tools alongside local Rust tools (stdio MCP server).
 
-mod support;
+#[path = "support/client.rs"]
+mod client_env;
 
-use support::client_from_env;
+use client_env::client_from_env;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {

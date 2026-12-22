@@ -1,17 +1,27 @@
 //! Example 03: Single tool — model decides when to invoke it.
 
-mod support;
+#[path = "support/api_key.rs"]
+mod api_key;
+#[path = "support/base_url.rs"]
+mod base_url_support;
+#[path = "support/fn_tool.rs"]
+mod fn_tool;
+#[path = "support/model.rs"]
+mod model_support;
+#[path = "support/usage.rs"]
+mod usage_support;
 
+use fn_tool::FnTool;
 use serde_json::json;
 use superglue::tools::ToolSpec;
-use support::{FnTool, usage_line};
+use usage_support::usage_line;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = superglue::Client::builder()
-        .api_key(support::require_api_key())
-        .model(support::model())
-        .base_url(support::base_url())
+        .api_key(api_key::require_api_key())
+        .model(model_support::model())
+        .base_url(base_url_support::base_url())
         .system_prompt("You are a helpful weather assistant. Use tools to answer questions.")
         .build()?;
 

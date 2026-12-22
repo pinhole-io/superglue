@@ -10,7 +10,9 @@ use tower::ServiceExt;
 use wiremock::matchers::{body_json, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-use superglue::gateway::{router, test_state, test_state_with_openai, test_state_with_provider};
+use superglue::gateway::{
+    RecordUsageParams, router, test_state, test_state_with_openai, test_state_with_provider,
+};
 use superglue::providers::ProviderId;
 
 const MASTER_KEY: &str = "test-master-key-12345";
@@ -557,15 +559,15 @@ async fn budget_enforce_returns_429() {
     // Set spend over budget
     {
         let conn = state.db.clone();
-        conn.record_usage(
-            None,
-            "user-1",
-            "openai:gpt-4o-mini",
-            1000,
-            1000,
-            0.05,
-            "req-1",
-        )
+        conn.record_usage(RecordUsageParams {
+            key_id: None,
+            user_id: "user-1",
+            model: "openai:gpt-4o-mini",
+            prompt_tokens: 1000,
+            completion_tokens: 1000,
+            cost_usd: 0.05,
+            request_id: "req-1",
+        })
         .unwrap();
     }
 
@@ -1623,7 +1625,15 @@ async fn usage_summary_returns_totals() {
     state
         .db
         .run_blocking(|db| {
-            db.record_usage(None, "u-sum", "openai:gpt-4o-mini", 10, 5, 0.01, "req-1")
+            db.record_usage(RecordUsageParams {
+                key_id: None,
+                user_id: "u-sum",
+                model: "openai:gpt-4o-mini",
+                prompt_tokens: 10,
+                completion_tokens: 5,
+                cost_usd: 0.01,
+                request_id: "req-1",
+            })
         })
         .await
         .unwrap();
@@ -2387,16 +2397,24 @@ async fn delete_zero_cost_usage_keeps_billed_rows() {
     state
         .db
         .run_blocking(|db| {
-            db.record_usage(
-                None,
-                "u-prune",
-                "openrouter:deepseek/x",
-                10,
-                5,
-                0.0,
-                "zero-1",
-            )?;
-            db.record_usage(None, "u-prune", "openai:gpt-4o-mini", 10, 5, 0.01, "keep-1")
+            db.record_usage(RecordUsageParams {
+                key_id: None,
+                user_id: "u-prune",
+                model: "openrouter:deepseek/x",
+                prompt_tokens: 10,
+                completion_tokens: 5,
+                cost_usd: 0.0,
+                request_id: "zero-1",
+            })?;
+            db.record_usage(RecordUsageParams {
+                key_id: None,
+                user_id: "u-prune",
+                model: "openai:gpt-4o-mini",
+                prompt_tokens: 10,
+                completion_tokens: 5,
+                cost_usd: 0.01,
+                request_id: "keep-1",
+            })
         })
         .await
         .unwrap();
@@ -2718,7 +2736,15 @@ async fn profile_route_serves_the_step_and_ignores_the_key_allowlist() {
 
     state
         .db
-        .record_usage(None, "routed", "openai:gpt-5", 1, 1, 1.0, "manual-spend")
+        .record_usage(RecordUsageParams {
+            key_id: None,
+            user_id: "routed",
+            model: "openai:gpt-5",
+            prompt_tokens: 1,
+            completion_tokens: 1,
+            cost_usd: 1.0,
+            request_id: "manual-spend",
+        })
         .unwrap();
 
     let second = chat(app.clone(), virtual_key).await;

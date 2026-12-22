@@ -38,7 +38,7 @@ use tonic::service::Interceptor;
 use tonic::{Request, Response, Status};
 use tracing::{error, info};
 
-use crate::chat::{ChatOptions, complete_with_tools, stream_complete};
+use crate::chat::{ChatOptions, StreamCallbacks, complete_with_tools, stream_complete};
 use crate::guardrails::GuardrailRegistry;
 use crate::hooks::HookRegistry;
 use crate::http::HttpClient;
@@ -153,10 +153,7 @@ impl SuperglueService for SuperglueGrpcService {
         request: Request<proto::CompletionRequest>,
     ) -> Result<Response<proto::CompletionOutcome>, Status> {
         let req = request.into_inner();
-        let opts = req
-            .options
-            .map(ChatOptions::from)
-            .unwrap_or_else(|| ChatOptions::default());
+        let opts = req.options.map(ChatOptions::from).unwrap_or_default();
 
         let request_id = opts.request_id.clone().unwrap_or_else(|| "-".to_string());
         info!(%request_id, rpc = "Complete", "gRPC completion request");
@@ -201,10 +198,7 @@ impl SuperglueService for SuperglueGrpcService {
         request: Request<proto::CompletionRequest>,
     ) -> Result<Response<Self::StreamStream>, Status> {
         let req = request.into_inner();
-        let opts = req
-            .options
-            .map(ChatOptions::from)
-            .unwrap_or_else(|| ChatOptions::default());
+        let opts = req.options.map(ChatOptions::from).unwrap_or_default();
 
         let request_id = opts.request_id.clone().unwrap_or_else(|| "-".to_string());
         info!(%request_id, rpc = "Stream", "gRPC streaming completion request");
@@ -255,10 +249,7 @@ impl SuperglueService for SuperglueGrpcService {
         request: Request<proto::ResponsesRequest>,
     ) -> Result<Response<proto::ResponsesOutcome>, Status> {
         let req = request.into_inner();
-        let opts = req
-            .options
-            .map(ChatOptions::from)
-            .unwrap_or_else(|| ChatOptions::default());
+        let opts = req.options.map(ChatOptions::from).unwrap_or_default();
         let request_id = opts.request_id.clone().unwrap_or_else(|| "-".to_string());
         info!(%request_id, rpc = "CompleteResponses", "gRPC Responses completion request");
         let user_message = last_user_message(&req.messages).unwrap_or_default();
@@ -292,10 +283,7 @@ impl SuperglueService for SuperglueGrpcService {
         request: Request<proto::ResponsesRequest>,
     ) -> Result<Response<Self::StreamStream>, Status> {
         let req = request.into_inner();
-        let opts = req
-            .options
-            .map(ChatOptions::from)
-            .unwrap_or_else(|| ChatOptions::default());
+        let opts = req.options.map(ChatOptions::from).unwrap_or_default();
         let request_id = opts.request_id.clone().unwrap_or_else(|| "-".to_string());
         info!(%request_id, rpc = "StreamResponses", "gRPC Responses streaming request");
         let messages: Vec<ChatMessage> = req
@@ -327,8 +315,7 @@ impl SuperglueService for SuperglueGrpcService {
                 &guardrails,
                 messages,
                 &opts,
-                on_delta,
-                on_reasoning,
+                StreamCallbacks::new(on_delta, on_reasoning),
             )
             .await
             {
@@ -562,10 +549,12 @@ pub async fn serve_tls(
     guardrails: Arc<GuardrailRegistry>,
 ) -> Result<(), GrpcServeError> {
     serve_tls_with_auth(
-        addr,
-        cert_pem,
-        key_pem,
-        GrpcAuthConfig::default(),
+        GrpcTlsListen {
+            addr,
+            cert_pem,
+            key_pem,
+            auth: GrpcAuthConfig::default(),
+        },
         http,
         tools,
         hooks,
@@ -574,19 +563,33 @@ pub async fn serve_tls(
     .await
 }
 
+/// Bind address, certificate material, and auth for [`serve_tls_with_auth`].
+pub struct GrpcTlsListen<'a> {
+    /// Socket address string such as `127.0.0.1:50051`.
+    pub addr: &'a str,
+    /// PEM-encoded server certificate chain.
+    pub cert_pem: &'a [u8],
+    /// PEM-encoded server private key.
+    pub key_pem: &'a [u8],
+    /// Optional bearer token and client CA for mTLS.
+    pub auth: GrpcAuthConfig,
+}
+
 /// Start the tonic gRPC server on `addr` with server-side TLS (`aws-lc-rs`),
 /// optional bearer token enforcement, and optional mTLS client CA verification.
-#[allow(clippy::too_many_arguments)]
 pub async fn serve_tls_with_auth(
-    addr: &str,
-    cert_pem: &[u8],
-    key_pem: &[u8],
-    auth: GrpcAuthConfig,
+    listen: GrpcTlsListen<'_>,
     http: Arc<HttpClient>,
     tools: Arc<ToolRegistry>,
     hooks: Arc<HookRegistry>,
     guardrails: Arc<GuardrailRegistry>,
 ) -> Result<(), GrpcServeError> {
+    let GrpcTlsListen {
+        addr,
+        cert_pem,
+        key_pem,
+        auth,
+    } = listen;
     let addr: SocketAddr = addr
         .parse()
         .map_err(|e| GrpcServeError::InvalidAddress(format!("{addr}: {e}")))?;

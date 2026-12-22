@@ -1,11 +1,15 @@
 //! Example 41: a completion that returns one JSON object checked against a schema.
 
-mod support;
+#[path = "support/client.rs"]
+mod client_env;
+#[path = "support/usage.rs"]
+mod usage_support;
 
+use client_env::client_from_env;
 use serde_json::json;
 use superglue::CallOptions;
 use superglue::openai::JsonSchemaFormat;
-use support::{client_from_env, usage_line};
+use usage_support::usage_line;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {

@@ -1,13 +1,14 @@
 //! Example 27: Responses API tool loop with `previous_response_id` threading.
 
-mod support;
+#[path = "support/client.rs"]
+mod client_env;
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use client_env::client_from_env;
 use serde_json::json;
 use superglue::tools::{Tool, ToolInvokeError, ToolSpec};
-use support::client_from_env;
 
 struct EchoTool;
 

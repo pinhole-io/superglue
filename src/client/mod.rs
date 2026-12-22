@@ -16,8 +16,8 @@ use crate::agents::{AgentEngine, AgentSpec};
 use crate::audit::{AuditStore, RunRecorder, now_ms};
 use crate::batch::{BatchConfig, BatchError, BatchRequest, BatchResponse, batch_complete};
 use crate::chat::{
-    ChatError, ChatOptions, CompletionOutcome, Conversation, StreamOutcome, StreamToolOutcome,
-    complete_with_tools, stream_complete, stream_complete_with_tools,
+    ChatError, ChatOptions, CompletionOutcome, Conversation, StreamCallbacks, StreamOutcome,
+    StreamToolOutcome, complete_with_tools, stream_complete, stream_complete_with_tools,
 };
 use crate::context::SummarizeContextConfig;
 use crate::events::{StatusEmitter, StatusSubscriber};
@@ -728,8 +728,7 @@ impl Client {
                 &self.inner.guardrails,
                 messages,
                 &options,
-                on_delta,
-                |_| {},
+                StreamCallbacks::new(on_delta, |_| {}),
             )
             .await?;
             Ok(StreamOutcome {
@@ -963,10 +962,7 @@ impl Client {
     /// The run checks [`ChatOptions::cancel`] between waves. An in-flight node
     /// finishes with that call. A cancelled token stops the next wave.
     pub async fn run_graph(&self, graph: &Graph, input: Value) -> Result<Value, GraphError> {
-        graph
-            .execute(self, input, 0)
-            .await
-            .map(GraphRun::into_value)
+        graph.execute_value(self, input, 0).await
     }
 
     /// Run `graph` and return the output plus a Mermaid flowchart of the run.
@@ -1167,8 +1163,7 @@ impl ClientConversation {
                 &self.inner.guardrails,
                 messages,
                 &options,
-                on_delta,
-                on_reasoning_delta,
+                StreamCallbacks::new(on_delta, on_reasoning_delta),
             )
             .await
             .map_err(ChatError::from)?
@@ -1180,8 +1175,7 @@ impl ClientConversation {
                 &self.inner.guardrails,
                 messages,
                 &options,
-                on_delta,
-                on_reasoning_delta,
+                StreamCallbacks::new(on_delta, on_reasoning_delta),
             )
             .await?
         };

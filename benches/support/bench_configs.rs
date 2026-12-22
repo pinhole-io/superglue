@@ -1,14 +1,11 @@
 //! Shared benchmark config matrix for context optimization examples and wiremock tests.
 
-use superglue::tools::ToolMode;
+#[path = "bench_matrix.rs"]
+mod bench_matrix;
 
-/// One row in the comparison benchmark matrix.
-pub struct BenchConfig {
-    pub label: &'static str,
-    pub tool_mode: ToolMode,
-    pub condense_tool_messages: bool,
-    pub aaak_tool_condensing: bool,
-}
+pub use bench_matrix::{BENCH_CONFIGS, BenchConfig};
+
+use superglue::tools::ToolMode;
 
 /// High-level grouping for benchmark reporting semantics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,51 +37,6 @@ impl BenchConfig {
         }
     }
 }
-
-pub const BENCH_CONFIGS: &[BenchConfig] = &[
-    BenchConfig {
-        label: "standard",
-        tool_mode: ToolMode::Standard,
-        condense_tool_messages: false,
-        aaak_tool_condensing: false,
-    },
-    BenchConfig {
-        label: "dynamic",
-        tool_mode: ToolMode::Dynamic,
-        condense_tool_messages: false,
-        aaak_tool_condensing: false,
-    },
-    BenchConfig {
-        label: "condense_plain",
-        tool_mode: ToolMode::Standard,
-        condense_tool_messages: true,
-        aaak_tool_condensing: false,
-    },
-    BenchConfig {
-        label: "condense_aaak",
-        tool_mode: ToolMode::Standard,
-        condense_tool_messages: true,
-        aaak_tool_condensing: true,
-    },
-    BenchConfig {
-        label: "dynamic_condense_aaak",
-        tool_mode: ToolMode::Dynamic,
-        condense_tool_messages: true,
-        aaak_tool_condensing: true,
-    },
-    BenchConfig {
-        label: "code",
-        tool_mode: ToolMode::Code,
-        condense_tool_messages: false,
-        aaak_tool_condensing: false,
-    },
-    BenchConfig {
-        label: "code_condense",
-        tool_mode: ToolMode::Code,
-        condense_tool_messages: true,
-        aaak_tool_condensing: false,
-    },
-];
 
 /// Percent delta vs baseline: `-N%` when smaller (savings), `+N%` when larger.
 #[must_use]

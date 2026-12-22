@@ -1,6 +1,8 @@
 //! Tool-round message condensing (GlueLLM `condense_tool_messages` parity).
 
-use crate::openai::{ChatMessage, MessageContent, ToolCall};
+use std::fmt::Write as _;
+
+use crate::openai::{ChatMessage, MessageContent};
 
 use super::aaak::{AaakCompressor, CONDENSE_ANTI_LOOP_SUFFIX};
 
@@ -9,11 +11,63 @@ pub(crate) const CONDENSE_ARGS_MAX_CHARS: usize = 240;
 
 pub(crate) fn truncate_args_preview(args: &str) -> String {
     let trimmed = args.trim();
-    if trimmed.chars().count() <= CONDENSE_ARGS_MAX_CHARS {
+    if trimmed.len() <= CONDENSE_ARGS_MAX_CHARS {
         return trimmed.to_string();
     }
-    let preview: String = trimmed.chars().take(CONDENSE_ARGS_MAX_CHARS).collect();
-    format!("{preview}…")
+    if let Some((cut, _)) = trimmed.char_indices().nth(CONDENSE_ARGS_MAX_CHARS) {
+        let mut out = String::with_capacity(cut + '…'.len_utf8());
+        out.push_str(&trimmed[..cut]);
+        out.push('…');
+        out
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn push_truncated_args_preview(out: &mut String, args: &str) {
+    let trimmed = args.trim();
+    if trimmed.len() <= CONDENSE_ARGS_MAX_CHARS {
+        out.push_str(trimmed);
+        return;
+    }
+    if let Some((cut, _)) = trimmed.char_indices().nth(CONDENSE_ARGS_MAX_CHARS) {
+        out.push_str(&trimmed[..cut]);
+        out.push('…');
+    } else {
+        out.push_str(trimmed);
+    }
+}
+
+/// Return the starting index of a condensable trailing `(assistant, tool+)` round, if any.
+pub(crate) fn condensable_round_start(messages: &[ChatMessage]) -> Option<usize> {
+    let mut first_tool_idx = messages.len();
+    while first_tool_idx > 0 && messages[first_tool_idx - 1].role == "tool" {
+        first_tool_idx -= 1;
+    }
+    if first_tool_idx == messages.len() || first_tool_idx == 0 {
+        return None;
+    }
+    let assistant_idx = first_tool_idx - 1;
+    let assistant_msg = &messages[assistant_idx];
+    if assistant_msg.role != "assistant" {
+        return None;
+    }
+    if assistant_msg
+        .tool_calls
+        .as_deref()
+        .is_none_or(<[_]>::is_empty)
+    {
+        return None;
+    }
+    if assistant_msg
+        .content
+        .as_ref()
+        .and_then(|c| c.as_text())
+        .is_some_and(|t| !t.is_empty())
+    {
+        return None;
+    }
+    Some(assistant_idx)
 }
 
 /// Replace the last pure tool-call round with a single condensed user message.
@@ -24,97 +78,60 @@ pub(crate) fn truncate_args_preview(args: &str) -> String {
 /// destroy the prompt-cache prefix on every provider. Keep that flag off unless
 /// you accept a cache miss.
 pub fn condense_tool_round(messages: &mut Vec<ChatMessage>, aaak_tool_condensing: bool) {
-    let mut tool_response_indices: Vec<usize> = Vec::new();
-    let mut idx = messages.len().saturating_sub(1);
-    while idx < messages.len() && messages[idx].role == "tool" {
-        tool_response_indices.push(idx);
-        if idx == 0 {
-            break;
-        }
-        idx -= 1;
-    }
-    tool_response_indices.reverse();
-
-    if tool_response_indices.is_empty() {
+    let Some(assistant_idx) = condensable_round_start(messages) else {
         return;
-    }
-
-    let assistant_idx = if tool_response_indices[0] == 0 {
-        return;
-    } else {
-        tool_response_indices[0] - 1
     };
 
-    let assistant_msg = &messages[assistant_idx];
-    if assistant_msg.role != "assistant" {
-        return;
-    }
+    let mut condensed_content = {
+        let (head, tail) = messages.split_at_mut(assistant_idx);
+        if aaak_tool_condensing
+            && let Some(sys) = head.first_mut()
+            && sys.role == "system"
+        {
+            AaakCompressor::ensure_preamble_in_system(sys);
+        }
+        let assistant_msg = &tail[0];
+        let tool_calls = assistant_msg.tool_calls.as_deref().unwrap_or(&[]);
+        let tool_messages = &tail[1..];
 
-    let tool_calls: Vec<ToolCall> = assistant_msg
-        .tool_calls
-        .as_ref()
-        .map(|t| t.to_vec())
-        .unwrap_or_default();
-    if tool_calls.is_empty() {
-        return;
-    }
+        // Keep name + arguments so the model still knows *what* it already called
+        // after we drain the assistant message (which owns `tool_calls`).
+        let mut id_to_call: std::collections::HashMap<&str, (&str, &str)> =
+            std::collections::HashMap::with_capacity(tool_calls.len());
+        for tc in tool_calls {
+            id_to_call.insert(
+                tc.id.as_str(),
+                (tc.function.name.as_str(), tc.function.arguments.as_str()),
+            );
+        }
 
-    if assistant_msg
-        .content
-        .as_ref()
-        .and_then(|c| c.as_text())
-        .is_some_and(|t| !t.is_empty())
-    {
-        return;
-    }
-
-    // Keep name + arguments so the model still knows *what* it already called
-    // after we drain the assistant message (which owns `tool_calls`).
-    let mut id_to_call: std::collections::HashMap<String, (String, String)> =
-        std::collections::HashMap::new();
-    for tc in &tool_calls {
-        id_to_call.insert(
-            tc.id.clone(),
-            (tc.function.name.clone(), tc.function.arguments.clone()),
-        );
-    }
-
-    let condensed_content = if aaak_tool_condensing {
-        if messages.first().is_some_and(|m| m.role == "system") {
-            if let Some(sys) = messages.first_mut() {
-                AaakCompressor::ensure_preamble_in_system(sys);
+        if aaak_tool_condensing {
+            AaakCompressor::encode_tool_round_refs(tool_calls, tool_messages, &id_to_call)
+        } else {
+            let mut summary = String::with_capacity(
+                32 + tool_messages.len() * 96 + CONDENSE_ANTI_LOOP_SUFFIX.len(),
+            );
+            summary.push_str("[Tool Results]");
+            for tool_msg in tool_messages {
+                let tc_id = tool_msg.tool_call_id.as_deref().unwrap_or("");
+                let (name, args) = id_to_call.get(tc_id).copied().unwrap_or((tc_id, ""));
+                let result = tool_msg
+                    .content
+                    .as_ref()
+                    .and_then(|c| c.as_text())
+                    .unwrap_or("");
+                summary.push_str("\n- ");
+                summary.push_str(name);
+                summary.push('(');
+                push_truncated_args_preview(&mut summary, args);
+                summary.push_str(") -> ");
+                summary.push_str(result);
             }
+            summary
         }
-        let tool_messages: Vec<ChatMessage> = tool_response_indices
-            .iter()
-            .map(|&i| messages[i].clone())
-            .collect();
-        let id_to_name: std::collections::HashMap<String, String> = id_to_call
-            .iter()
-            .map(|(id, (name, _))| (id.clone(), name.clone()))
-            .collect();
-        AaakCompressor::encode_tool_round(&tool_calls, &tool_messages, &id_to_name)
-    } else {
-        let mut lines = vec!["[Tool Results]".to_string()];
-        for &ti in &tool_response_indices {
-            let tool_msg = &messages[ti];
-            let tc_id = tool_msg.tool_call_id.as_deref().unwrap_or("");
-            let (name, args) = id_to_call
-                .get(tc_id)
-                .map(|(n, a)| (n.as_str(), a.as_str()))
-                .unwrap_or((tc_id, ""));
-            let args_preview = truncate_args_preview(args);
-            let result = tool_msg
-                .content
-                .as_ref()
-                .and_then(|c| c.as_text())
-                .unwrap_or("");
-            lines.push(format!("- {name}({args_preview}) -> {result}"));
-        }
-        lines.join("\n")
     };
 
-    let condensed_content = format!("{condensed_content}{CONDENSE_ANTI_LOOP_SUFFIX}");
+    let _ = condensed_content.write_str(CONDENSE_ANTI_LOOP_SUFFIX);
 
     messages.drain(assistant_idx..);
     messages.push(ChatMessage {
@@ -131,7 +148,7 @@ pub fn condense_tool_round(messages: &mut Vec<ChatMessage>, aaak_tool_condensing
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::openai::FunctionCall;
+    use crate::openai::{FunctionCall, ToolCall};
 
     fn assistant_with_tools() -> ChatMessage {
         ChatMessage {

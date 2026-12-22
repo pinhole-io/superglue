@@ -5,7 +5,12 @@
 //! Set `SUPERGLUE_BENCH_ONLY=fat` (or `skinny`, `multiturn`, comma-separated)
 //! to run a subset of sections.
 
-mod support;
+#[path = "support/api_key.rs"]
+mod api_key;
+#[path = "support/base_url.rs"]
+mod base_url_support;
+#[path = "support/model.rs"]
+mod model_support;
 
 #[path = "../benches/support/bench_configs.rs"]
 mod bench_configs;
@@ -13,31 +18,31 @@ mod bench_configs;
 mod bench_metrics;
 #[path = "../benches/support/bench_report.rs"]
 mod bench_report;
-#[path = "support/context_tools.rs"]
-mod context_tools;
+#[path = "support/context_tool_sets.rs"]
+mod context_tool_sets;
 #[path = "../benches/support/conversation_profiles.rs"]
 mod conversation_profiles;
-#[path = "support/fat_context_tools.rs"]
-mod fat_context_tools;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
+use api_key::require_api_key;
 use async_trait::async_trait;
+use base_url_support::base_url;
 use bench_configs::{BENCH_CONFIGS, BenchConfig, ConfigKind};
 use bench_report::{BenchmarkRow, MultiTurnReport, print_benchmark_table, print_multiturn_table};
-use context_tools::register_context_optimization_tools;
+use context_tool_sets::register_context_optimization_tools;
+use context_tool_sets::register_fat_context_optimization_tools;
 use conversation_profiles::aaak_compression_enabled_multiturn;
 use conversation_profiles::{
     ConversationProfile, MULTITURN_MAX_TOOL_ROUNDS, MULTITURN_PROMPTS, benchmark_system_prompt,
     fat_benchmark_system_prompt, multiturn_system_prompt, summarize_config_multiturn,
 };
-use fat_context_tools::register_fat_context_optimization_tools;
+use model_support::model;
 use superglue::events::{ProcessEvent, ProcessEventKind, StatusEmitter, StatusSubscriber};
 use superglue::openai::ChatMessage;
 use superglue::tools::ToolMode;
-use support::{base_url, model, require_api_key};
 
 /// Printed once at the start of the live benchmark.
 const LIVE_BENCHMARK_NOTE: &str = "Note: Three benchmark sections — (1) single-turn tool chains: headline \
@@ -81,12 +86,12 @@ impl CumulativeTokenCollector {
 #[async_trait]
 impl StatusSubscriber for CumulativeTokenCollector {
     async fn on_event(&self, event: ProcessEvent) {
-        if event.kind == ProcessEventKind::LlmCallEnd {
-            if let Some(usage) = event.usage {
-                self.prompt
-                    .fetch_add(usage.prompt_tokens, Ordering::Relaxed);
-                self.total.fetch_add(usage.total_tokens, Ordering::Relaxed);
-            }
+        if event.kind == ProcessEventKind::LlmCallEnd
+            && let Some(usage) = event.usage
+        {
+            self.prompt
+                .fetch_add(usage.prompt_tokens, Ordering::Relaxed);
+            self.total.fetch_add(usage.total_tokens, Ordering::Relaxed);
         }
     }
 }
@@ -257,25 +262,25 @@ async fn run_live_config(
                 bench_metrics::completed_expected(&outcome.messages, profile.expected_tools());
             let cum_total = token_collector.total();
             let cum_prompt = token_collector.prompt();
-            if raw_chars > 0 {
-                if let Some(dir) = dump_dir {
-                    let dump = serde_json::json!({
-                        "label": label,
-                        "model": model,
-                        "base_url": base_url,
-                        "rounds": outcome.rounds,
-                        "messages": outcome.messages,
-                        "tool_events": tool_trace_collector.snapshot(),
-                    });
-                    let path = dir.join(format!("{label}.json"));
-                    match serde_json::to_string_pretty(&dump) {
-                        Ok(contents) => {
-                            if let Err(e) = std::fs::write(&path, contents) {
-                                eprintln!("  {label} → dump ERROR: {e}");
-                            }
+            if raw_chars > 0
+                && let Some(dir) = dump_dir
+            {
+                let dump = serde_json::json!({
+                    "label": label,
+                    "model": model,
+                    "base_url": base_url,
+                    "rounds": outcome.rounds,
+                    "messages": outcome.messages,
+                    "tool_events": tool_trace_collector.snapshot(),
+                });
+                let path = dir.join(format!("{label}.json"));
+                match serde_json::to_string_pretty(&dump) {
+                    Ok(contents) => {
+                        if let Err(e) = std::fs::write(&path, contents) {
+                            eprintln!("  {label} → dump ERROR: {e}");
                         }
-                        Err(e) => eprintln!("  {label} → dump ERROR: {e}"),
                     }
+                    Err(e) => eprintln!("  {label} → dump ERROR: {e}"),
                 }
             }
             eprintln!(
@@ -476,7 +481,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    const FAT_RAW_CHARS: usize = fat_context_tools::FAT_RAW_CHARS;
+    const FAT_RAW_CHARS: usize = context_tool_sets::FAT_RAW_CHARS;
     if run_fat {
         println!("=== fat payloads ({FAT_RAW_CHARS} raw chars / tool) ===\n");
         println!(

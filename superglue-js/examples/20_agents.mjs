@@ -25,22 +25,12 @@ async function main() {
   console.log("Example 1: Minimal agent (persona only)");
   console.log("=".repeat(60));
 
-  let spec = new AgentSpecJs(
-    "SimpleHelper",
-    "a concise and helpful assistant",
-    null,
-    null,
-    "",
-    16,
-    3,
-    null,
-    null,
-  );
+  let spec = new AgentSpecJs("SimpleHelper", "a concise and helpful assistant");
   console.log("Compiled system prompt:");
   console.log(spec.compileSystemPrompt());
   console.log();
 
-  let agent = new AgentEngine(spec, API_KEY, undefined, MODEL);
+  let agent = new AgentEngine(spec, API_KEY, { model: MODEL });
   let result = await agent.run("What is 2 + 2? Answer in one sentence.");
   console.log("Response:", result.content);
   console.log();
@@ -52,21 +42,21 @@ async function main() {
   const researchSpec = new AgentSpecJs(
     "ResearchAssistant",
     "an expert research assistant specialising in science and technology",
-    [
-      "Provide accurate, well-sourced answers backed by evidence.",
-      "Explain complex concepts clearly for a general audience.",
-      "Acknowledge the limits of your knowledge honestly.",
-    ],
-    [
-      "Never speculate without clearly labelling it as speculation.",
-      "Do not cite sources you cannot verify.",
-      "Keep responses concise — prefer bullet points over long paragraphs.",
-    ],
-    MODEL,
-    4,
-    3,
-    null,
-    null,
+    {
+      goals: [
+        "Provide accurate, well-sourced answers backed by evidence.",
+        "Explain complex concepts clearly for a general audience.",
+        "Acknowledge the limits of your knowledge honestly.",
+      ],
+      constraints: [
+        "Never speculate without clearly labelling it as speculation.",
+        "Do not cite sources you cannot verify.",
+        "Keep responses concise — prefer bullet points over long paragraphs.",
+      ],
+      model: MODEL,
+      maxToolRounds: 4,
+      maxOutputRetries: 3,
+    },
   );
 
   console.log("Compiled system prompt:");
@@ -87,22 +77,20 @@ async function main() {
   const financeSpec = new AgentSpecJs(
     "FinanceAgent",
     "a sharp and data-driven financial analyst",
-    [
-      "Provide real-time market data when asked.",
-      "Give concise, actionable insights based on the data.",
-    ],
-    [
-      "Never give investment advice — always say 'this is not financial advice'.",
-      "Always cite the data source or tool used.",
-    ],
-    "",
-    16,
-    3,
-    null,
-    "none",
+    {
+      goals: [
+        "Provide real-time market data when asked.",
+        "Give concise, actionable insights based on the data.",
+      ],
+      constraints: [
+        "Never give investment advice — always say 'this is not financial advice'.",
+        "Always cite the data source or tool used.",
+      ],
+      reasoningEffort: "none",
+    },
   );
 
-  const financeAgent = new AgentEngine(financeSpec, API_KEY, undefined, MODEL);
+  const financeAgent = new AgentEngine(financeSpec, API_KEY, { model: MODEL });
 
   const prices = { AAPL: 182.5, MSFT: 415.2, GOOGL: 175.8 };
   const companies = {
@@ -167,16 +155,13 @@ async function main() {
   const hookedSpec = new AgentSpecJs(
     "ComplianceAgent",
     "a compliance-aware business analyst",
-    ["Answer business questions accurately"],
-    ["Always maintain a professional tone"],
-    "",
-    16,
-    3,
-    null,
-    null,
+    {
+      goals: ["Answer business questions accurately"],
+      constraints: ["Always maintain a professional tone"],
+    },
   );
 
-  const hookedAgent = new AgentEngine(hookedSpec, API_KEY, undefined, MODEL);
+  const hookedAgent = new AgentEngine(hookedSpec, API_KEY, { model: MODEL });
 
   await hookedAgent.registerHook(
     HookStage.PRE_COMPLETION,
@@ -218,19 +203,13 @@ async function main() {
   console.log("Example 5: Agent with guardrails");
   console.log("=".repeat(60));
 
-  const safeSpec = new AgentSpecJs(
-    "SafeAgent",
-    "a privacy-conscious data assistant",
-    ["Answer data-related questions safely"],
-    ["Never process or repeat personally identifiable information"],
-    "",
-    16,
-    2,
-    null,
-    null,
-  );
+  const safeSpec = new AgentSpecJs("SafeAgent", "a privacy-conscious data assistant", {
+    goals: ["Answer data-related questions safely"],
+    constraints: ["Never process or repeat personally identifiable information"],
+    maxOutputRetries: 2,
+  });
 
-  const safeAgent = new AgentEngine(safeSpec, API_KEY, undefined, MODEL);
+  const safeAgent = new AgentEngine(safeSpec, API_KEY, { model: MODEL });
 
   await safeAgent.registerGuardrail(
     (stage, content) => {
@@ -280,37 +259,31 @@ async function main() {
   const managerSpec = new AgentSpecJs(
     "ProjectManager",
     "a seasoned software project manager",
-    [
-      "Break complex software tasks into 3–5 clear, actionable sub-tasks.",
-      "Assign priorities (High / Medium / Low) to each sub-task.",
-    ],
-    [
-      "Output exactly one numbered list — nothing else.",
-      "Each sub-task must be completable in less than a day.",
-    ],
-    "",
-    16,
-    3,
-    null,
-    null,
+    {
+      goals: [
+        "Break complex software tasks into 3–5 clear, actionable sub-tasks.",
+        "Assign priorities (High / Medium / Low) to each sub-task.",
+      ],
+      constraints: [
+        "Output exactly one numbered list — nothing else.",
+        "Each sub-task must be completable in less than a day.",
+      ],
+    },
   );
 
   const developerSpec = new AgentSpecJs(
     "SeniorDeveloper",
     "a pragmatic senior software engineer who writes clean, idiomatic Python",
-    [
-      "Implement the sub-task provided concisely.",
-      "Include brief inline comments where the logic is non-obvious.",
-    ],
-    [
-      "Write Python 3.12+ code only.",
-      "Do not add placeholder TODO comments — either implement it or explain why not.",
-    ],
-    "",
-    16,
-    3,
-    null,
-    null,
+    {
+      goals: [
+        "Implement the sub-task provided concisely.",
+        "Include brief inline comments where the logic is non-obvious.",
+      ],
+      constraints: [
+        "Write Python 3.12+ code only.",
+        "Do not add placeholder TODO comments — either implement it or explain why not.",
+      ],
+    },
   );
 
   const task = "Build a rate-limited HTTP client wrapper in Python.";
@@ -333,24 +306,17 @@ async function main() {
   console.log("Example 7: Custom system_prompt override");
   console.log("=".repeat(60));
 
-  const pirateSpec = new AgentSpecJs(
-    "PirateBot",
-    "ignored when system_prompt is set",
-    null,
-    null,
-    "",
-    16,
-    3,
-    "You are a pirate. Respond exclusively in pirate speak. " +
+  const pirateSpec = new AgentSpecJs("PirateBot", "ignored when system_prompt is set", {
+    systemPrompt:
+      "You are a pirate. Respond exclusively in pirate speak. " +
       "Ye shall never break character, arrr!",
-    null,
-  );
+  });
 
   console.log("Compiled prompt (override):");
   console.log(pirateSpec.compileSystemPrompt());
   console.log();
 
-  const pirate = new AgentEngine(pirateSpec, API_KEY, undefined, MODEL);
+  const pirate = new AgentEngine(pirateSpec, API_KEY, { model: MODEL });
   result = await pirate.run("Hello! How are you today?");
   console.log("Pirate response:", result.content);
   console.log();
@@ -359,19 +325,12 @@ async function main() {
   console.log("Example 8: AgentSpec reasoningEffort");
   console.log("=".repeat(60));
 
-  const deepSpec = new AgentSpecJs(
-    "DeepThinker",
-    "a careful analyst",
-    ["Give precise answers"],
-    null,
-    "",
-    16,
-    3,
-    null,
-    "high",
-  );
+  const deepSpec = new AgentSpecJs("DeepThinker", "a careful analyst", {
+    goals: ["Give precise answers"],
+    reasoningEffort: "high",
+  });
   console.log("reasoningEffort:", deepSpec.reasoningEffort);
-  const deepAgent = new AgentEngine(deepSpec, API_KEY, undefined, MODEL);
+  const deepAgent = new AgentEngine(deepSpec, API_KEY, { model: MODEL });
   result = await deepAgent.run("What is 12 × 13? One sentence.");
   console.log("Response:", result.content);
   console.log();

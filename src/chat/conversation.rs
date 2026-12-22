@@ -75,11 +75,13 @@ mod tests {
     #[test]
     fn push_user_message_keeps_the_parts() {
         let mut conversation = Conversation::new();
-        let mut message = ChatMessage::default();
-        message.role = "assistant".to_string();
-        message.content = Some(MessageContent::Parts(vec![ContentPart::Text {
-            text: "See note.pdf.".to_string(),
-        }]));
+        let message = ChatMessage {
+            role: "assistant".to_string(),
+            content: Some(MessageContent::Parts(vec![ContentPart::Text {
+                text: "See note.pdf.".to_string(),
+            }])),
+            ..ChatMessage::default()
+        };
         conversation.push_user_message(message);
         assert_eq!(conversation.messages.len(), 1);
         assert_eq!(conversation.messages[0].role, "user");

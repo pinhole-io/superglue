@@ -1,9 +1,16 @@
 //! Example 25: Model fallback chain — primary model with backup list.
 
-mod support;
+#[path = "support/api_key.rs"]
+mod api_key;
+#[path = "support/base_url.rs"]
+mod base_url_support;
+#[path = "support/model.rs"]
+mod model_support;
 
+use api_key::require_api_key;
+use base_url_support::base_url;
+use model_support::model;
 use superglue::{CallOptions, Client};
-use support::{base_url, model, require_api_key};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {

@@ -1,8 +1,6 @@
-mod support;
-
 use std::hint::black_box;
 
-use criterion::{BenchmarkId, Criterion, black_box as cblack_box, criterion_group, criterion_main};
+use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
 use superglue::context::AaakCompressor;
 use superglue::context::condense_tool_round;
 use superglue::openai::{ChatMessage, FunctionCall, MessageContent, ToolCall};
@@ -88,19 +86,22 @@ fn bench_condense_encoding(c: &mut Criterion) {
             BenchmarkId::new("condense_tool_round", label),
             &aaak,
             |b, &use_aaak| {
-                b.iter(|| {
-                    let mut messages = multi_tool_round_messages();
-                    condense_tool_round(&mut messages, use_aaak);
-                    cblack_box(messages.len());
-                    cblack_box(
-                        messages
-                            .first()
-                            .and_then(|m| m.content.as_ref())
-                            .and_then(|c| c.as_text())
-                            .map(str::len)
-                            .unwrap_or(0),
-                    );
-                });
+                b.iter_batched(
+                    multi_tool_round_messages,
+                    |mut messages| {
+                        condense_tool_round(&mut messages, use_aaak);
+                        black_box(messages.len());
+                        black_box(
+                            messages
+                                .first()
+                                .and_then(|m| m.content.as_ref())
+                                .and_then(|c| c.as_text())
+                                .map(str::len)
+                                .unwrap_or(0),
+                        );
+                    },
+                    BatchSize::SmallInput,
+                );
             },
         );
     }
@@ -123,7 +124,7 @@ fn bench_aaak_encode(c: &mut Criterion) {
                 black_box(&tool_msgs),
                 black_box(&id_to_name),
             );
-            cblack_box(out.len());
+            black_box(out.len());
         });
     });
 }

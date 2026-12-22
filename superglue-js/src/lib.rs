@@ -13,13 +13,12 @@ use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use napi_derive::napi;
 
 type StdResult<T, E> = std::result::Result<T, E>;
-use secrecy::SecretString;
 use serde_json::{Value, json};
 use superglue::agents::{AgentEngine as SgAgentEngine, AgentSpec};
 use superglue::batch::{BatchConfig, BatchRequest, ErrorStrategy, batch_complete};
 use superglue::chat::{
-    ChatOptions, CompletionOutcome, StreamOutcome, complete_with_tools, stream_complete,
-    stream_complete_with_tools,
+    ChatOptions, CompletionOutcome, StreamCallbacks, StreamOutcome, complete_with_tools,
+    stream_complete, stream_complete_with_tools,
 };
 use superglue::client::{
     BindingBootstrapConfig, ClientBuildError, bootstrap_from_parts, provider_id_from_str,
@@ -99,6 +98,12 @@ impl StatusSubscriber for JsStatusSubscriber {
 #[derive(Clone)]
 pub struct StatusEmitterJs {
     inner: Arc<SgStatusEmitter>,
+}
+
+impl Default for StatusEmitterJs {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 #[napi]
@@ -388,6 +393,19 @@ pub struct BatchResponseJs {
     pub total_usage: Option<Value>,
 }
 
+/// Optional fields for [`AgentSpecJs::new`].
+#[napi(object)]
+#[derive(Default)]
+pub struct AgentSpecInit {
+    pub goals: Option<Vec<String>>,
+    pub constraints: Option<Vec<String>>,
+    pub model: Option<String>,
+    pub max_tool_rounds: Option<u32>,
+    pub max_output_retries: Option<u32>,
+    pub system_prompt: Option<String>,
+    pub reasoning_effort: Option<String>,
+}
+
 #[napi]
 #[derive(Clone)]
 pub struct AgentSpecJs {
@@ -397,30 +415,20 @@ pub struct AgentSpecJs {
 #[napi]
 impl AgentSpecJs {
     #[napi(constructor)]
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        name: String,
-        persona: String,
-        goals: Option<Vec<String>>,
-        constraints: Option<Vec<String>>,
-        #[napi(ts_arg_type = "string")] model: String,
-        max_tool_rounds: u32,
-        max_output_retries: u32,
-        system_prompt: Option<String>,
-        reasoning_effort: Option<String>,
-    ) -> Self {
+    pub fn new(name: String, persona: String, init: Option<AgentSpecInit>) -> Self {
+        let init = init.unwrap_or_default();
         let mut spec = AgentSpec::new(name, persona)
-            .with_model(model)
-            .with_max_tool_rounds(max_tool_rounds);
-        spec.max_output_retries = max_output_retries;
-        spec.reasoning_effort = reasoning_effort;
-        if let Some(g) = goals {
+            .with_model(init.model.unwrap_or_default())
+            .with_max_tool_rounds(init.max_tool_rounds.unwrap_or(16));
+        spec.max_output_retries = init.max_output_retries.unwrap_or(3);
+        spec.reasoning_effort = init.reasoning_effort;
+        if let Some(g) = init.goals {
             spec.goals = g;
         }
-        if let Some(c) = constraints {
+        if let Some(c) = init.constraints {
             spec.constraints = c;
         }
-        if let Some(sp) = system_prompt {
+        if let Some(sp) = init.system_prompt {
             spec = spec.with_system_prompt(sp);
         }
         Self { inner: spec }
@@ -528,42 +536,76 @@ pub struct Client {
     inner: Arc<ClientState>,
 }
 
+/// Optional fields for [`Client::new`] after `apiKey` and `model`.
+#[napi(object)]
+#[derive(Default)]
+pub struct ClientInit {
+    pub base_url: Option<String>,
+    pub system_prompt: Option<String>,
+    pub max_tool_rounds: Option<u32>,
+    pub max_retries: Option<u32>,
+    pub retry_initial_delay_ms: Option<u32>,
+    pub retry_max_delay_ms: Option<u32>,
+    pub retry_multiplier: Option<f64>,
+    pub requests_per_second: Option<u32>,
+    pub timeout_secs: Option<i64>,
+    pub connect_timeout_secs: Option<i64>,
+    pub max_output_retries: Option<u32>,
+    pub pool_max_idle_per_host: Option<u32>,
+    pub pool_idle_timeout_secs: Option<i64>,
+    pub reasoning_effort: Option<String>,
+    pub model_fallback_models: Option<Vec<String>>,
+    pub api_keys: Option<HashMap<String, String>>,
+    pub requests_per_second_for: Option<HashMap<String, u32>>,
+    pub max_upload_bytes: Option<u32>,
+    pub tool_mode: Option<String>,
+    pub tool_route_model: Option<String>,
+    pub condense_tool_messages: Option<bool>,
+    pub aaak_tool_condensing: Option<bool>,
+    pub summarize_context_enabled: Option<bool>,
+    pub summarize_context_threshold: Option<u32>,
+    pub summarize_context_keep_recent: Option<u32>,
+    pub aaak_compression_enabled: Option<bool>,
+    pub aaak_compression_model: Option<String>,
+}
+
 #[napi]
 impl Client {
     #[napi(constructor)]
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         api_key: String,
         #[napi(ts_arg_type = "string | undefined")] model: Option<String>,
-        #[napi(ts_arg_type = "string | undefined")] base_url: Option<String>,
-        system_prompt: Option<String>,
-        max_tool_rounds: Option<u32>,
-        max_retries: Option<u32>,
-        retry_initial_delay_ms: Option<u32>,
-        retry_max_delay_ms: Option<u32>,
-        retry_multiplier: Option<f64>,
-        requests_per_second: Option<u32>,
-        timeout_secs: Option<i64>,
-        connect_timeout_secs: Option<i64>,
-        max_output_retries: Option<u32>,
-        pool_max_idle_per_host: Option<u32>,
-        pool_idle_timeout_secs: Option<i64>,
-        reasoning_effort: Option<String>,
+        init: Option<ClientInit>,
         status_emitter: Option<&StatusEmitterJs>,
-        model_fallback_models: Option<Vec<String>>,
-        api_keys: Option<HashMap<String, String>>,
-        requests_per_second_for: Option<HashMap<String, u32>>,
-        max_upload_bytes: Option<u32>,
-        #[napi(ts_arg_type = "string | undefined")] tool_mode: Option<String>,
-        tool_route_model: Option<String>,
-        condense_tool_messages: Option<bool>,
-        aaak_tool_condensing: Option<bool>,
-        summarize_context_enabled: Option<bool>,
-        summarize_context_threshold: Option<u32>,
-        summarize_context_keep_recent: Option<u32>,
-        aaak_compression_enabled: Option<bool>,
-        aaak_compression_model: Option<String>,
     ) -> Result<Self> {
+        let init = init.unwrap_or_default();
+        let base_url = init.base_url;
+        let system_prompt = init.system_prompt;
+        let max_tool_rounds = init.max_tool_rounds;
+        let max_retries = init.max_retries;
+        let retry_initial_delay_ms = init.retry_initial_delay_ms;
+        let retry_max_delay_ms = init.retry_max_delay_ms;
+        let retry_multiplier = init.retry_multiplier;
+        let requests_per_second = init.requests_per_second;
+        let timeout_secs = init.timeout_secs;
+        let connect_timeout_secs = init.connect_timeout_secs;
+        let max_output_retries = init.max_output_retries;
+        let pool_max_idle_per_host = init.pool_max_idle_per_host;
+        let pool_idle_timeout_secs = init.pool_idle_timeout_secs;
+        let reasoning_effort = init.reasoning_effort;
+        let model_fallback_models = init.model_fallback_models;
+        let api_keys = init.api_keys;
+        let requests_per_second_for = init.requests_per_second_for;
+        let max_upload_bytes = init.max_upload_bytes;
+        let tool_mode = init.tool_mode;
+        let tool_route_model = init.tool_route_model;
+        let condense_tool_messages = init.condense_tool_messages;
+        let aaak_tool_condensing = init.aaak_tool_condensing;
+        let summarize_context_enabled = init.summarize_context_enabled;
+        let summarize_context_threshold = init.summarize_context_threshold;
+        let summarize_context_keep_recent = init.summarize_context_keep_recent;
+        let aaak_compression_enabled = init.aaak_compression_enabled;
+        let aaak_compression_model = init.aaak_compression_model;
         let max_retries = max_retries.unwrap_or(3);
         let retry_initial_delay_ms = retry_initial_delay_ms.unwrap_or(1000);
         let retry_max_delay_ms = retry_max_delay_ms.unwrap_or(6000);
@@ -717,13 +759,16 @@ impl Client {
         #[napi(ts_arg_type = "string | undefined")] name: Option<String>,
         error_strategy: Option<String>,
     ) -> Result<()> {
-        let hook_stage = HookStage::from_str(&stage).ok_or_else(|| {
+        let hook_stage = stage.parse::<HookStage>().map_err(|_| {
             Error::from_reason(format!(
                 "invalid stage {stage:?}; expected pre_completion, post_completion, pre_tool, post_tool, on_retry, pre_batch_item, post_batch_item"
             ))
         })?;
-        let strategy = HookErrorStrategy::from_str(error_strategy.as_deref().unwrap_or("skip"))
-            .ok_or_else(|| {
+        let strategy = error_strategy
+            .as_deref()
+            .unwrap_or("skip")
+            .parse::<HookErrorStrategy>()
+            .map_err(|_| {
                 Error::from_reason("invalid error_strategy; expected 'skip' or 'abort'".to_string())
             })?;
         let js_hook = JsHook {
@@ -810,8 +855,6 @@ impl Client {
             }
         };
         let patterns_ref: Vec<&str> = patterns.iter().map(|s| s.as_str()).collect();
-        let mut handler = BlocklistGuardrail::new(&patterns_ref, bl_action)
-            .map_err(|e| Error::from_reason(format!("invalid regex: {e}")))?;
         let stage_s = stage.as_deref().unwrap_or("both");
         let stages: Vec<GuardrailStage> = match stage_s {
             "input" => vec![GuardrailStage::Input],
@@ -823,7 +866,11 @@ impl Client {
                 )));
             }
         };
-        handler = handler.for_stages(stages.clone());
+        let handler: Arc<dyn GuardrailHandler> = Arc::new(
+            BlocklistGuardrail::new(&patterns_ref, bl_action)
+                .map_err(|e| Error::from_reason(format!("invalid regex: {e}")))?
+                .for_stages(stages.clone()),
+        );
         let guardrails = Arc::clone(&self.inner.guardrails);
         let name_str = name.unwrap_or_else(|| "blocklist".to_string());
 
@@ -831,11 +878,7 @@ impl Client {
             guardrails
                 .add_input(GuardrailConfig {
                     name: name_str.clone(),
-                    handler: Arc::new(
-                        BlocklistGuardrail::new(&patterns_ref, bl_action)
-                            .map_err(|e| Error::from_reason(format!("invalid regex: {e}")))?
-                            .for_stages(vec![GuardrailStage::Input]),
-                    ),
+                    handler: Arc::clone(&handler),
                 })
                 .await;
         }
@@ -843,7 +886,7 @@ impl Client {
             guardrails
                 .add_output(GuardrailConfig {
                     name: name_str,
-                    handler: Arc::new(handler),
+                    handler,
                 })
                 .await;
         }
@@ -1036,9 +1079,7 @@ impl Client {
         #[napi(ts_arg_type = "Record<string, unknown>")] spec: Value,
         #[napi(ts_arg_type = "Record<string, unknown>")] input: Value,
     ) -> Result<Value> {
-        let encoded = serde_json::to_string(&spec)
-            .map_err(|_| Error::from_reason("graph spec is invalid"))?;
-        let spec = superglue::graph::GraphSpec::from_json(&encoded)
+        let spec = superglue::graph::GraphSpec::from_value(spec)
             .map_err(|err| Error::from_reason(err.to_string()))?;
         let graph = superglue::graph::Graph::from_spec(spec)
             .map_err(|err| Error::from_reason(err.to_string()))?;
@@ -1065,9 +1106,7 @@ impl Client {
         #[napi(ts_arg_type = "Record<string, unknown>")] spec: Value,
         #[napi(ts_arg_type = "Record<string, unknown>")] input: Value,
     ) -> Result<Value> {
-        let encoded = serde_json::to_string(&spec)
-            .map_err(|_| Error::from_reason("graph spec is invalid"))?;
-        let spec = superglue::graph::GraphSpec::from_json(&encoded)
+        let spec = superglue::graph::GraphSpec::from_value(spec)
             .map_err(|err| Error::from_reason(err.to_string()))?;
         let graph = superglue::graph::Graph::from_spec(spec)
             .map_err(|err| Error::from_reason(err.to_string()))?;
@@ -1102,7 +1141,7 @@ impl Client {
     ) -> Result<Value> {
         let provider = provider.unwrap_or_else(|| "xai".to_string());
         let creds = superglue::providers::ProviderCredentials::from_env();
-        let encoded = superglue::audio::transcribe_json(
+        superglue::audio::transcribe_value(
             &self.inner.http,
             &creds,
             &provider,
@@ -1110,8 +1149,7 @@ impl Client {
             audio.to_vec(),
         )
         .await
-        .map_err(|err| Error::from_reason(err.to_string()))?;
-        serde_json::from_str(&encoded).map_err(|err| Error::from_reason(err.to_string()))
+        .map_err(|err| Error::from_reason(err.to_string()))
     }
 
     /// Complete one turn and return a JSON object that matches `schema`.
@@ -1320,18 +1358,10 @@ impl Client {
         let hooks = Arc::clone(&self.inner.hooks);
         let guardrails = Arc::clone(&self.inner.guardrails);
         let registry = Arc::clone(&self.inner.registry);
-        let has_tools = !registry.list_specs().await.is_empty();
-        let cb = on_token;
-
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-        let consumer = tokio::task::spawn_blocking(move || {
-            while let Some(delta) = rx.blocking_recv() {
-                let _ = cb.call(Ok(delta), ThreadsafeFunctionCallMode::Blocking);
-            }
-        });
+        let has_tools = !registry.is_empty().await;
 
         let on_delta = move |delta: String| {
-            let _ = tx.send(delta);
+            let _ = on_token.call(Ok(delta), ThreadsafeFunctionCallMode::NonBlocking);
         };
 
         let stream_result = if has_tools {
@@ -1342,8 +1372,7 @@ impl Client {
                 &guardrails,
                 messages,
                 &options,
-                on_delta,
-                |_| {},
+                StreamCallbacks::new(on_delta, |_| {}),
             )
             .await
             .map(|o| StreamOutcome {
@@ -1355,8 +1384,6 @@ impl Client {
         } else {
             stream_complete(&http, &hooks, &guardrails, messages, &options, on_delta).await
         };
-
-        let _ = consumer.await;
 
         let outcome = stream_result.map_err(|e| Error::from_reason(e.to_string()))?;
         Ok(stream_outcome_to_js(outcome))
@@ -1411,23 +1438,14 @@ impl Client {
         options.request_id = request_id;
         let hooks = Arc::clone(&self.inner.hooks);
         let guardrails = Arc::clone(&self.inner.guardrails);
-        let cb = on_token;
-
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-        let consumer = tokio::task::spawn_blocking(move || {
-            while let Some(delta) = rx.blocking_recv() {
-                let _ = cb.call(Ok(delta), ThreadsafeFunctionCallMode::Blocking);
-            }
-        });
 
         let on_delta = move |delta: String| {
-            let _ = tx.send(delta);
+            let _ = on_token.call(Ok(delta), ThreadsafeFunctionCallMode::NonBlocking);
         };
 
         let stream_result =
             stream_response_api(&http, &hooks, &guardrails, user_message, &options, on_delta).await;
 
-        let _ = consumer.await;
         let outcome = stream_result.map_err(|e| Error::from_reason(e.to_string()))?;
         let usage = outcome.usage.as_ref().map(superglue::usage_to_json);
         Ok(ResponseStreamOutcomeJs {
@@ -1492,8 +1510,11 @@ impl Client {
         timeout_secs: Option<i64>,
         connect_timeout_secs: Option<i64>,
     ) -> Result<BatchResponseJs> {
-        let strategy = ErrorStrategy::from_str(error_strategy.as_deref().unwrap_or("continue"))
-            .ok_or_else(|| {
+        let strategy = error_strategy
+            .as_deref()
+            .unwrap_or("continue")
+            .parse::<ErrorStrategy>()
+            .map_err(|_| {
                 Error::from_reason(
                     "invalid error_strategy; expected 'continue', 'skip', or 'fail_fast'"
                         .to_string(),
@@ -1657,27 +1678,46 @@ pub struct JsAgentEngine {
     http: Arc<HttpClient>,
 }
 
+/// Optional fields for [`JsAgentEngine::new`].
+#[napi(object)]
+#[derive(Default)]
+pub struct AgentEngineInit {
+    pub base_url: Option<String>,
+    pub model: Option<String>,
+    pub max_retries: Option<u32>,
+    pub retry_initial_delay_ms: Option<u32>,
+    pub retry_max_delay_ms: Option<u32>,
+    pub retry_multiplier: Option<f64>,
+    pub requests_per_second: Option<u32>,
+    pub timeout_secs: Option<i64>,
+    pub connect_timeout_secs: Option<i64>,
+    pub pool_max_idle_per_host: Option<u32>,
+    pub pool_idle_timeout_secs: Option<i64>,
+    pub reasoning_effort: Option<String>,
+}
+
 #[napi]
 impl JsAgentEngine {
     #[napi(constructor)]
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         spec: &AgentSpecJs,
         api_key: String,
-        base_url: Option<String>,
-        model: Option<String>,
-        max_retries: Option<u32>,
-        retry_initial_delay_ms: Option<u32>,
-        retry_max_delay_ms: Option<u32>,
-        retry_multiplier: Option<f64>,
-        requests_per_second: Option<u32>,
-        timeout_secs: Option<i64>,
-        connect_timeout_secs: Option<i64>,
-        pool_max_idle_per_host: Option<u32>,
-        pool_idle_timeout_secs: Option<i64>,
-        reasoning_effort: Option<String>,
+        init: Option<AgentEngineInit>,
         status_emitter: Option<&StatusEmitterJs>,
     ) -> Result<Self> {
+        let init = init.unwrap_or_default();
+        let base_url = init.base_url;
+        let model = init.model;
+        let max_retries = init.max_retries;
+        let retry_initial_delay_ms = init.retry_initial_delay_ms;
+        let retry_max_delay_ms = init.retry_max_delay_ms;
+        let retry_multiplier = init.retry_multiplier;
+        let requests_per_second = init.requests_per_second;
+        let timeout_secs = init.timeout_secs;
+        let connect_timeout_secs = init.connect_timeout_secs;
+        let pool_max_idle_per_host = init.pool_max_idle_per_host;
+        let pool_idle_timeout_secs = init.pool_idle_timeout_secs;
+        let reasoning_effort = init.reasoning_effort;
         let max_retries = max_retries.unwrap_or(3);
         let cfg = ClientConfig {
             retry: RetryPolicy {
@@ -1755,10 +1795,14 @@ impl JsAgentEngine {
         name: Option<String>,
         error_strategy: Option<String>,
     ) -> Result<()> {
-        let hook_stage = HookStage::from_str(&stage)
-            .ok_or_else(|| Error::from_reason(format!("invalid stage {stage:?}")))?;
-        let strategy = HookErrorStrategy::from_str(error_strategy.as_deref().unwrap_or("skip"))
-            .ok_or_else(|| Error::from_reason("invalid error_strategy".to_string()))?;
+        let hook_stage = stage
+            .parse::<HookStage>()
+            .map_err(|_| Error::from_reason(format!("invalid stage {stage:?}")))?;
+        let strategy = error_strategy
+            .as_deref()
+            .unwrap_or("skip")
+            .parse::<HookErrorStrategy>()
+            .map_err(|_| Error::from_reason("invalid error_strategy".to_string()))?;
         let js_hook = JsHook {
             callback: handler,
             name: name.clone().unwrap_or_else(|| "hook".to_string()),
@@ -1852,24 +1896,15 @@ impl JsAgentEngine {
         let guardrails = Arc::clone(&self.guardrails);
         let opts = finalize_call_options(&self.base_options, request_id, None);
         let spec = self.spec.clone();
-        let cb = on_token;
-
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-        let consumer = tokio::task::spawn_blocking(move || {
-            while let Some(delta) = rx.blocking_recv() {
-                let _ = cb.call(Ok(delta), ThreadsafeFunctionCallMode::Blocking);
-            }
-        });
 
         let on_delta = move |delta: String| {
-            let _ = tx.send(delta);
+            let _ = on_token.call(Ok(delta), ThreadsafeFunctionCallMode::NonBlocking);
         };
 
         let engine = SgAgentEngine::new(spec)
             .with_hooks(hooks)
             .with_guardrails(guardrails);
         let stream_result = engine.stream(&http, user_message, &opts, on_delta).await;
-        let _ = consumer.await;
 
         let outcome = stream_result.map_err(|e| Error::from_reason(e.to_string()))?;
         Ok(stream_outcome_to_js(outcome))

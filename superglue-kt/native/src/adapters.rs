@@ -169,11 +169,11 @@ impl HookHandler for KotlinHook {
 #[async_trait]
 impl GuardrailHandler for KotlinGuardrail {
     async fn check(&self, stage: GuardrailStage, content: &str) -> GuardrailOutcome {
-        let applies = match (&self.stage_filter, &stage) {
-            (GuardrailStateFilter::Input, GuardrailStage::Input) => true,
-            (GuardrailStateFilter::Output, GuardrailStage::Output) => true,
-            _ => false,
-        };
+        let applies = matches!(
+            (&self.stage_filter, &stage),
+            (GuardrailStateFilter::Input, GuardrailStage::Input)
+                | (GuardrailStateFilter::Output, GuardrailStage::Output)
+        );
         if !applies {
             return GuardrailOutcome::Allow(content.to_string());
         }

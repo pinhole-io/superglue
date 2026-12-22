@@ -98,9 +98,12 @@ pub(crate) async fn connect_bearer(
             .parse()
             .map_err(|error| VoiceError::Protocol(format!("invalid user agent header: {error}")))?,
     );
-    // Install aws-lc-rs so hybrid post-quantum key exchange (X25519MLKEM768)
+    // Install aws-lc-rs once so hybrid post-quantum key exchange (X25519MLKEM768)
     // stays active even when other dependencies also pull in ring.
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    static RUSTLS_INIT: std::sync::Once = std::sync::Once::new();
+    RUSTLS_INIT.call_once(|| {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    });
     let (socket, _) = connect_async(request).await.map_err(|error| {
         VoiceError::Protocol(format!(
             "realtime WebSocket connection failed: {error} ({url})"

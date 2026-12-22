@@ -19,14 +19,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use aws_sdk_s3::Client as S3Client;
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::gateway::error::{GatewayError, GatewayResult};
 
 use self::spool::{SpoolWriter, recover_orphan_spool_files, seal_spool_file};
-use self::uploader::{build_s3_client, upload_spool_file_background};
+use self::uploader::{MAX_CONCURRENT_UPLOADS, build_s3_client, upload_spool_file_background};
 
 pub(crate) const DEFAULT_CHANNEL_CAPACITY: usize = 256;
 
@@ -273,7 +273,14 @@ pub async fn spawn_capture_pipeline(
         "gateway LLM capture enabled"
     );
 
-    tokio::spawn(capture_writer_loop(rx, config, writer_id, s3_client));
+    let handle = tokio::runtime::Handle::current();
+    let upload_permits = Arc::new(Semaphore::new(MAX_CONCURRENT_UPLOADS));
+    std::thread::Builder::new()
+        .name("superglue-capture-spool".into())
+        .spawn(move || {
+            capture_writer_loop(rx, config, writer_id, s3_client, handle, upload_permits)
+        })
+        .map_err(|e| GatewayError::Internal(format!("spawn capture spool thread: {e}")))?;
 
     Ok(runtime)
 }
@@ -298,11 +305,13 @@ fn prepare_for_upload(path: PathBuf, config: &CaptureConfig) -> Option<PathBuf> 
     }
 }
 
-async fn capture_writer_loop(
+fn capture_writer_loop(
     mut rx: mpsc::Receiver<CaptureRecord>,
     config: CaptureConfig,
     writer_id: String,
     s3_client: aws_sdk_s3::Client,
+    handle: tokio::runtime::Handle,
+    upload_permits: Arc<Semaphore>,
 ) {
     let mut spool = match SpoolWriter::open(
         &config.spool_dir,
@@ -326,10 +335,16 @@ async fn capture_writer_loop(
         };
         let cfg = config.clone();
         let client = s3_client.clone();
-        tokio::spawn(upload_spool_file_background(client, cfg, upload_path));
+        let permits = Arc::clone(&upload_permits);
+        handle.spawn(upload_spool_file_background(
+            client,
+            cfg,
+            upload_path,
+            permits,
+        ));
     }
 
-    while let Some(record) = rx.recv().await {
+    while let Some(record) = rx.blocking_recv() {
         if let Err(err) = spool.append(&record) {
             warn!(%err, "failed to append capture record");
             continue;
@@ -340,7 +355,13 @@ async fn capture_writer_loop(
                     if let Some(upload_path) = prepare_for_upload(rotated, &config) {
                         let cfg = config.clone();
                         let client = s3_client.clone();
-                        tokio::spawn(upload_spool_file_background(client, cfg, upload_path));
+                        let permits = Arc::clone(&upload_permits);
+                        handle.spawn(upload_spool_file_background(
+                            client,
+                            cfg,
+                            upload_path,
+                            permits,
+                        ));
                     }
                 }
                 Err(err) => warn!(%err, "failed to rotate capture spool"),
@@ -355,7 +376,12 @@ async fn capture_writer_loop(
         let empty_next = spool.current_path().to_path_buf();
         drop(spool);
         let _ = std::fs::remove_file(empty_next);
-        upload_spool_file_background(s3_client, config, upload_path).await;
+        handle.block_on(upload_spool_file_background(
+            s3_client,
+            config,
+            upload_path,
+            upload_permits,
+        ));
     } else {
         let empty_current = spool.current_path().to_path_buf();
         drop(spool);

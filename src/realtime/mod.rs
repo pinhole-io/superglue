@@ -11,7 +11,9 @@ mod provider;
 mod session;
 mod xai;
 
-pub use binding::{voice_config_from_json, voice_event_audio, voice_event_json};
+pub use binding::{
+    voice_config_from_json, voice_config_from_value, voice_event_audio, voice_event_json,
+};
 pub use error::VoiceError;
 pub use events::{VoiceClientEvent, VoiceEvent};
 pub use provider::{PlaybackState, VoiceProvider, resolve_voice_provider};

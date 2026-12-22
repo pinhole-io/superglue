@@ -15,7 +15,7 @@ use crate::costing::apply_resolved_cost_usd;
 use crate::events::{ProcessEvent, ProcessEventKind, emit_safe};
 use crate::guardrails::{GuardrailError, GuardrailOutcome, GuardrailRegistry, GuardrailStage};
 use crate::hooks::{HookRegistry, HookStage};
-use crate::http::{Error as HttpError, HttpClient};
+use crate::http::HttpClient;
 use crate::openai::{ChatMessage, MessageContent};
 use crate::proto;
 use crate::tools::{
@@ -84,10 +84,10 @@ pub async fn complete_with_tools(
         let (outcome, guard_name) = guardrails.run_input(&last_user).await;
         match outcome {
             GuardrailOutcome::Allow(transformed) => {
-                if transformed != last_user {
-                    if let Some(msg) = messages.iter_mut().rev().find(|m| m.role == "user") {
-                        msg.content = Some(MessageContent::Text(transformed));
-                    }
+                if transformed != last_user
+                    && let Some(msg) = messages.iter_mut().rev().find(|m| m.role == "user")
+                {
+                    msg.content = Some(MessageContent::Text(transformed));
                 }
             }
             GuardrailOutcome::Block(reason) => {
@@ -119,8 +119,9 @@ pub async fn complete_with_tools(
     )
     .await;
 
-    let mut all_specs = registry.list_specs().await;
+    let (mut all_specs, specs_rev) = registry.list_specs_with_revision().await;
     let mut active_set = ActiveToolSet::new(all_specs.clone(), options.tool_mode);
+    active_set.registry_revision = Some(specs_rev);
     active_set.restore_routed_from_messages(&messages);
     let route_model = options
         .tool_route_model
@@ -158,94 +159,97 @@ pub async fn complete_with_tools(
         );
 
         // --- PreCompletion hook (observation only) ---
-        let last_user = messages
-            .iter()
-            .rev()
-            .find(|m| m.role == "user")
-            .and_then(|m| m.content.as_ref())
-            .and_then(|c| c.as_text().map(str::to_string))
-            .unwrap_or_default();
-        hooks
-            .run(
-                HookStage::PreCompletion,
-                observation_hook_ctx(
+        let mut last_user_cache: Option<String> = None;
+        let last_user_ref = |msgs: &[ChatMessage]| -> String {
+            msgs.iter()
+                .rev()
+                .find(|m| m.role == "user")
+                .and_then(|m| m.content.as_ref())
+                .and_then(|c| c.as_text().map(str::to_string))
+                .unwrap_or_default()
+        };
+        if !hooks.is_empty_for(&HookStage::PreCompletion).await {
+            let last_user = last_user_ref(&messages);
+            last_user_cache = Some(last_user.clone());
+            hooks
+                .run(
                     HookStage::PreCompletion,
-                    last_user.clone(),
-                    &request_id,
-                    api_calls,
-                    &options.model,
-                ),
-            )
-            .await
-            .map_err(|e| fail_partial(ChatError::Hook(e), &messages, injected_prefix))?;
+                    observation_hook_ctx(
+                        HookStage::PreCompletion,
+                        last_user,
+                        &request_id,
+                        api_calls,
+                        &options.model,
+                    ),
+                )
+                .await
+                .map_err(|e| fail_partial(ChatError::Hook(e), &messages, injected_prefix))?;
+        }
 
         maybe_summarize_messages(
-            http,
-            &credentials,
             &mut messages,
-            &options.summarize_context,
-            options.aaak_compression_enabled,
-            options.aaak_compression_model.as_deref(),
-            &options.model,
-            options,
-            &request_id,
-            last_prompt_tokens,
+            super::SummarizeMessagesCall {
+                http,
+                credentials: &credentials,
+                config: &options.summarize_context,
+                aaak_enabled: options.aaak_compression_enabled,
+                aaak_model: options.aaak_compression_model.as_deref(),
+                summarize_model: &options.model,
+                options,
+                request_id: &request_id,
+                last_prompt_tokens,
+            },
         )
         .await
         .map_err(|e| fail_partial(e, &messages, injected_prefix))?;
 
-        emit_safe(options.status_emitter.as_ref(), {
-            let mut ev =
-                ProcessEvent::new(ProcessEventKind::LlmCallStart, &request_id, &options.model);
-            ev.round = api_calls;
-            ev
-        })
-        .await;
+        if options.status_emitter.is_some() {
+            emit_safe(options.status_emitter.as_ref(), {
+                let mut ev =
+                    ProcessEvent::new(ProcessEventKind::LlmCallStart, &request_id, &options.model);
+                ev.round = api_calls;
+                ev
+            })
+            .await;
+        }
 
         refresh_available_tools(registry, &mut all_specs, &mut active_set, options.tool_mode).await;
         let tool_specs = active_set.specs_for_llm();
         let chat_tools = active_set.chat_tools_for_llm();
+        let chat_tools_raw = active_set.chat_tools_raw_for_llm();
         log_prefix_guard(options, tool_specs, &mut last_prefix_hash);
         let request_messages = messages_with_volatile_suffix(options, &messages);
         notify_llm_payload(options, api_calls, &request_id, &request_messages);
 
-        let (val, model_ref) = match provider_chat_post(
+        let (normalized, model_ref) = match provider_chat_post_normalized(ProviderChatCall {
             http,
-            &credentials,
-            &request_messages,
+            credentials: &credentials,
+            messages: &request_messages,
             tool_specs,
             chat_tools,
+            chat_tools_raw,
             options,
-            &request_id,
-            api_calls,
-            false,
-        )
+            request_id: &request_id,
+            round: api_calls,
+        })
         .await
         {
             Ok(pair) => pair,
             Err(e) => {
-                let mut ev =
-                    ProcessEvent::new(ProcessEventKind::LlmCallError, &request_id, &options.model);
-                ev.round = api_calls;
-                ev.error_type = Some(http_error_type(&e));
-                emit_safe(options.status_emitter.as_ref(), ev).await;
+                if options.status_emitter.is_some() {
+                    let mut ev = ProcessEvent::new(
+                        ProcessEventKind::LlmCallError,
+                        &request_id,
+                        &options.model,
+                    );
+                    ev.round = api_calls;
+                    ev.error_type = Some(http_error_type(&e));
+                    emit_safe(options.status_emitter.as_ref(), ev).await;
+                }
                 return Err(fail_partial(e, &messages, injected_prefix));
             }
         };
         model_used = model_ref.raw.clone();
-        let provider = resolve_chat_provider(&model_ref, &credentials)
-            .map_err(|e| fail_partial(e, &messages, injected_prefix))?;
-        let normalized = provider.parse_chat_response(&val).map_err(|e| {
-            fail_partial(
-                if e.to_string().contains("no choices") {
-                    ChatError::NoChoice
-                } else {
-                    ChatError::Http(HttpError::InvalidJson(e.to_string()))
-                },
-                &messages,
-                injected_prefix,
-            )
-        })?;
 
         let msg = ChatMessage {
             role: "assistant".to_string(),
@@ -266,7 +270,7 @@ pub async fn complete_with_tools(
             .iter()
             .filter(|tc| tc.kind == "function")
             .count() as u32;
-        let mut usage_proto = normalized.usage.clone();
+        let mut usage_proto = normalized.usage;
         if let Some(ref u) = usage_proto {
             if u.prompt_tokens > 0 {
                 last_prompt_tokens = Some(u.prompt_tokens);
@@ -284,27 +288,29 @@ pub async fn complete_with_tools(
             let mut ev = ProcessEvent::new(ProcessEventKind::LlmCallEnd, &request_id, &model_used);
             ev.round = api_calls;
             ev.tool_call_count = tool_call_count;
-            ev.usage = usage_proto.clone();
+            ev.usage = usage_proto;
             ev.estimated_cost_usd = estimated_cost;
             ev
         })
         .await;
 
         // --- PostCompletion hook (observation only) ---
-        let assistant_text = normalized.content.clone().unwrap_or_default();
-        hooks
-            .run(
-                HookStage::PostCompletion,
-                observation_hook_ctx(
+        if !hooks.is_empty_for(&HookStage::PostCompletion).await {
+            let assistant_text = normalized.content.clone().unwrap_or_default();
+            hooks
+                .run(
                     HookStage::PostCompletion,
-                    assistant_text,
-                    &request_id,
-                    api_calls,
-                    &model_used,
-                ),
-            )
-            .await
-            .map_err(|e| fail_partial(ChatError::Hook(e), &messages, injected_prefix))?;
+                    observation_hook_ctx(
+                        HookStage::PostCompletion,
+                        assistant_text,
+                        &request_id,
+                        api_calls,
+                        &model_used,
+                    ),
+                )
+                .await
+                .map_err(|e| fail_partial(ChatError::Hook(e), &messages, injected_prefix))?;
+        }
 
         if !normalized.tool_calls.is_empty() {
             let function_tcs: Vec<_> = normalized
@@ -314,8 +320,11 @@ pub async fn complete_with_tools(
                 .collect();
 
             if active_set.has_router() && is_router_call(&normalized.tool_calls) {
-                let query = router_query_from_calls(&normalized.tool_calls)
-                    .unwrap_or_else(|| last_user.clone());
+                let query = router_query_from_calls(&normalized.tool_calls).unwrap_or_else(|| {
+                    last_user_cache
+                        .take()
+                        .unwrap_or_else(|| last_user_ref(&messages))
+                });
                 let user_context = user_context_for_route(&messages, &query);
                 let matched = resolve_tool_route(
                     http,
@@ -462,14 +471,15 @@ pub async fn complete_with_tools(
             ));
         }
 
-        let usage = accumulated_usage.clone();
+        let usage = accumulated_usage;
         let content = normalized.content.clone();
         let finish_reason = normalized.finish_reason.clone();
 
         // --- Output guardrails: retry loop ---
         if guardrails.output_is_empty().await {
-            messages.push(msg.clone());
-            let client_messages = conversation_messages_for_client(&messages, injected_prefix, 0);
+            messages.push(msg);
+            let client_messages =
+                into_conversation_messages_for_client(messages, injected_prefix, 0);
             break CompletionOutcome {
                 content,
                 rounds: api_calls,
@@ -486,141 +496,61 @@ pub async fn complete_with_tools(
         let saved_finish = finish_reason;
         let max_retries = guardrails.max_output_retries;
 
-        let mut final_outcome = None;
-        for attempt in 0..=max_retries {
-            let (outcome, guard_name) = guardrails.run_output(&text).await;
-            match outcome {
-                GuardrailOutcome::Allow(transformed) => {
-                    let final_content = if transformed == text {
-                        saved_content.clone()
-                    } else {
-                        Some(transformed)
-                    };
-                    messages.push(terminal_assistant_for_history(&msg, &final_content));
-                    let client_messages =
-                        conversation_messages_for_client(&messages, injected_prefix, 0);
-                    final_outcome = Some(CompletionOutcome {
-                        content: final_content,
+        let (outcome, guard_name) = guardrails.run_output(&text).await;
+        let final_outcome = match outcome {
+            GuardrailOutcome::Allow(transformed) => {
+                let final_content = if transformed == text {
+                    saved_content.clone()
+                } else {
+                    Some(transformed)
+                };
+                messages.push(terminal_assistant_for_history(&msg, &final_content));
+                let client_messages = into_conversation_messages_for_client(
+                    std::mem::take(&mut messages),
+                    injected_prefix,
+                    0,
+                );
+                CompletionOutcome {
+                    content: final_content,
+                    rounds: api_calls,
+                    usage,
+                    finish_reason: saved_finish.clone(),
+                    request_id: request_id.clone(),
+                    messages: client_messages,
+                    model_used: model_used.clone(),
+                }
+            }
+            GuardrailOutcome::Block(reason) => {
+                if !output_block_should_regen(http, options, &text, &reason).await {
+                    warn!(
+                        guard = %guard_name,
+                        "output guardrail block skipped regen"
+                    );
+                    messages.push(terminal_assistant_for_history(&msg, &saved_content));
+                    let client_messages = into_conversation_messages_for_client(
+                        std::mem::take(&mut messages),
+                        injected_prefix,
+                        0,
+                    );
+                    CompletionOutcome {
+                        content: saved_content.clone(),
                         rounds: api_calls,
                         usage,
                         finish_reason: saved_finish.clone(),
                         request_id: request_id.clone(),
                         messages: client_messages,
                         model_used: model_used.clone(),
-                    });
-                    break;
-                }
-                GuardrailOutcome::Block(reason) => {
-                    if !output_block_should_regen(http, options, &text, &reason).await {
-                        warn!(
-                            guard = %guard_name,
-                            "output guardrail block skipped regen"
-                        );
-                        messages.push(terminal_assistant_for_history(&msg, &saved_content));
-                        let client_messages =
-                            conversation_messages_for_client(&messages, injected_prefix, 0);
-                        final_outcome = Some(CompletionOutcome {
-                            content: saved_content.clone(),
-                            rounds: api_calls,
-                            usage,
-                            finish_reason: saved_finish.clone(),
-                            request_id: request_id.clone(),
-                            messages: client_messages,
-                            model_used: model_used.clone(),
-                        });
-                        break;
                     }
-                    if attempt < max_retries {
-                        messages.push(msg.clone());
-                        messages.push(ChatMessage::text(
-                            "user",
-                            format!(
-                                "Your previous response was rejected by a content policy ({reason}). \
-                                 Please revise it."
-                            ),
-                        ));
-                        if api_calls >= options.max_tool_rounds {
-                            metrics::counter!(crate::telemetry::metrics::COMPLETIONS_ERRORS, "model" => options.model.clone(), "error_kind" => "guardrail").increment(1);
-                            return Err(fail_partial(
-                                ChatError::Guardrail(GuardrailError::new(
-                                    GuardrailStage::Output,
-                                    guard_name,
-                                    reason,
-                                )),
-                                &messages,
-                                injected_prefix,
-                            ));
-                        }
-                        api_calls += 1;
-                        let credentials = credentials_for(options);
-                        let request_messages = messages_with_volatile_suffix(options, &messages);
-                        let (val, model_ref) = provider_chat_post(
-                            http,
-                            &credentials,
-                            &request_messages,
-                            None,
-                            None,
-                            options,
-                            &request_id,
-                            api_calls,
-                            false,
-                        )
-                        .await
-                        .map_err(|e| fail_partial(e, &messages, injected_prefix))?;
-                        model_used = model_ref.raw.clone();
-                        let provider = resolve_chat_provider(&model_ref, &credentials)
-                            .map_err(|e| fail_partial(e, &messages, injected_prefix))?;
-                        let normalized = provider.parse_chat_response(&val).map_err(|e| {
-                            fail_partial(
-                                ChatError::Http(HttpError::InvalidJson(e.to_string())),
-                                &messages,
-                                injected_prefix,
-                            )
-                        })?;
-                        let retry_text = normalized.content.clone().unwrap_or_default();
-                        let (out2, gn2) = guardrails.run_output(&retry_text).await;
-                        match out2 {
-                            GuardrailOutcome::Allow(t) => {
-                                let retry_msg = ChatMessage {
-                                    role: "assistant".to_string(),
-                                    content: Some(MessageContent::Text(retry_text.clone())),
-                                    tool_calls: None,
-                                    tool_call_id: None,
-                                    name: None,
-                                    refusal: None,
-                                    provider_blocks: None,
-                                };
-                                messages.push(terminal_assistant_for_history(
-                                    &retry_msg,
-                                    &Some(t.clone()),
-                                ));
-                                let client_messages =
-                                    conversation_messages_for_client(&messages, injected_prefix, 0);
-                                final_outcome = Some(CompletionOutcome {
-                                    content: Some(t),
-                                    rounds: api_calls,
-                                    usage,
-                                    finish_reason: saved_finish.clone(),
-                                    request_id: request_id.clone(),
-                                    messages: client_messages,
-                                    model_used: model_used.clone(),
-                                });
-                                break;
-                            }
-                            GuardrailOutcome::Block(r2) => {
-                                metrics::counter!(crate::telemetry::metrics::COMPLETIONS_ERRORS, "model" => options.model.clone(), "error_kind" => "guardrail").increment(1);
-                                return Err(fail_partial(
-                                    ChatError::Guardrail(GuardrailError::new(
-                                        GuardrailStage::Output,
-                                        gn2,
-                                        r2,
-                                    )),
-                                    &messages,
-                                    injected_prefix,
-                                ));
-                            }
-                        }
-                    } else {
+                } else if max_retries > 0 {
+                    messages.push(msg.clone());
+                    messages.push(ChatMessage::text(
+                        "user",
+                        format!(
+                            "Your previous response was rejected by a content policy ({reason}). \
+                             Please revise it."
+                        ),
+                    ));
+                    if api_calls >= options.max_tool_rounds {
                         metrics::counter!(crate::telemetry::metrics::COMPLETIONS_ERRORS, "model" => options.model.clone(), "error_kind" => "guardrail").increment(1);
                         return Err(fail_partial(
                             ChatError::Guardrail(GuardrailError::new(
@@ -632,25 +562,82 @@ pub async fn complete_with_tools(
                             injected_prefix,
                         ));
                     }
+                    api_calls += 1;
+                    let credentials = credentials_for(options);
+                    let request_messages = messages_with_volatile_suffix(options, &messages);
+                    let (normalized, model_ref) = provider_chat_post_normalized(ProviderChatCall {
+                        http,
+                        credentials: &credentials,
+                        messages: &request_messages,
+                        tool_specs: None,
+                        chat_tools: None,
+                        chat_tools_raw: None,
+                        options,
+                        request_id: &request_id,
+                        round: api_calls,
+                    })
+                    .await
+                    .map_err(|e| fail_partial(e, &messages, injected_prefix))?;
+                    model_used = model_ref.raw.clone();
+                    let retry_text = normalized.content.clone().unwrap_or_default();
+                    let (out2, gn2) = guardrails.run_output(&retry_text).await;
+                    match out2 {
+                        GuardrailOutcome::Allow(t) => {
+                            let retry_msg = ChatMessage {
+                                role: "assistant".to_string(),
+                                content: Some(MessageContent::Text(retry_text.clone())),
+                                tool_calls: None,
+                                tool_call_id: None,
+                                name: None,
+                                refusal: None,
+                                provider_blocks: None,
+                            };
+                            messages
+                                .push(terminal_assistant_for_history(&retry_msg, &Some(t.clone())));
+                            let client_messages = into_conversation_messages_for_client(
+                                std::mem::take(&mut messages),
+                                injected_prefix,
+                                0,
+                            );
+                            CompletionOutcome {
+                                content: Some(t),
+                                rounds: api_calls,
+                                usage,
+                                finish_reason: saved_finish.clone(),
+                                request_id: request_id.clone(),
+                                messages: client_messages,
+                                model_used: model_used.clone(),
+                            }
+                        }
+                        GuardrailOutcome::Block(r2) => {
+                            metrics::counter!(crate::telemetry::metrics::COMPLETIONS_ERRORS, "model" => options.model.clone(), "error_kind" => "guardrail").increment(1);
+                            return Err(fail_partial(
+                                ChatError::Guardrail(GuardrailError::new(
+                                    GuardrailStage::Output,
+                                    gn2,
+                                    r2,
+                                )),
+                                &messages,
+                                injected_prefix,
+                            ));
+                        }
+                    }
+                } else {
+                    metrics::counter!(crate::telemetry::metrics::COMPLETIONS_ERRORS, "model" => options.model.clone(), "error_kind" => "guardrail").increment(1);
+                    return Err(fail_partial(
+                        ChatError::Guardrail(GuardrailError::new(
+                            GuardrailStage::Output,
+                            guard_name,
+                            reason,
+                        )),
+                        &messages,
+                        injected_prefix,
+                    ));
                 }
             }
-        }
-
-        let default_messages = {
-            if final_outcome.is_none() {
-                messages.push(msg.clone());
-            }
-            conversation_messages_for_client(&messages, injected_prefix, 0)
         };
-        break final_outcome.unwrap_or(CompletionOutcome {
-            content: saved_content,
-            rounds: api_calls,
-            usage,
-            finish_reason: saved_finish,
-            request_id: request_id.clone(),
-            messages: default_messages,
-            model_used: model_used.clone(),
-        });
+
+        break final_outcome;
     };
 
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;

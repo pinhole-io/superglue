@@ -152,8 +152,16 @@ impl VoiceSession {
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => {
-                        let _ = writer.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
-                        let _ = event_tx.send(VoiceEvent::Closed).await;
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_millis(250),
+                            writer.send(tokio_tungstenite::tungstenite::Message::Close(None)),
+                        )
+                        .await;
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_millis(100),
+                            event_tx.send(VoiceEvent::Closed),
+                        )
+                        .await;
                         crate::events::emit_safe(
                             status_emitter.as_ref(),
                             crate::events::ProcessEvent::new(
@@ -167,8 +175,16 @@ impl VoiceSession {
                     command = command_rx.recv() => {
                         match command {
                             Some(VoiceClientEvent::Close) | None => {
-                                let _ = writer.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
-                                let _ = event_tx.send(VoiceEvent::Closed).await;
+                                let _ = tokio::time::timeout(
+                                    std::time::Duration::from_millis(250),
+                                    writer.send(tokio_tungstenite::tungstenite::Message::Close(None)),
+                                )
+                                .await;
+                                let _ = tokio::time::timeout(
+                                    std::time::Duration::from_millis(100),
+                                    event_tx.send(VoiceEvent::Closed),
+                                )
+                                .await;
                                 crate::events::emit_safe(
                                     status_emitter.as_ref(),
                                     crate::events::ProcessEvent::new(
@@ -438,7 +454,10 @@ fn normalize_server_event(
             if decode.saw_binary_audio {
                 None
             } else {
-                let encoded = text("delta");
+                let encoded = payload
+                    .get("delta")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
                 let decoded = base64::engine::general_purpose::STANDARD
                     .decode(encoded)
                     .map_err(|error| VoiceError::Protocol(error.to_string()))?;

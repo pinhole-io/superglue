@@ -2,6 +2,10 @@ use clap::{Parser, Subcommand};
 
 use superglue::telemetry::{LogFormat, ScrubMode, TelemetryConfig, init_tracing};
 
+#[cfg(feature = "gateway")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[derive(Parser)]
 #[command(name = "superglue", version, about = "Superglue CLI")]
 struct Cli {
@@ -105,8 +109,8 @@ enum Command {
 async fn main() -> std::process::ExitCode {
     let cli = Cli::parse();
 
-    let scrub_mode_parsed = ScrubMode::from_str(&cli.scrub_mode);
-    let scrub_unknown = scrub_mode_parsed.is_none();
+    let scrub_mode_parsed = cli.scrub_mode.parse::<ScrubMode>();
+    let scrub_unknown = scrub_mode_parsed.is_err();
     let scrub_mode = scrub_mode_parsed.unwrap_or(ScrubMode::Redact);
 
     init_tracing(TelemetryConfig {
@@ -208,7 +212,16 @@ async fn main() -> std::process::ExitCode {
                         }
                     };
                     superglue::grpc::serve_tls_with_auth(
-                        &addr, &cert_pem, &key_pem, auth, http, tools, hooks, guardrails,
+                        superglue::grpc::GrpcTlsListen {
+                            addr: &addr,
+                            cert_pem: &cert_pem,
+                            key_pem: &key_pem,
+                            auth,
+                        },
+                        http,
+                        tools,
+                        hooks,
+                        guardrails,
                     )
                     .await
                 }

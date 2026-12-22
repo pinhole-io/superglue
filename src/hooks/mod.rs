@@ -27,7 +27,10 @@
 //! ```
 
 use std::collections::HashMap;
+use std::fmt;
+use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use serde_json::Value;
@@ -59,18 +62,32 @@ pub enum HookStage {
     PostBatchItem,
 }
 
-impl HookStage {
+/// Unknown hook stage string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownHookStage(pub String);
+
+impl fmt::Display for UnknownHookStage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "unknown hook stage '{}'", self.0)
+    }
+}
+
+impl std::error::Error for UnknownHookStage {}
+
+impl FromStr for HookStage {
+    type Err = UnknownHookStage;
+
     /// Parse from a lowercase snake_case string.
-    pub fn from_str(s: &str) -> Option<Self> {
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
-            "pre_completion" => Some(Self::PreCompletion),
-            "post_completion" => Some(Self::PostCompletion),
-            "pre_tool" => Some(Self::PreTool),
-            "post_tool" => Some(Self::PostTool),
-            "on_retry" => Some(Self::OnRetry),
-            "pre_batch_item" => Some(Self::PreBatchItem),
-            "post_batch_item" => Some(Self::PostBatchItem),
-            _ => None,
+            "pre_completion" => Ok(Self::PreCompletion),
+            "post_completion" => Ok(Self::PostCompletion),
+            "pre_tool" => Ok(Self::PreTool),
+            "post_tool" => Ok(Self::PostTool),
+            "on_retry" => Ok(Self::OnRetry),
+            "pre_batch_item" => Ok(Self::PreBatchItem),
+            "post_batch_item" => Ok(Self::PostBatchItem),
+            _ => Err(UnknownHookStage(s.to_string())),
         }
     }
 }
@@ -131,12 +148,26 @@ pub enum HookErrorStrategy {
     Abort,
 }
 
-impl HookErrorStrategy {
-    pub fn from_str(s: &str) -> Option<Self> {
+/// Unknown hook error strategy string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownHookErrorStrategy(pub String);
+
+impl fmt::Display for UnknownHookErrorStrategy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "unknown hook error strategy '{}'", self.0)
+    }
+}
+
+impl std::error::Error for UnknownHookErrorStrategy {}
+
+impl FromStr for HookErrorStrategy {
+    type Err = UnknownHookErrorStrategy;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.to_lowercase().as_str() {
-            "skip" => Some(Self::Skip),
-            "abort" => Some(Self::Abort),
-            _ => None,
+            "skip" => Ok(Self::Skip),
+            "abort" => Ok(Self::Abort),
+            _ => Err(UnknownHookErrorStrategy(s.to_string())),
         }
     }
 }
@@ -208,7 +239,8 @@ pub struct HookConfig {
 /// immediately when no hooks are registered for a stage.
 #[derive(Default)]
 pub struct HookRegistry {
-    hooks: RwLock<HashMap<HookStage, Vec<HookConfig>>>,
+    hooks: RwLock<HashMap<HookStage, Vec<Arc<HookConfig>>>>,
+    stage_mask: AtomicU64,
 }
 
 impl HookRegistry {
@@ -216,10 +248,24 @@ impl HookRegistry {
         Self::default()
     }
 
+    const fn stage_bit(stage: &HookStage) -> u64 {
+        match stage {
+            HookStage::PreCompletion => 1 << 0,
+            HookStage::PostCompletion => 1 << 1,
+            HookStage::PreTool => 1 << 2,
+            HookStage::PostTool => 1 << 3,
+            HookStage::OnRetry => 1 << 4,
+            HookStage::PreBatchItem => 1 << 5,
+            HookStage::PostBatchItem => 1 << 6,
+        }
+    }
+
     /// Register a handler for the given stage.
     pub async fn add(&self, stage: HookStage, config: HookConfig) {
+        let bit = Self::stage_bit(&stage);
         let mut map = self.hooks.write().await;
-        map.entry(stage).or_default().push(config);
+        map.entry(stage).or_default().push(Arc::new(config));
+        self.stage_mask.fetch_or(bit, Ordering::Release);
     }
 
     /// Execute all handlers registered for `stage` in order, chaining the
@@ -233,21 +279,32 @@ impl HookRegistry {
         stage: HookStage,
         mut ctx: HookContext,
     ) -> Result<HookContext, HookError> {
-        let map = self.hooks.read().await;
-        let configs = match map.get(&stage) {
-            Some(v) if !v.is_empty() => v,
-            _ => return Ok(ctx),
+        if (self.stage_mask.load(Ordering::Acquire) & Self::stage_bit(&stage)) == 0 {
+            return Ok(ctx);
+        }
+        let configs = {
+            let map = self.hooks.read().await;
+            match map.get(&stage) {
+                Some(v) if !v.is_empty() => v.clone(),
+                _ => return Ok(ctx),
+            }
         };
 
         for cfg in configs {
-            match cfg.handler.execute(ctx.clone()).await {
-                Ok(new_ctx) => ctx = new_ctx,
-                Err(e) => match cfg.error_strategy {
-                    HookErrorStrategy::Skip => {
-                        warn!(hook = %cfg.name, error = %e, "hook failed (skip)");
+            match cfg.error_strategy {
+                HookErrorStrategy::Skip => {
+                    let backup = ctx.clone();
+                    match cfg.handler.execute(ctx).await {
+                        Ok(new_ctx) => ctx = new_ctx,
+                        Err(e) => {
+                            warn!(hook = %cfg.name, error = %e, "hook failed (skip)");
+                            ctx = backup;
+                        }
                     }
-                    HookErrorStrategy::Abort => return Err(e),
-                },
+                }
+                HookErrorStrategy::Abort => {
+                    ctx = cfg.handler.execute(ctx).await?;
+                }
             }
         }
         Ok(ctx)
@@ -255,7 +312,10 @@ impl HookRegistry {
 
     /// Returns `true` when no hooks are registered for `stage`.
     pub async fn is_empty_for(&self, stage: &HookStage) -> bool {
+        if (self.stage_mask.load(Ordering::Acquire) & Self::stage_bit(stage)) == 0 {
+            return true;
+        }
         let map = self.hooks.read().await;
-        map.get(stage).map_or(true, |v| v.is_empty())
+        map.get(stage).is_none_or(|v| v.is_empty())
     }
 }

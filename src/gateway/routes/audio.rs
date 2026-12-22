@@ -31,7 +31,7 @@ struct TranscriptionForm {
     user: Option<String>,
     fields: Vec<(String, String)>,
     filename: String,
-    file_bytes: Vec<u8>,
+    file_bytes: bytes::Bytes,
     mime: String,
 }
 
@@ -85,15 +85,15 @@ pub async fn transcribe(
 
     let value = match state
         .http
-        .post_multipart_with_fields(
-            &url,
-            &[("Authorization", auth_header.as_str())],
-            &field_refs,
-            &form.filename,
-            form.file_bytes,
-            &form.mime,
-            None,
-        )
+        .post_multipart_with_fields(crate::http::MultipartUpload {
+            url: &url,
+            headers: &[("Authorization", auth_header.as_str())],
+            fields: &field_refs,
+            filename: &form.filename,
+            file_bytes: form.file_bytes,
+            mime: &form.mime,
+            rate_limit_key: None,
+        })
         .await
     {
         Ok(value) => value,
@@ -180,7 +180,7 @@ async fn parse_form(mut multipart: Multipart) -> GatewayResult<TranscriptionForm
             if bytes.is_empty() {
                 return Err(GatewayError::bad_request("audio file is empty"));
             }
-            file = Some((filename, bytes.to_vec(), mime));
+            file = Some((filename, bytes, mime));
             continue;
         }
 
@@ -189,7 +189,19 @@ async fn parse_form(mut multipart: Multipart) -> GatewayResult<TranscriptionForm
             .await
             .map_err(|error| GatewayError::bad_request(error.to_string()))?;
         match name.as_str() {
-            "model" => model = Some(text),
+            "model" => {
+                if !text.trim().is_empty() {
+                    let qualified = qualify_transcription_model(&text);
+                    let model_ref = parse_model_ref(&qualified);
+                    if !supports_transcription(model_ref.provider) {
+                        return Err(GatewayError::bad_request(format!(
+                            "file transcription is not supported for {}",
+                            model_ref.provider
+                        )));
+                    }
+                }
+                model = Some(text);
+            }
             "user" => user = Some(text).filter(|value| !value.is_empty()),
             _ if !name.is_empty() => fields.push((name, text)),
             _ => {}

@@ -1,8 +1,15 @@
 //! Example 08: Custom `base_url` for OpenAI-compatible providers (Ollama, etc.).
 
-mod support;
+#[path = "support/api_key.rs"]
+mod api_key;
+#[path = "support/base_url.rs"]
+mod base_url_support;
+#[path = "support/model.rs"]
+mod model_support;
 
-use support::{base_url, model, require_api_key};
+use api_key::require_api_key;
+use base_url_support::base_url;
+use model_support::model;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {

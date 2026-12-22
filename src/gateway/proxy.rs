@@ -1,16 +1,20 @@
 //! Chat completion proxy: request mapping and upstream forwarding.
 
-use std::sync::Arc;
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock};
 
 use axum::http::StatusCode;
 use futures_util::StreamExt;
+use memchr::memmem::Finder;
 use secrecy::SecretString;
+use serde::Serialize;
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
 
-use crate::chat::{ChatError, ChatOptions, proxy_chat_post, proxy_chat_stream};
+use crate::chat::{ChatError, ChatOptions, proxy_chat_post_bytes, proxy_chat_stream};
 use crate::costing::{apply_resolved_cost_usd, fetch_generation_cost_usd};
 use crate::gateway::GatewayState;
 use crate::gateway::auth::AuthContext;
@@ -20,7 +24,10 @@ use crate::gateway::error::{GatewayError, GatewayResult};
 use crate::gateway::model_access;
 use crate::gateway::proxy_provider::{self, ProxyTarget};
 use crate::http::{HttpClient, sse::SseParser};
-use crate::openai::{ChatCompletionChunk, ChatCompletionRequest, ChatMessage};
+use crate::openai::{
+    ChatCompletionChunk, ChatCompletionRequest, ChatMessage, ChatTool, ResponseFormat,
+    StopSequence, StreamOptions, ToolChoice,
+};
 use crate::proto;
 use crate::providers::ProviderId;
 use crate::responses::{self, ResponseError};
@@ -32,6 +39,102 @@ use crate::gateway::capture::{CaptureApi, CaptureSink, CaptureTap, CaptureTapCon
 
 /// Bounded buffer for gateway SSE proxy streams (matches gRPC stream channel size).
 const GATEWAY_STREAM_BUFFER: usize = 64;
+
+static USAGE_KEY_FINDER: LazyLock<Finder<'static>> = LazyLock::new(|| Finder::new(b"\"usage\""));
+
+#[derive(Default)]
+struct SseUsageFastScanner {
+    parser: SseParser,
+    pending_frame: Vec<u8>,
+}
+
+impl SseUsageFastScanner {
+    fn push_chunk<E>(
+        &mut self,
+        chunk: &[u8],
+        fast_skip: bool,
+        mut on_event: impl FnMut(
+            crate::http::sse::SseEventRef<'_>,
+        ) -> Result<std::ops::ControlFlow<()>, E>,
+    ) {
+        if !fast_skip || !self.parser.is_empty() {
+            let _ = self.parser.push_bytes_with(chunk, on_event);
+            return;
+        }
+        let might_have_usage = contains_usage_with_boundary(&self.pending_frame, chunk)
+            || self.pending_frame.len().saturating_add(chunk.len()) > 64 * 1024;
+        if might_have_usage {
+            if !self.pending_frame.is_empty() {
+                let _ = self
+                    .parser
+                    .push_bytes_with(&self.pending_frame, &mut on_event);
+                self.pending_frame.clear();
+            }
+            let _ = self.parser.push_bytes_with(chunk, on_event);
+        } else {
+            update_pending_frame(&mut self.pending_frame, chunk);
+        }
+    }
+}
+
+fn contains_usage_with_boundary(pending: &[u8], chunk: &[u8]) -> bool {
+    if USAGE_KEY_FINDER.find(chunk).is_some() {
+        return true;
+    }
+    if pending.is_empty() || chunk.is_empty() {
+        return false;
+    }
+    let tail_len = pending.len().min(6);
+    let head_len = chunk.len().min(6);
+    let mut window = [0u8; 12];
+    window[..tail_len].copy_from_slice(&pending[pending.len() - tail_len..]);
+    window[tail_len..tail_len + head_len].copy_from_slice(&chunk[..head_len]);
+    USAGE_KEY_FINDER
+        .find(&window[..tail_len + head_len])
+        .is_some()
+}
+
+fn rfind_sse_delim_end(chunk: &[u8]) -> Option<usize> {
+    let lf = memchr::memmem::rfind(chunk, b"\n\n").map(|pos| pos + 2);
+    let crlf = memchr::memmem::rfind(chunk, b"\r\n\r\n").map(|pos| pos + 4);
+    match (lf, crlf) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+fn update_pending_frame(pending: &mut Vec<u8>, chunk: &[u8]) {
+    if chunk.ends_with(b"\n\n") || chunk.ends_with(b"\r\n\r\n") {
+        pending.clear();
+        return;
+    }
+    if let Some(after_delim) = rfind_sse_delim_end(chunk) {
+        pending.clear();
+        pending.extend_from_slice(&chunk[after_delim..]);
+        return;
+    }
+    if pending.ends_with(b"\n") && chunk.starts_with(b"\n") {
+        pending.clear();
+        pending.extend_from_slice(&chunk[1..]);
+        return;
+    }
+    if pending.ends_with(b"\r\n\r") && chunk.starts_with(b"\n") {
+        pending.clear();
+        pending.extend_from_slice(&chunk[1..]);
+        return;
+    }
+    if pending.ends_with(b"\r\n") && chunk.starts_with(b"\r\n") {
+        pending.clear();
+        pending.extend_from_slice(&chunk[2..]);
+        return;
+    }
+    if pending.ends_with(b"\r") && chunk.starts_with(b"\n\r\n") {
+        pending.clear();
+        pending.extend_from_slice(&chunk[3..]);
+        return;
+    }
+    pending.extend_from_slice(chunk);
+}
 
 #[cfg(feature = "capture")]
 fn capture_max_bytes(capture: &Option<Arc<CaptureSink>>) -> usize {
@@ -46,8 +149,23 @@ struct ExtractedUsage {
     generation_id: Option<String>,
 }
 
+fn has_non_null_usage(data: &str) -> bool {
+    let mut rest = data;
+    while let Some(idx) = rest.find("\"usage\"") {
+        rest = &rest[idx + "\"usage\"".len()..];
+        let trimmed = rest.trim_start();
+        let Some(after_colon) = trimmed.strip_prefix(':') else {
+            return true;
+        };
+        if !after_colon.trim_start().starts_with("null") {
+            return true;
+        }
+    }
+    false
+}
+
 fn extract_openai_chat_usage(data: &str) -> Option<ExtractedUsage> {
-    if !data.contains("\"usage\"") {
+    if !has_non_null_usage(data) {
         return None;
     }
     let chunk: ChatCompletionChunk = serde_json::from_str(data).ok()?;
@@ -60,7 +178,7 @@ fn extract_openai_chat_usage(data: &str) -> Option<ExtractedUsage> {
 }
 
 fn extract_openai_responses_usage(data: &str) -> Option<ExtractedUsage> {
-    if !data.contains("\"usage\"") {
+    if !has_non_null_usage(data) {
         return None;
     }
     let v: Value = serde_json::from_str(data).ok()?;
@@ -110,15 +228,15 @@ pub(crate) async fn record_usage_async(
     let prompt_tokens = usage.prompt_tokens;
     let completion_tokens = usage.completion_tokens;
     db.run_blocking(move |db| {
-        db.record_usage(
-            key_id.as_deref(),
-            &user_id,
-            &model,
+        db.record_usage(crate::gateway::db::RecordUsageParams {
+            key_id: key_id.as_deref(),
+            user_id: &user_id,
+            model: &model,
             prompt_tokens,
             completion_tokens,
-            cost,
-            &request_id,
-        )
+            cost_usd: cost,
+            request_id: &request_id,
+        })
     })
     .await
 }
@@ -133,23 +251,19 @@ pub async fn preflight_async(
     estimate_usd: f64,
     skip_allowlist: bool,
 ) -> GatewayResult<BudgetGuard> {
-    let auth = auth.clone();
+    validate_model_access(auth, model, skip_allowlist)?;
     let user_id = user_id.to_string();
-    let model = model.to_string();
     let request_id_owned = request_id.to_string();
-    db.run_blocking(move |db| {
-        preflight(
-            db,
-            &auth,
-            &user_id,
-            &model,
-            &request_id_owned,
-            estimate_usd,
-            skip_allowlist,
-        )
+    let held = db
+        .run_blocking(move |db| {
+            reserve_budget_for_preflight(db, &user_id, &request_id_owned, estimate_usd)
+        })
+        .await?;
+    Ok(if held {
+        BudgetGuard::arm(db.clone(), request_id)
+    } else {
+        BudgetGuard::unarmed()
     })
-    .await?;
-    Ok(BudgetGuard::arm(db.clone(), request_id))
 }
 
 struct PreparedModel {
@@ -160,7 +274,7 @@ struct PreparedModel {
     hold: BudgetGuard,
 }
 
-/// Pick the profile route, then reserve budget against the served model.
+/// Pick the profile route, then reserve budget against the served model in one DB pass.
 async fn prepare_model_call(
     db: &Database,
     auth: &AuthContext,
@@ -170,26 +284,44 @@ async fn prepare_model_call(
     prompt_chars: usize,
     max_completion_tokens: Option<u32>,
 ) -> GatewayResult<PreparedModel> {
+    let auth = auth.clone();
     let user_id_owned = user_id.to_string();
     let requested = requested_model.to_string();
-    let is_master = auth.is_master;
-    let active = if is_master {
-        None
+    let request_id_owned = request_id.to_string();
+    let (model, reasoning_effort, max_reasoning_effort, forced, held) = db
+        .run_blocking(move |db| {
+            let active = if auth.is_master {
+                None
+            } else {
+                db.active_chat_route(&user_id_owned)?
+            };
+            let (model, reasoning_effort, max_reasoning_effort, forced) = match active {
+                Some(step) => (
+                    step.model,
+                    step.reasoning_effort,
+                    step.max_reasoning_effort,
+                    true,
+                ),
+                None => (requested, None, None, false),
+            };
+            let estimate = hold_estimate(&model, prompt_chars, max_completion_tokens);
+            let held = preflight_with_held(
+                db,
+                &auth,
+                &user_id_owned,
+                &model,
+                &request_id_owned,
+                estimate,
+                forced,
+            )?;
+            Ok((model, reasoning_effort, max_reasoning_effort, forced, held))
+        })
+        .await?;
+    let hold = if held {
+        BudgetGuard::arm(db.clone(), request_id)
     } else {
-        db.run_blocking(move |db| db.active_chat_route(&user_id_owned))
-            .await?
+        BudgetGuard::unarmed()
     };
-    let (model, reasoning_effort, max_reasoning_effort, forced) = match active {
-        Some(step) => (
-            step.model,
-            step.reasoning_effort,
-            step.max_reasoning_effort,
-            true,
-        ),
-        None => (requested, None, None, false),
-    };
-    let estimate = hold_estimate(&model, prompt_chars, max_completion_tokens);
-    let hold = preflight_async(db, auth, user_id, &model, request_id, estimate, forced).await?;
     Ok(PreparedModel {
         model,
         reasoning_effort,
@@ -238,12 +370,34 @@ fn sync_responses_effort(body: &mut GatewayResponsesBody, effort: Option<&str>) 
     }
 }
 
+struct CountWriter(usize);
+
+impl std::io::Write for CountWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(crate) fn serialized_json_len<T: serde::Serialize>(value: &T) -> usize {
+    let mut writer = CountWriter(0);
+    if serde_json::to_writer(&mut writer, value).is_ok() {
+        writer.0
+    } else {
+        0
+    }
+}
+
 fn responses_prompt_chars(body: &GatewayResponsesBody) -> usize {
     let input_chars = match &body.input {
         Value::String(text) => text.len(),
-        other => other.to_string().len(),
+        other => serialized_json_len(other),
     };
-    input_chars + body.instructions.as_ref().map(String::len).unwrap_or(0)
+    input_chars + body.instructions.as_ref().map_or(0, String::len)
 }
 
 fn responses_max_completion(body: &GatewayResponsesBody) -> Option<u32> {
@@ -348,21 +502,18 @@ fn messages_from_responses_input(input: &Value) -> Vec<ChatMessage> {
             let Some(typ) = item.get("type").and_then(|t| t.as_str()) else {
                 continue;
             };
-            match typ {
-                "message" => {
-                    let role = item.get("role").and_then(|r| r.as_str()).unwrap_or("user");
-                    let content = item.get("content").map(|c| {
-                        if let Some(s) = c.as_str() {
-                            s.to_string()
-                        } else {
-                            c.to_string()
-                        }
-                    });
-                    if let Some(text) = content {
-                        messages.push(ChatMessage::text(role, text));
+            if typ == "message" {
+                let role = item.get("role").and_then(|r| r.as_str()).unwrap_or("user");
+                let content = item.get("content").map(|c| {
+                    if let Some(s) = c.as_str() {
+                        s.to_string()
+                    } else {
+                        c.to_string()
                     }
+                });
+                if let Some(text) = content {
+                    messages.push(ChatMessage::text(role, text));
                 }
-                _ => {}
             }
         }
         if !messages.is_empty() {
@@ -420,7 +571,7 @@ pub async fn proxy_response(
     state: &GatewayState,
     auth: &AuthContext,
     body: GatewayResponsesBody,
-) -> GatewayResult<(Value, String)> {
+) -> GatewayResult<(bytes::Bytes, String)> {
     let http = state.http.as_ref();
     let credentials = &state.credentials;
     let db = &state.db;
@@ -474,7 +625,7 @@ pub async fn proxy_response(
                 return Err(err);
             }
         };
-        return forward_proxy_response(
+        return forward_proxy_response(ProxyForward {
             state,
             auth,
             body,
@@ -484,7 +635,7 @@ pub async fn proxy_response(
             hold,
             #[cfg(feature = "capture")]
             tap,
-        )
+        })
         .await;
     }
 
@@ -503,7 +654,7 @@ pub async fn proxy_response(
     #[cfg(feature = "capture")]
     tap.set_request(&req_body);
 
-    let (val, model_ref) = match responses::proxy_responses_post(
+    let (bytes, model_ref) = match responses::proxy_responses_post_bytes(
         http,
         credentials.as_ref(),
         &messages,
@@ -513,7 +664,7 @@ pub async fn proxy_response(
     )
     .await
     {
-        Ok(value) => value,
+        Ok(pair) => pair,
         Err(error) => {
             hold.release().await;
             #[cfg(feature = "capture")]
@@ -523,21 +674,21 @@ pub async fn proxy_response(
     };
 
     #[cfg(feature = "capture")]
-    {
+    if tap.is_active() {
         tap.set_model_resolved(model_ref.raw.clone());
-        tap.set_response(&val);
+        if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+            tap.set_response(&val);
+        }
     }
 
-    if let Some(usage) = val.get("usage") {
-        let mut proto_usage = usage_from_responses_json(usage);
-        let generation_id = val.get("id").and_then(|id| id.as_str());
+    if let Some((mut proto_usage, generation_id)) = usage_from_responses_bytes(&bytes) {
         let cost = resolve_proxy_cost(
             http,
             credentials,
             model_ref.provider,
             model_ref.raw.as_str(),
             &mut proto_usage,
-            generation_id,
+            generation_id.as_deref(),
         )
         .await;
         if let Err(error) = record_usage_async(
@@ -563,7 +714,7 @@ pub async fn proxy_response(
         tap.finish(None, None);
     }
 
-    Ok((val, request_id))
+    Ok((bytes, request_id))
 }
 
 /// Streaming Responses proxy.
@@ -627,9 +778,9 @@ pub async fn proxy_response_stream(
                 return Err(err);
             }
         };
-        return forward_proxy_response_stream(
+        return forward_proxy_response_stream(ProxyForward {
             state,
-            auth,
+            auth: &auth,
             body,
             target,
             request_id,
@@ -637,7 +788,7 @@ pub async fn proxy_response_stream(
             hold,
             #[cfg(feature = "capture")]
             tap,
-        )
+        })
         .await;
     }
 
@@ -684,40 +835,52 @@ pub async fn proxy_response_stream(
     let credentials = Arc::clone(credentials);
 
     tokio::spawn(async move {
+        let mut tx = Some(tx);
         let mut hold = hold;
         let mut stream = byte_stream;
-        let mut parser = SseParser::new();
+        let mut scanner = SseUsageFastScanner::default();
         let mut round_usage: Option<proto::Usage> = None;
         let mut generation_id: Option<String> = None;
+        #[cfg(feature = "capture")]
+        let capture_active = tap.is_active();
+        #[cfg(not(feature = "capture"))]
+        let capture_active = false;
+        let fast_skip = !capture_active && !is_anthropic;
         #[cfg(feature = "capture")]
         tap.set_model_resolved(model_raw.clone());
 
         while let Some(chunk) = stream.next().await {
             match chunk {
                 Ok(bytes) => {
-                    let text = String::from_utf8_lossy(&bytes);
-                    if let Ok(events) = parser.push_str(&text) {
-                        for event in events {
-                            let data = event.data.trim();
-                            #[cfg(feature = "capture")]
-                            tap.push_sse(data);
-                            if data.is_empty() || data == "[DONE]" {
-                                continue;
-                            }
-                            if is_anthropic {
-                                let _ = crate::providers::anthropic_stream::AnthropicStreamAccumulator::apply_usage_from_sse_data(
-                                    &mut round_usage,
-                                    data,
-                                );
-                            } else if let Some(extracted) = extract_openai_responses_usage(data) {
-                                if extracted.generation_id.is_some() {
-                                    generation_id = extracted.generation_id;
-                                }
-                                round_usage = Some(extracted.usage);
-                            }
+                    scanner.push_chunk(&bytes, fast_skip, |event| {
+                        let data = event.data.trim();
+                        #[cfg(feature = "capture")]
+                        tap.push_sse(data);
+                        if data.is_empty() || data == "[DONE]" {
+                            return Ok::<_, std::convert::Infallible>(
+                                std::ops::ControlFlow::Continue(()),
+                            );
                         }
-                    }
-                    if tx.send(Ok(bytes)).await.is_err() {
+                        if is_anthropic {
+                            let _ = crate::providers::anthropic_stream::AnthropicStreamAccumulator::apply_usage_from_sse_data(
+                                &mut round_usage,
+                                data,
+                            );
+                        } else if let Some(extracted) = extract_openai_responses_usage(data) {
+                            if extracted.generation_id.is_some() {
+                                generation_id = extracted.generation_id;
+                            }
+                            round_usage = Some(extracted.usage);
+                        }
+                        Ok(std::ops::ControlFlow::Continue(()))
+                    });
+                    if tx
+                        .as_ref()
+                        .expect("sender active")
+                        .send(Ok(bytes))
+                        .await
+                        .is_err()
+                    {
                         hold.release().await;
                         #[cfg(feature = "capture")]
                         tap.finish(None, None);
@@ -728,13 +891,20 @@ pub async fn proxy_response_stream(
                     hold.release().await;
                     #[cfg(feature = "capture")]
                     tap.finish_err(e.to_string());
-                    let _ = tx.send(Err(std::io::Error::other(e.to_string()))).await;
+                    if let Some(sender) = tx.take() {
+                        let _ = sender.send(Err(std::io::Error::other(e.to_string()))).await;
+                    }
                     return;
                 }
             }
         }
 
         if let Some(mut usage) = round_usage {
+            if provider.exposes_generation_cost()
+                && generation_id.as_deref().is_some_and(|id| !id.is_empty())
+            {
+                tx.take();
+            }
             let cost = resolve_proxy_cost(
                 &http,
                 credentials.as_ref(),
@@ -760,10 +930,12 @@ pub async fn proxy_response_stream(
             } else {
                 hold.release().await;
             }
+            tx.take();
             #[cfg(feature = "capture")]
             tap.finish(Some(&usage), Some(cost));
         } else {
             hold.release().await;
+            tx.take();
             #[cfg(feature = "capture")]
             tap.finish(None, None);
         }
@@ -828,18 +1000,37 @@ fn usage_from_compat(usage: &crate::openai::Usage) -> proto::Usage {
     crate::usage::usage_from_compat(usage)
 }
 
-fn usage_from_chat_response(value: &Value) -> Option<ExtractedUsage> {
-    let usage = value.get("usage")?;
-    let usage = <crate::openai::Usage as serde::Deserialize>::deserialize(usage).ok()?;
-    let generation_id = value
-        .get("id")
-        .and_then(|id| id.as_str())
-        .filter(|id| !id.is_empty())
-        .map(str::to_string);
+#[derive(serde::Deserialize)]
+struct ChatUsageEnvelope {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    usage: Option<crate::openai::Usage>,
+}
+
+#[derive(serde::Deserialize)]
+struct ResponsesUsageEnvelope {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    usage: Option<Value>,
+}
+
+fn usage_from_chat_response_bytes(bytes: &[u8]) -> Option<ExtractedUsage> {
+    let envelope: ChatUsageEnvelope = serde_json::from_slice(bytes).ok()?;
+    let usage = envelope.usage?;
+    let generation_id = envelope.id.filter(|id| !id.is_empty());
     Some(ExtractedUsage {
         usage: usage_from_compat(&usage),
         generation_id,
     })
+}
+
+fn usage_from_responses_bytes(bytes: &[u8]) -> Option<(proto::Usage, Option<String>)> {
+    let envelope: ResponsesUsageEnvelope = serde_json::from_slice(bytes).ok()?;
+    let usage = envelope.usage.as_ref().map(usage_from_responses_json)?;
+    let generation_id = envelope.id.filter(|id| !id.is_empty());
+    Some((usage, generation_id))
 }
 
 fn chat_error_to_gateway(err: ChatError) -> GatewayError {
@@ -859,6 +1050,7 @@ fn chat_error_to_gateway(err: ChatError) -> GatewayError {
 }
 
 /// Validate model access and reserve budget before proxying.
+#[cfg(test)]
 pub fn preflight(
     db: &Database,
     auth: &AuthContext,
@@ -866,6 +1058,23 @@ pub fn preflight(
     model: &str,
     request_id: &str,
     estimate_usd: f64,
+    skip_allowlist: bool,
+) -> GatewayResult<()> {
+    preflight_with_held(
+        db,
+        auth,
+        user_id,
+        model,
+        request_id,
+        estimate_usd,
+        skip_allowlist,
+    )
+    .map(|_| ())
+}
+
+fn validate_model_access(
+    auth: &AuthContext,
+    model: &str,
     skip_allowlist: bool,
 ) -> GatewayResult<()> {
     if !auth.is_master {
@@ -883,7 +1092,16 @@ pub fn preflight(
             }
         }
     }
-    match db.reserve_budget(user_id, request_id, estimate_usd) {
+    Ok(())
+}
+
+fn reserve_budget_for_preflight(
+    db: &Database,
+    user_id: &str,
+    request_id: &str,
+    estimate_usd: f64,
+) -> GatewayResult<bool> {
+    match db.reserve_budget_with_held(user_id, request_id, estimate_usd) {
         Err(GatewayError::WithStatus { status, .. }) if status == StatusCode::NOT_FOUND => Err(
             GatewayError::bad_request(format!("user {user_id} does not exist")),
         ),
@@ -891,12 +1109,25 @@ pub fn preflight(
     }
 }
 
+fn preflight_with_held(
+    db: &Database,
+    auth: &AuthContext,
+    user_id: &str,
+    model: &str,
+    request_id: &str,
+    estimate_usd: f64,
+    skip_allowlist: bool,
+) -> GatewayResult<bool> {
+    validate_model_access(auth, model, skip_allowlist)?;
+    reserve_budget_for_preflight(db, user_id, request_id, estimate_usd)
+}
+
 /// Non-streaming completion proxy.
 pub async fn proxy_completion(
     state: &GatewayState,
     auth: &AuthContext,
     body: GatewayCompletionBody,
-) -> GatewayResult<(Value, String)> {
+) -> GatewayResult<(bytes::Bytes, String)> {
     let http = state.http.as_ref();
     let credentials = &state.credentials;
     let db = &state.db;
@@ -953,7 +1184,7 @@ pub async fn proxy_completion(
                 return Err(err);
             }
         };
-        return forward_proxy_completion(
+        return forward_proxy_completion(ProxyForward {
             state,
             auth,
             body,
@@ -963,7 +1194,7 @@ pub async fn proxy_completion(
             hold,
             #[cfg(feature = "capture")]
             tap,
-        )
+        })
         .await;
     }
 
@@ -977,11 +1208,13 @@ pub async fn proxy_completion(
     let tool_specs = tool_specs_from_request(&body.completion);
     let tool_refs = tool_specs.as_deref();
     #[cfg(feature = "capture")]
-    if let Ok(request) = serde_json::to_value(&body.completion) {
+    if tap.is_active()
+        && let Ok(request) = serde_json::to_value(&body.completion)
+    {
         tap.set_request(&request);
     }
 
-    let (val, model_ref) = match proxy_chat_post(
+    let (bytes, model_ref) = match proxy_chat_post_bytes(
         http,
         credentials.as_ref(),
         &body.completion.messages,
@@ -991,7 +1224,7 @@ pub async fn proxy_completion(
     )
     .await
     {
-        Ok(value) => value,
+        Ok(pair) => pair,
         Err(error) => {
             hold.release().await;
             #[cfg(feature = "capture")]
@@ -1001,12 +1234,14 @@ pub async fn proxy_completion(
     };
 
     #[cfg(feature = "capture")]
-    {
+    if tap.is_active() {
         tap.set_model_resolved(model_ref.raw.clone());
-        tap.set_response(&val);
+        if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+            tap.set_response(&val);
+        }
     }
 
-    if let Some(extracted) = usage_from_chat_response(&val) {
+    if let Some(extracted) = usage_from_chat_response_bytes(&bytes) {
         let mut proto_usage = extracted.usage;
         let cost = resolve_proxy_cost(
             http,
@@ -1040,7 +1275,7 @@ pub async fn proxy_completion(
         tap.finish(None, None);
     }
 
-    Ok((val, request_id))
+    Ok((bytes, request_id))
 }
 
 /// Streaming completion proxy — forwards SSE bytes and logs usage after the stream ends.
@@ -1107,9 +1342,9 @@ pub async fn proxy_completion_stream(
                 return Err(err);
             }
         };
-        return forward_proxy_completion_stream(
+        return forward_proxy_completion_stream(ProxyForward {
             state,
-            &auth,
+            auth: &auth,
             body,
             target,
             request_id,
@@ -1117,7 +1352,7 @@ pub async fn proxy_completion_stream(
             hold,
             #[cfg(feature = "capture")]
             tap,
-        )
+        })
         .await;
     }
 
@@ -1131,7 +1366,9 @@ pub async fn proxy_completion_stream(
     let tool_specs = tool_specs_from_request(&body.completion);
     let tool_refs = tool_specs.as_deref();
     #[cfg(feature = "capture")]
-    if let Ok(request) = serde_json::to_value(&body.completion) {
+    if tap.is_active()
+        && let Ok(request) = serde_json::to_value(&body.completion)
+    {
         tap.set_request(&request);
     }
 
@@ -1163,40 +1400,52 @@ pub async fn proxy_completion_stream(
     let (tx, rx) = mpsc::channel(GATEWAY_STREAM_BUFFER);
 
     tokio::spawn(async move {
+        let mut tx = Some(tx);
         let mut hold = hold;
         let mut stream = byte_stream;
-        let mut parser = SseParser::new();
+        let mut scanner = SseUsageFastScanner::default();
         let mut round_usage: Option<proto::Usage> = None;
         let mut generation_id: Option<String> = None;
+        #[cfg(feature = "capture")]
+        let capture_active = tap.is_active();
+        #[cfg(not(feature = "capture"))]
+        let capture_active = false;
+        let fast_skip = !capture_active && !is_anthropic;
         #[cfg(feature = "capture")]
         tap.set_model_resolved(model_raw.clone());
 
         while let Some(chunk) = stream.next().await {
             match chunk {
                 Ok(bytes) => {
-                    let text = String::from_utf8_lossy(&bytes);
-                    if let Ok(events) = parser.push_str(&text) {
-                        for event in events {
-                            let data = event.data.trim();
-                            #[cfg(feature = "capture")]
-                            tap.push_sse(data);
-                            if data == "[DONE]" {
-                                continue;
-                            }
-                            if is_anthropic {
-                                let _ = crate::providers::anthropic_stream::AnthropicStreamAccumulator::apply_usage_from_sse_data(
-                                    &mut round_usage,
-                                    data,
-                                );
-                            } else if let Some(extracted) = extract_openai_chat_usage(data) {
-                                if extracted.generation_id.is_some() {
-                                    generation_id = extracted.generation_id;
-                                }
-                                round_usage = Some(extracted.usage);
-                            }
+                    scanner.push_chunk(&bytes, fast_skip, |event| {
+                        let data = event.data.trim();
+                        #[cfg(feature = "capture")]
+                        tap.push_sse(data);
+                        if data == "[DONE]" {
+                            return Ok::<_, std::convert::Infallible>(
+                                std::ops::ControlFlow::Continue(()),
+                            );
                         }
-                    }
-                    if tx.send(Ok(bytes)).await.is_err() {
+                        if is_anthropic {
+                            let _ = crate::providers::anthropic_stream::AnthropicStreamAccumulator::apply_usage_from_sse_data(
+                                &mut round_usage,
+                                data,
+                            );
+                        } else if let Some(extracted) = extract_openai_chat_usage(data) {
+                            if extracted.generation_id.is_some() {
+                                generation_id = extracted.generation_id;
+                            }
+                            round_usage = Some(extracted.usage);
+                        }
+                        Ok(std::ops::ControlFlow::Continue(()))
+                    });
+                    if tx
+                        .as_ref()
+                        .expect("sender active")
+                        .send(Ok(bytes))
+                        .await
+                        .is_err()
+                    {
                         hold.release().await;
                         #[cfg(feature = "capture")]
                         tap.finish(None, None);
@@ -1207,13 +1456,20 @@ pub async fn proxy_completion_stream(
                     hold.release().await;
                     #[cfg(feature = "capture")]
                     tap.finish_err(e.to_string());
-                    let _ = tx.send(Err(std::io::Error::other(e.to_string()))).await;
+                    if let Some(sender) = tx.take() {
+                        let _ = sender.send(Err(std::io::Error::other(e.to_string()))).await;
+                    }
                     return;
                 }
             }
         }
 
         if let Some(mut usage) = round_usage {
+            if provider.exposes_generation_cost()
+                && generation_id.as_deref().is_some_and(|id| !id.is_empty())
+            {
+                tx.take();
+            }
             let cost = resolve_proxy_cost(
                 &http,
                 credentials.as_ref(),
@@ -1239,10 +1495,12 @@ pub async fn proxy_completion_stream(
             } else {
                 hold.release().await;
             }
+            tx.take();
             #[cfg(feature = "capture")]
             tap.finish(Some(&usage), Some(cost));
         } else {
             hold.release().await;
+            tx.take();
             #[cfg(feature = "capture")]
             tap.finish(None, None);
         }
@@ -1252,12 +1510,13 @@ pub async fn proxy_completion_stream(
 }
 
 async fn load_proxy(state: &GatewayState, model: &str) -> GatewayResult<ProxyTarget> {
-    let model = model.to_string();
-    let master = state.config.master_key_exposed().to_string();
-    state
-        .db
-        .run_blocking(move |db| proxy_provider::load_proxy_target(db, &master, &model))
-        .await
+    proxy_provider::load_proxy_target_cached(
+        &state.proxy_cache,
+        &state.db,
+        state.config.master_key_exposed(),
+        model,
+    )
+    .await
 }
 
 fn reject_proxy_embedding(target: &ProxyTarget) -> GatewayResult<()> {
@@ -1274,12 +1533,12 @@ fn proxy_recorded_cost(usage: &proto::Usage) -> f64 {
     usage.cost_usd.unwrap_or(0.0)
 }
 
-async fn post_proxy_json(
+async fn post_proxy_json_bytes(
     state: &GatewayState,
     target: &ProxyTarget,
     path: &str,
-    body: &Value,
-) -> GatewayResult<Value> {
+    body: bytes::Bytes,
+) -> GatewayResult<bytes::Bytes> {
     let url = proxy_provider::join_proxy_url(&target.base_url, path);
     let bearer = proxy_provider::authorization_value(target);
     let mut headers = Vec::new();
@@ -1288,7 +1547,7 @@ async fn post_proxy_json(
     }
     state
         .proxy_http
-        .post_json_with_headers(&url, body, &headers, None)
+        .post_json_bytes_raw_with_headers(&url, body, &headers, None)
         .await
         .map_err(|error| GatewayError::upstream(error.to_string()))
 }
@@ -1301,6 +1560,20 @@ async fn post_proxy_stream(
 ) -> GatewayResult<
     impl futures_util::Stream<Item = Result<bytes::Bytes, crate::http::Error>> + Send + 'static,
 > {
+    let body_bytes = bytes::Bytes::from(
+        serde_json::to_vec(body).map_err(|err| GatewayError::bad_request(err.to_string()))?,
+    );
+    post_proxy_stream_bytes(state, target, path, body_bytes).await
+}
+
+async fn post_proxy_stream_bytes(
+    state: &GatewayState,
+    target: &ProxyTarget,
+    path: &str,
+    body: bytes::Bytes,
+) -> GatewayResult<
+    impl futures_util::Stream<Item = Result<bytes::Bytes, crate::http::Error>> + Send + 'static,
+> {
     let url = proxy_provider::join_proxy_url(&target.base_url, path);
     let bearer = proxy_provider::authorization_value(target);
     let mut headers = Vec::new();
@@ -1309,21 +1582,120 @@ async fn post_proxy_stream(
     }
     state
         .proxy_http
-        .post_json_stream_with_headers(&url, body, &headers, None)
+        .post_json_bytes_stream_with_headers(&url, body, &headers, None)
         .await
         .map_err(|error| GatewayError::upstream(error.to_string()))
 }
 
-async fn forward_proxy_response(
-    state: &GatewayState,
+#[derive(Serialize)]
+struct PatchedChatCompletionRef<'a> {
+    model: &'a str,
+    messages: &'a [ChatMessage],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<&'a [ChatTool]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_choice: Option<&'a ToolChoice>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parallel_tool_calls: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temperature: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_p: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    n: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_completion_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    presence_penalty: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    frequency_penalty: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stop: Option<&'a StopSequence>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_format: Option<&'a ResponseFormat>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    logprobs: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_logprobs: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    seed: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    store: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    service_tier: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream_options: Option<&'a StreamOptions>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<Cow<'a, str>>,
+    #[serde(flatten)]
+    extra: &'a HashMap<String, Value>,
+}
+
+fn encode_patched_proxy_completion(
+    completion: &ChatCompletionRequest,
+    target: &ProxyTarget,
     auth: &AuthContext,
-    body: GatewayResponsesBody,
+) -> GatewayResult<bytes::Bytes> {
+    let patched = PatchedChatCompletionRef {
+        model: &target.wire_model,
+        messages: &completion.messages,
+        tools: completion.tools.as_deref(),
+        tool_choice: completion.tool_choice.as_ref(),
+        parallel_tool_calls: completion.parallel_tool_calls,
+        temperature: completion.temperature,
+        top_p: completion.top_p,
+        n: completion.n,
+        max_completion_tokens: completion.max_completion_tokens,
+        presence_penalty: completion.presence_penalty,
+        frequency_penalty: completion.frequency_penalty,
+        stop: completion.stop.as_ref(),
+        response_format: completion.response_format.as_ref(),
+        logprobs: completion.logprobs,
+        top_logprobs: completion.top_logprobs,
+        seed: completion.seed,
+        store: completion.store,
+        service_tier: completion.service_tier.as_deref(),
+        stream: completion.stream,
+        stream_options: completion.stream_options.as_ref(),
+        reasoning_effort: proxy_provider::resolved_chat_reasoning_effort(
+            completion.reasoning_effort.as_deref(),
+            auth,
+        ),
+        extra: &completion.extra,
+    };
+    serde_json::to_vec(&patched)
+        .map(bytes::Bytes::from)
+        .map_err(|err| GatewayError::bad_request(err.to_string()))
+}
+
+struct ProxyForward<'a, B> {
+    state: &'a GatewayState,
+    auth: &'a AuthContext,
+    body: B,
     target: ProxyTarget,
     request_id: String,
     user_id: String,
-    mut hold: BudgetGuard,
-    #[cfg(feature = "capture")] mut tap: CaptureTap,
-) -> GatewayResult<(Value, String)> {
+    hold: BudgetGuard,
+    #[cfg(feature = "capture")]
+    tap: CaptureTap,
+}
+
+async fn forward_proxy_response(
+    fwd: ProxyForward<'_, GatewayResponsesBody>,
+) -> GatewayResult<(bytes::Bytes, String)> {
+    let ProxyForward {
+        state,
+        auth,
+        body,
+        target,
+        request_id,
+        user_id,
+        mut hold,
+        #[cfg(feature = "capture")]
+        mut tap,
+    } = fwd;
     if let Err(err) = reject_proxy_embedding(&target) {
         #[cfg(feature = "capture")]
         tap.finish_err(err.to_string());
@@ -1333,8 +1705,11 @@ async fn forward_proxy_response(
     proxy_provider::prepare_responses_body(&mut upstream, &target, auth);
     #[cfg(feature = "capture")]
     tap.set_request(&upstream);
-    let val = match post_proxy_json(state, &target, "/v1/responses", &upstream).await {
-        Ok(val) => val,
+    let upstream_bytes = bytes::Bytes::from(
+        serde_json::to_vec(&upstream).map_err(|err| GatewayError::bad_request(err.to_string()))?,
+    );
+    let bytes = match post_proxy_json_bytes(state, &target, "/v1/responses", upstream_bytes).await {
+        Ok(bytes) => bytes,
         Err(err) => {
             hold.release().await;
             #[cfg(feature = "capture")]
@@ -1343,12 +1718,13 @@ async fn forward_proxy_response(
         }
     };
     #[cfg(feature = "capture")]
-    {
+    if tap.is_active() {
         tap.set_model_resolved(target.raw.clone());
-        tap.set_response(&val);
+        if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+            tap.set_response(&val);
+        }
     }
-    if let Some(usage) = val.get("usage") {
-        let proto_usage = usage_from_responses_json(usage);
+    if let Some((proto_usage, _)) = usage_from_responses_bytes(&bytes) {
         let cost = proxy_recorded_cost(&proto_usage);
         if let Err(error) = record_usage_async(
             &state.db,
@@ -1372,44 +1748,53 @@ async fn forward_proxy_response(
         #[cfg(feature = "capture")]
         tap.finish(None, None);
     }
-    Ok((val, request_id))
+    Ok((bytes, request_id))
 }
 
 async fn forward_proxy_completion(
-    state: &GatewayState,
-    auth: &AuthContext,
-    body: GatewayCompletionBody,
-    target: ProxyTarget,
-    request_id: String,
-    user_id: String,
-    mut hold: BudgetGuard,
-    #[cfg(feature = "capture")] mut tap: CaptureTap,
-) -> GatewayResult<(Value, String)> {
+    fwd: ProxyForward<'_, GatewayCompletionBody>,
+) -> GatewayResult<(bytes::Bytes, String)> {
+    let ProxyForward {
+        state,
+        auth,
+        body,
+        target,
+        request_id,
+        user_id,
+        mut hold,
+        #[cfg(feature = "capture")]
+        mut tap,
+    } = fwd;
     if let Err(err) = reject_proxy_embedding(&target) {
         #[cfg(feature = "capture")]
         tap.finish_err(err.to_string());
         return Err(err);
     }
-    let mut upstream = serde_json::to_value(&body.completion)
-        .map_err(|err| GatewayError::bad_request(err.to_string()))?;
-    proxy_provider::prepare_chat_body(&mut upstream, &target, auth);
+    let upstream_bytes = encode_patched_proxy_completion(&body.completion, &target, auth)?;
     #[cfg(feature = "capture")]
-    tap.set_request(&upstream);
-    let val = match post_proxy_json(state, &target, "/v1/chat/completions", &upstream).await {
-        Ok(val) => val,
-        Err(err) => {
-            hold.release().await;
-            #[cfg(feature = "capture")]
-            tap.finish_err(err.to_string());
-            return Err(err);
-        }
-    };
-    #[cfg(feature = "capture")]
+    if tap.is_active()
+        && let Ok(val) = serde_json::from_slice::<Value>(&upstream_bytes)
     {
-        tap.set_model_resolved(target.raw.clone());
-        tap.set_response(&val);
+        tap.set_request(&val);
     }
-    if let Some(extracted) = usage_from_chat_response(&val) {
+    let bytes =
+        match post_proxy_json_bytes(state, &target, "/v1/chat/completions", upstream_bytes).await {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                hold.release().await;
+                #[cfg(feature = "capture")]
+                tap.finish_err(err.to_string());
+                return Err(err);
+            }
+        };
+    #[cfg(feature = "capture")]
+    if tap.is_active() {
+        tap.set_model_resolved(target.raw.clone());
+        if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+            tap.set_response(&val);
+        }
+    }
+    if let Some(extracted) = usage_from_chat_response_bytes(&bytes) {
         let cost = proxy_recorded_cost(&extracted.usage);
         if let Err(error) = record_usage_async(
             &state.db,
@@ -1433,26 +1818,30 @@ async fn forward_proxy_completion(
         #[cfg(feature = "capture")]
         tap.finish(None, None);
     }
-    Ok((val, request_id))
+    Ok((bytes, request_id))
 }
 
 async fn forward_proxy_response_stream(
-    state: &GatewayState,
-    auth: AuthContext,
-    body: GatewayResponsesBody,
-    target: ProxyTarget,
-    request_id: String,
-    user_id: String,
-    hold: BudgetGuard,
-    #[cfg(feature = "capture")] mut tap: CaptureTap,
+    fwd: ProxyForward<'_, GatewayResponsesBody>,
 ) -> GatewayResult<ReceiverStream<Result<bytes::Bytes, std::io::Error>>> {
+    let ProxyForward {
+        state,
+        auth,
+        body,
+        target,
+        request_id,
+        user_id,
+        hold,
+        #[cfg(feature = "capture")]
+        mut tap,
+    } = fwd;
     if let Err(err) = reject_proxy_embedding(&target) {
         #[cfg(feature = "capture")]
         tap.finish_err(err.to_string());
         return Err(err);
     }
     let mut upstream = responses_body_value(body);
-    proxy_provider::prepare_responses_body(&mut upstream, &target, &auth);
+    proxy_provider::prepare_responses_body(&mut upstream, &target, auth);
     #[cfg(feature = "capture")]
     tap.set_request(&upstream);
     let byte_stream = match post_proxy_stream(state, &target, "/v1/responses", &upstream).await {
@@ -1464,42 +1853,49 @@ async fn forward_proxy_response_stream(
             return Err(err);
         }
     };
-    Ok(spawn_proxy_sse(
-        state.db.clone(),
+    Ok(spawn_proxy_sse(ProxySseSpawn {
+        db: state.db.clone(),
         byte_stream,
-        auth.key_id.clone(),
+        key_id: auth.key_id.clone(),
         user_id,
-        target.raw,
+        model_raw: target.raw,
         request_id,
-        true,
+        responses: true,
         hold,
         #[cfg(feature = "capture")]
         tap,
-    ))
+    }))
 }
 
 async fn forward_proxy_completion_stream(
-    state: &GatewayState,
-    auth: &AuthContext,
-    body: GatewayCompletionBody,
-    target: ProxyTarget,
-    request_id: String,
-    user_id: String,
-    hold: BudgetGuard,
-    #[cfg(feature = "capture")] mut tap: CaptureTap,
+    fwd: ProxyForward<'_, GatewayCompletionBody>,
 ) -> GatewayResult<ReceiverStream<Result<bytes::Bytes, std::io::Error>>> {
+    let ProxyForward {
+        state,
+        auth,
+        body,
+        target,
+        request_id,
+        user_id,
+        hold,
+        #[cfg(feature = "capture")]
+        mut tap,
+    } = fwd;
     if let Err(err) = reject_proxy_embedding(&target) {
         #[cfg(feature = "capture")]
         tap.finish_err(err.to_string());
         return Err(err);
     }
-    let mut upstream = serde_json::to_value(&body.completion)
-        .map_err(|err| GatewayError::bad_request(err.to_string()))?;
-    proxy_provider::prepare_chat_body(&mut upstream, &target, auth);
+    let upstream_bytes = encode_patched_proxy_completion(&body.completion, &target, auth)?;
     #[cfg(feature = "capture")]
-    tap.set_request(&upstream);
+    if tap.is_active()
+        && let Ok(val) = serde_json::from_slice::<Value>(&upstream_bytes)
+    {
+        tap.set_request(&val);
+    }
     let byte_stream =
-        match post_proxy_stream(state, &target, "/v1/chat/completions", &upstream).await {
+        match post_proxy_stream_bytes(state, &target, "/v1/chat/completions", upstream_bytes).await
+        {
             Ok(stream) => stream,
             Err(err) => {
                 hold.release().await;
@@ -1508,63 +1904,86 @@ async fn forward_proxy_completion_stream(
                 return Err(err);
             }
         };
-    Ok(spawn_proxy_sse(
-        state.db.clone(),
+    Ok(spawn_proxy_sse(ProxySseSpawn {
+        db: state.db.clone(),
         byte_stream,
-        auth.key_id.clone(),
+        key_id: auth.key_id.clone(),
         user_id,
-        target.raw,
+        model_raw: target.raw,
         request_id,
-        false,
+        responses: false,
         hold,
         #[cfg(feature = "capture")]
         tap,
-    ))
+    }))
 }
 
-fn spawn_proxy_sse(
+struct ProxySseSpawn<S> {
     db: Database,
-    byte_stream: impl futures_util::Stream<Item = Result<bytes::Bytes, crate::http::Error>>
-    + Send
-    + 'static,
+    byte_stream: S,
     key_id: Option<String>,
     user_id: String,
     model_raw: String,
     request_id: String,
     responses: bool,
     hold: BudgetGuard,
-    #[cfg(feature = "capture")] mut tap: CaptureTap,
-) -> ReceiverStream<Result<bytes::Bytes, std::io::Error>> {
+    #[cfg(feature = "capture")]
+    tap: CaptureTap,
+}
+
+fn spawn_proxy_sse<S>(
+    spawn: ProxySseSpawn<S>,
+) -> ReceiverStream<Result<bytes::Bytes, std::io::Error>>
+where
+    S: futures_util::Stream<Item = Result<bytes::Bytes, crate::http::Error>> + Send + 'static,
+{
+    let ProxySseSpawn {
+        db,
+        byte_stream,
+        key_id,
+        user_id,
+        model_raw,
+        request_id,
+        responses,
+        hold,
+        #[cfg(feature = "capture")]
+        mut tap,
+    } = spawn;
     let (tx, rx) = mpsc::channel(GATEWAY_STREAM_BUFFER);
     tokio::spawn(async move {
         let mut hold = hold;
         let mut stream = std::pin::pin!(byte_stream);
-        let mut parser = SseParser::new();
+        let mut scanner = SseUsageFastScanner::default();
         let mut round_usage: Option<proto::Usage> = None;
+        #[cfg(feature = "capture")]
+        let capture_active = tap.is_active();
+        #[cfg(not(feature = "capture"))]
+        let capture_active = false;
+        let fast_skip = !capture_active;
         #[cfg(feature = "capture")]
         tap.set_model_resolved(model_raw.clone());
         while let Some(chunk) = stream.next().await {
             match chunk {
                 Ok(bytes) => {
-                    let text = String::from_utf8_lossy(&bytes);
-                    if let Ok(events) = parser.push_str(&text) {
-                        for event in events {
-                            let data = event.data.trim();
-                            #[cfg(feature = "capture")]
-                            tap.push_sse(data);
-                            if data.is_empty() || data == "[DONE]" {
-                                continue;
-                            }
-                            let extracted = if responses {
-                                extract_openai_responses_usage(data)
-                            } else {
-                                extract_openai_chat_usage(data)
-                            };
-                            if let Some(extracted) = extracted {
-                                round_usage = Some(extracted.usage);
-                            }
+                    scanner.push_chunk(&bytes, fast_skip, |event| {
+                        let data = event.data.trim();
+                        #[cfg(feature = "capture")]
+                        tap.push_sse(data);
+                        if data.is_empty() || data == "[DONE]" {
+                            return Ok::<_, std::convert::Infallible>(
+                                std::ops::ControlFlow::Continue(()),
+                            );
                         }
-                    }
+                        let extracted = if responses {
+                            extract_openai_responses_usage(data)
+                        } else {
+                            extract_openai_chat_usage(data)
+                        };
+                        if let Some(extracted) = extracted {
+                            round_usage = Some(extracted.usage);
+                        }
+                        Ok(std::ops::ControlFlow::Continue(()))
+                    });
                     if tx.send(Ok(bytes)).await.is_err() {
                         hold.release().await;
                         #[cfg(feature = "capture")]
@@ -1599,10 +2018,12 @@ fn spawn_proxy_sse(
             } else {
                 hold.release().await;
             }
+            drop(tx);
             #[cfg(feature = "capture")]
             tap.finish(Some(&usage), Some(cost));
         } else {
             hold.release().await;
+            drop(tx);
             #[cfg(feature = "capture")]
             tap.finish(None, None);
         }
@@ -1662,5 +2083,72 @@ mod tests {
         let denied = preflight(&db, &auth, "user-1", "openai:gpt-4o", "req-a", 0.0, false);
         assert!(denied.unwrap_err().to_string().contains("not allowed"));
         preflight(&db, &auth, "user-1", "openai:gpt-4o", "req-b", 0.0, true).unwrap();
+    }
+
+    #[tokio::test]
+    async fn preflight_async_rejects_disallowed_model_and_missing_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path().join("async_route.db")).unwrap();
+        let auth = auth_with_models(&["anthropic:*"]);
+        let bad_prefix = preflight_async(&db, &auth, "missing", "gpt-4o", "req-1", 0.0, false)
+            .await
+            .err()
+            .expect("missing provider prefix should fail");
+        assert!(bad_prefix.to_string().contains("provider:model"));
+        let denied = preflight_async(&db, &auth, "missing", "openai:gpt-4o", "req-2", 0.0, false)
+            .await
+            .err()
+            .expect("disallowed model should fail");
+        assert!(denied.to_string().contains("not allowed"));
+    }
+
+    #[test]
+    fn fast_usage_scanner_handles_split_usage_and_delimiters() {
+        let mut scanner = SseUsageFastScanner::default();
+        let mut usage = None;
+        let chunks: &[&[u8]] = &[
+            b"data: {\"id\":\"c1\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n",
+            b"\ndata: {\"id\":\"c2\",\"choices\":[{\"delta\":{\"content\":\"!\"}}]}\n\n",
+            b"data: {\"id\":\"c3\",\"choices\":[],\"us",
+            b"age\":{\"prompt_tokens\":11,\"completion_tokens\":5,\"total_tokens\":16}}\n\n",
+            b"data: [DONE]\n\n",
+        ];
+        for chunk in chunks {
+            scanner.push_chunk(chunk, true, |event| {
+                let data = event.data.trim();
+                if let Some(extracted) = extract_openai_chat_usage(data) {
+                    usage = Some(extracted.usage);
+                }
+                Ok::<_, std::convert::Infallible>(std::ops::ControlFlow::Continue(()))
+            });
+        }
+        let u = usage.expect("usage extracted across split");
+        assert_eq!(u.prompt_tokens, 11);
+        assert_eq!(u.completion_tokens, 5);
+    }
+
+    #[test]
+    fn patched_proxy_completion_bytes_matches_prepare_chat_body() {
+        let mut req = ChatCompletionRequest::new(
+            "homelab:llama3".into(),
+            vec![ChatMessage::text("user", "hi")],
+            None,
+        );
+        req.reasoning_effort = Some("xhigh".into());
+        req.extra.insert("top_k".into(), json!(40));
+        let target = ProxyTarget {
+            raw: "homelab:llama3".into(),
+            wire_model: "llama3".into(),
+            embedding: false,
+            base_url: "http://127.0.0.1:8080".into(),
+            api_key: None,
+        };
+        let auth = auth_with_models(&["homelab:*"]);
+        let direct = encode_patched_proxy_completion(&req, &target, &auth).unwrap();
+        let direct_val: Value = serde_json::from_slice(&direct).unwrap();
+
+        let mut dom = serde_json::to_value(&req).unwrap();
+        proxy_provider::prepare_chat_body(&mut dom, &target, &auth);
+        assert_eq!(direct_val, dom);
     }
 }

@@ -5,21 +5,28 @@
 //!
 //! Requires `OPENAI_API_KEY`.
 
-mod support;
+#[path = "support/api_key.rs"]
+mod api_key;
+#[path = "support/base_url.rs"]
+mod base_url_support;
+#[path = "support/model.rs"]
+mod model_support;
+#[path = "support/usage.rs"]
+mod usage_support;
 
 #[path = "support/context_tools.rs"]
 mod context_tools;
 
 use context_tools::register_context_optimization_tools;
 use superglue::tools::ToolMode;
-use support::usage_line;
+use usage_support::usage_line;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = superglue::Client::builder()
-        .api_key(support::require_api_key())
-        .model(support::model())
-        .base_url(support::base_url())
+        .api_key(api_key::require_api_key())
+        .model(model_support::model())
+        .base_url(base_url_support::base_url())
         .system_prompt(
             "You are a helpful assistant. Call request_tools first, then use the code \
              tool to invoke matched tools from async JavaScript. Use `await tools.<name>(args)` \

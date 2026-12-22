@@ -1,12 +1,18 @@
 //! Example 22: Process events via [`StatusEmitter`].
 
-mod support;
+#[path = "support/api_key.rs"]
+mod api_key;
+#[path = "support/base_url.rs"]
+mod base_url_support;
+#[path = "support/model.rs"]
+mod model_support;
 
 use std::sync::Arc;
 
+use api_key::require_api_key;
 use async_trait::async_trait;
+use model_support::model;
 use superglue::events::{ProcessEvent, StatusEmitter, StatusSubscriber};
-use support::{model, require_api_key};
 
 struct PrintSubscriber;
 
@@ -45,7 +51,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = superglue::Client::builder()
         .api_key(require_api_key())
         .model(model())
-        .base_url(support::base_url())
+        .base_url(base_url_support::base_url())
         .max_tool_rounds(16)
         .status_emitter(emitter)
         .build()?;

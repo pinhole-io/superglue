@@ -1,6 +1,7 @@
 //! Dynamic tool routing — GlueLLM-compatible `request_tools` meta-tool.
 
 use std::collections::HashSet;
+use std::sync::LazyLock;
 
 use serde_json::json;
 
@@ -63,12 +64,19 @@ pub struct ActiveToolSet {
     /// Tools the `code` runtime may invoke (matched dynamic + static).
     callable_specs: Vec<ToolSpec>,
     llm_chat_tools: Vec<ChatTool>,
+    llm_chat_tools_raw: Option<Box<serde_json::value::RawValue>>,
     router_spec: Option<ToolSpec>,
     pub routed: bool,
+    pub(crate) registry_revision: Option<u64>,
 }
 
-fn build_llm_chat_tools(specs: &[ToolSpec]) -> Vec<ChatTool> {
-    specs.iter().map(|s| ChatTool::from(s.clone())).collect()
+fn build_llm_chat_tools_pair(
+    specs: &[ToolSpec],
+) -> (Vec<ChatTool>, Option<Box<serde_json::value::RawValue>>) {
+    let tools: Vec<ChatTool> = specs.iter().map(|s| ChatTool::from(s.clone())).collect();
+    let raw = (!tools.is_empty())
+        .then(|| serde_json::value::to_raw_value(&tools).expect("ChatTool slice serializes"));
+    (tools, raw)
 }
 
 impl ActiveToolSet {
@@ -76,15 +84,18 @@ impl ActiveToolSet {
     #[must_use]
     pub fn new(all_specs: Vec<ToolSpec>, mode: ToolMode) -> Self {
         if !mode.uses_router() || all_specs.is_empty() {
+            let (llm_chat_tools, llm_chat_tools_raw) = build_llm_chat_tools_pair(&all_specs);
             return Self {
                 mode,
                 static_specs: Vec::new(),
                 dynamic_specs: Vec::new(),
-                active_specs: all_specs.clone(),
+                active_specs: all_specs,
                 callable_specs: Vec::new(),
-                llm_chat_tools: build_llm_chat_tools(&all_specs),
+                llm_chat_tools,
+                llm_chat_tools_raw,
                 router_spec: None,
                 routed: false,
+                registry_revision: None,
             };
         }
 
@@ -103,26 +114,32 @@ impl ActiveToolSet {
             if mode == ToolMode::Code {
                 let mut active_specs = vec![build_code_tool_spec()];
                 active_specs.extend(static_specs.clone());
+                let (llm_chat_tools, llm_chat_tools_raw) = build_llm_chat_tools_pair(&active_specs);
                 return Self {
                     mode,
                     static_specs: static_specs.clone(),
                     dynamic_specs,
-                    active_specs: active_specs.clone(),
+                    active_specs,
                     callable_specs: static_specs,
-                    llm_chat_tools: build_llm_chat_tools(&active_specs),
+                    llm_chat_tools,
+                    llm_chat_tools_raw,
                     router_spec: None,
                     routed: true,
+                    registry_revision: None,
                 };
             }
+            let (llm_chat_tools, llm_chat_tools_raw) = build_llm_chat_tools_pair(&static_specs);
             return Self {
                 mode,
                 static_specs: static_specs.clone(),
                 dynamic_specs,
-                active_specs: static_specs.clone(),
+                active_specs: static_specs,
                 callable_specs: Vec::new(),
-                llm_chat_tools: build_llm_chat_tools(&static_specs),
+                llm_chat_tools,
+                llm_chat_tools_raw,
                 router_spec: None,
                 routed: true,
+                registry_revision: None,
             };
         }
 
@@ -135,16 +152,19 @@ impl ActiveToolSet {
             active_specs.push(router.clone());
         }
         active_specs.extend(static_specs.clone());
+        let (llm_chat_tools, llm_chat_tools_raw) = build_llm_chat_tools_pair(&active_specs);
 
         Self {
             mode,
             static_specs,
             dynamic_specs,
-            active_specs: active_specs.clone(),
+            active_specs,
             callable_specs: Vec::new(),
-            llm_chat_tools: build_llm_chat_tools(&active_specs),
+            llm_chat_tools,
+            llm_chat_tools_raw,
             router_spec,
             routed: false,
+            registry_revision: None,
         }
     }
 
@@ -167,6 +187,12 @@ impl ActiveToolSet {
         }
     }
 
+    /// Pre-serialized OpenAI `tools[]` JSON for the active set.
+    #[must_use]
+    pub fn chat_tools_raw_for_llm(&self) -> Option<&serde_json::value::RawValue> {
+        self.llm_chat_tools_raw.as_deref()
+    }
+
     pub fn apply_route(&mut self, matched: Vec<ToolSpec>) {
         if self.mode == ToolMode::Code {
             self.apply_code_route(matched);
@@ -174,7 +200,8 @@ impl ActiveToolSet {
         }
         self.active_specs = matched;
         self.active_specs.extend(self.static_specs.clone());
-        self.llm_chat_tools = build_llm_chat_tools(&self.active_specs);
+        (self.llm_chat_tools, self.llm_chat_tools_raw) =
+            build_llm_chat_tools_pair(&self.active_specs);
         self.router_spec = None;
         self.routed = true;
     }
@@ -204,7 +231,8 @@ impl ActiveToolSet {
         let mut active_specs = vec![build_code_tool_spec()];
         active_specs.extend(self.static_specs.clone());
         self.active_specs = active_specs;
-        self.llm_chat_tools = build_llm_chat_tools(&self.active_specs);
+        (self.llm_chat_tools, self.llm_chat_tools_raw) =
+            build_llm_chat_tools_pair(&self.active_specs);
         self.router_spec = None;
         self.routed = true;
     }
@@ -254,7 +282,8 @@ impl ActiveToolSet {
         }
         active_specs.extend(self.static_specs.clone());
         self.active_specs = active_specs;
-        self.llm_chat_tools = build_llm_chat_tools(&self.active_specs);
+        (self.llm_chat_tools, self.llm_chat_tools_raw) =
+            build_llm_chat_tools_pair(&self.active_specs);
         self.routed = true;
     }
 
@@ -281,7 +310,8 @@ impl ActiveToolSet {
         }
         active_specs.extend(self.static_specs.clone());
         self.active_specs = active_specs;
-        self.llm_chat_tools = build_llm_chat_tools(&self.active_specs);
+        (self.llm_chat_tools, self.llm_chat_tools_raw) =
+            build_llm_chat_tools_pair(&self.active_specs);
         self.routed = true;
     }
 
@@ -318,33 +348,35 @@ impl ActiveToolSet {
     }
 }
 
+static CODE_TOOL_SPEC: LazyLock<ToolSpec> = LazyLock::new(|| ToolSpec {
+    name: CODE_TOOL_NAME.to_string(),
+    description: Some(
+        "Run async JavaScript that calls the routed tools. Use `await tools.<name>(args)` \
+         (or `await tools.call(name, args)`). Each tool call returns a Promise — use \
+         `await` for sequential calls and `await Promise.all([...])` for parallel calls. \
+         Example: const w = await tools.get_weather({city:\"Paris\"}); return {temp_f: w.temp_f}; \
+         Use `console.log(...)` for brief diagnostics if needed. Return the reduced JSON \
+         the user needs — do not dump raw tool payloads unless required. `code` and \
+         `request_tools` cannot be called from the script."
+            .into(),
+    ),
+    parameters_schema: json!({
+        "type": "object",
+        "properties": {
+            "source": {
+                "type": "string",
+                "description": "Async JavaScript body. Call `await tools.<name>({...})` (or `await Promise.all([...])`) and `return` a JSON value."
+            }
+        },
+        "required": ["source"]
+    }),
+    static_tool: true,
+});
+
 /// Build the `code` tool schema shown after routing in [`ToolMode::Code`].
 #[must_use]
 pub fn build_code_tool_spec() -> ToolSpec {
-    ToolSpec {
-        name: CODE_TOOL_NAME.to_string(),
-        description: Some(
-            "Run async JavaScript that calls the routed tools. Use `await tools.<name>(args)` \
-             (or `await tools.call(name, args)`). Each tool call returns a Promise — use \
-             `await` for sequential calls and `await Promise.all([...])` for parallel calls. \
-             Example: const w = await tools.get_weather({city:\"Paris\"}); return {temp_f: w.temp_f}; \
-             Use `console.log(...)` for brief diagnostics if needed. Return the reduced JSON \
-             the user needs — do not dump raw tool payloads unless required. `code` and \
-             `request_tools` cannot be called from the script."
-                .into(),
-        ),
-        parameters_schema: json!({
-            "type": "object",
-            "properties": {
-                "source": {
-                    "type": "string",
-                    "description": "Async JavaScript body. Call `await tools.<name>({...})` (or `await Promise.all([...])`) and `return` a JSON value."
-                }
-            },
-            "required": ["source"]
-        }),
-        static_tool: true,
-    }
+    CODE_TOOL_SPEC.clone()
 }
 
 /// Catalog of matched tools + argument schemas returned by `request_tools` in code mode.
@@ -472,7 +504,7 @@ mod tests {
 
     #[test]
     fn build_router_spec_lists_dynamic_tools() {
-        let specs = vec![
+        let specs = [
             ToolSpec {
                 name: "get_weather".into(),
                 description: Some("Weather".into()),

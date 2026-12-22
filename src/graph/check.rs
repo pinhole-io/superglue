@@ -58,14 +58,21 @@ pub(crate) fn compile(
     check_static_writes(&nodes)?;
 
     let mut incoming = HashSet::new();
-    for node in &nodes {
+    let mut sources = vec![Vec::new(); nodes.len()];
+    for (place, node) in nodes.iter().enumerate() {
         for route in &node.routes {
             for target in route.targets() {
                 incoming.insert(target.clone());
+                if let Some(&target_place) = index.get(target) {
+                    sources[target_place].push(place);
+                }
             }
         }
         for target in &node.otherwise {
             incoming.insert(target.clone());
+            if let Some(&target_place) = index.get(target) {
+                sources[target_place].push(place);
+            }
         }
     }
 
@@ -76,6 +83,7 @@ pub(crate) fn compile(
         nodes,
         index,
         incoming,
+        sources,
     })
 }
 
@@ -472,11 +480,11 @@ fn step_from_spec(step: StepSpec, depth: u32) -> Result<Step, GraphError> {
         StepSpec::Tool { name, args } => Step::Tool { name, args },
         StepSpec::Map { template } => Step::Map { template },
         StepSpec::Subgraph { graph } => Step::Subgraph {
-            graph: from_spec_at(graph, depth.saturating_add(1))?,
+            graph: std::sync::Arc::new(from_spec_at(graph, depth.saturating_add(1))?),
         },
         StepSpec::Fanout { items, graph } => Step::Fanout {
             items,
-            graph: from_spec_at(graph, depth.saturating_add(1))?,
+            graph: std::sync::Arc::new(from_spec_at(graph, depth.saturating_add(1))?),
         },
     })
 }

@@ -45,6 +45,15 @@ pub struct ProviderRequest {
     pub bare_model: String,
 }
 
+#[doc(hidden)]
+#[derive(Debug, Clone)]
+pub struct ProviderRequestBytes {
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: bytes::Bytes,
+    pub rate_limit_key: RateLimitKey,
+}
+
 /// Context for building a provider request.
 pub struct ProviderRequestContext<'a> {
     pub model_ref: &'a ModelRef,
@@ -52,6 +61,7 @@ pub struct ProviderRequestContext<'a> {
     pub messages: &'a [ChatMessage],
     pub tools: Option<&'a [ToolSpec]>,
     pub chat_tools: Option<&'a [crate::openai::ChatTool]>,
+    pub chat_tools_raw: Option<&'a serde_json::value::RawValue>,
     pub stream: bool,
     pub options: &'a crate::chat::ChatOptions,
 }
@@ -61,6 +71,34 @@ pub struct ProviderResponsesContext<'a> {
     pub model_ref: &'a ModelRef,
     pub credentials: &'a ProviderCredentials,
     pub body: &'a Value,
+    pub messages: &'a [ChatMessage],
+    pub tools: Option<&'a [ToolSpec]>,
+    pub stream: bool,
+    pub options: &'a crate::chat::ChatOptions,
+}
+
+#[doc(hidden)]
+pub struct ResponseRequestSpec<'a> {
+    pub input: &'a crate::responses::ResponseInput,
+    pub instructions: Option<&'a str>,
+    pub tools: Option<&'a [crate::responses::ResponseTool]>,
+    pub previous_response_id: Option<&'a str>,
+    pub tool_choice: Option<&'a crate::openai::ToolChoice>,
+    pub reasoning: Option<&'a crate::responses::ResponseReasoning>,
+    pub prompt_cache_key: Option<&'a str>,
+}
+
+#[doc(hidden)]
+pub enum ProviderResponsesBody<'a> {
+    Value(&'a Value),
+    Structured(ResponseRequestSpec<'a>),
+}
+
+#[doc(hidden)]
+pub struct ProviderResponsesBytesContext<'a> {
+    pub model_ref: &'a ModelRef,
+    pub credentials: &'a ProviderCredentials,
+    pub body: ProviderResponsesBody<'a>,
     pub messages: &'a [ChatMessage],
     pub tools: Option<&'a [ToolSpec]>,
     pub stream: bool,
@@ -82,8 +120,30 @@ pub trait LlmProvider: Send + Sync {
 
     fn build_chat_request(&self, ctx: &ProviderRequestContext<'_>) -> ProviderRequest;
 
+    fn build_chat_request_bytes(&self, ctx: &ProviderRequestContext<'_>) -> ProviderRequestBytes {
+        let req = self.build_chat_request(ctx);
+        let body = bytes::Bytes::from(
+            serde_json::to_vec(&req.body).expect("ProviderRequest body serializes"),
+        );
+        ProviderRequestBytes {
+            url: req.url,
+            headers: req.headers,
+            body,
+            rate_limit_key: req.rate_limit_key,
+        }
+    }
+
     fn parse_chat_response(&self, json: &Value)
     -> Result<NormalizedCompletion, ProviderParseError>;
+
+    /// Parse raw JSON response bytes directly without constructing an intermediate DOM.
+    fn parse_chat_response_bytes(
+        &self,
+        bytes: &[u8],
+    ) -> Result<NormalizedCompletion, ProviderParseError> {
+        let json: Value = serde_json::from_slice(bytes)?;
+        self.parse_chat_response(&json)
+    }
 
     fn supports_file_upload(&self) -> bool {
         false
@@ -101,6 +161,52 @@ pub trait LlmProvider: Send + Sync {
 
     /// Build a provider HTTP request for one Responses API round.
     fn build_responses_request(&self, ctx: &ProviderResponsesContext<'_>) -> ProviderRequest;
+
+    /// Build pre-serialized HTTP request bytes for one Responses API round.
+    #[doc(hidden)]
+    fn build_responses_request_bytes(
+        &self,
+        ctx: &ProviderResponsesBytesContext<'_>,
+    ) -> ProviderRequestBytes {
+        let body_val;
+        let body_ref = match &ctx.body {
+            ProviderResponsesBody::Value(v) => v,
+            ProviderResponsesBody::Structured(spec) => {
+                body_val = serde_json::json!({
+                    "instructions": spec.instructions,
+                });
+                &body_val
+            }
+        };
+        let req = self.build_responses_request(&ProviderResponsesContext {
+            model_ref: ctx.model_ref,
+            credentials: ctx.credentials,
+            body: body_ref,
+            messages: ctx.messages,
+            tools: ctx.tools,
+            stream: ctx.stream,
+            options: ctx.options,
+        });
+        let mut shaped_body = req.body;
+        if let Some(obj) = shaped_body.as_object_mut() {
+            if !self.supports_previous_response_id() {
+                obj.remove("previous_response_id");
+                obj.remove("store");
+            }
+            if !self.supports_prompt_cache_key() {
+                obj.remove("prompt_cache_key");
+            }
+        }
+        let body = bytes::Bytes::from(
+            serde_json::to_vec(&shaped_body).expect("ProviderRequest body serializes"),
+        );
+        ProviderRequestBytes {
+            url: req.url,
+            headers: req.headers,
+            body,
+            rate_limit_key: req.rate_limit_key,
+        }
+    }
 
     /// Parse a provider HTTP JSON body into OpenAI Responses-shaped output.
     fn parse_responses_response(
@@ -213,6 +319,7 @@ mod tests {
             messages: &messages,
             tools: None,
             chat_tools: None,
+            chat_tools_raw: None,
             stream: true,
             options: &options,
         });

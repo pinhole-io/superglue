@@ -49,7 +49,11 @@ use super::{Error, HttpClient};
 // Configuration
 // ---------------------------------------------------------------------------
 
+/// Optional progress callback for [`download_throttled`].
+pub type DownloadProgressFn = dyn Fn(u64, Option<u64>) + Send;
+
 /// Configuration for [`download_throttled`].
+#[derive(Default)]
 pub struct DownloadConfig {
     /// Maximum byte throughput in bytes per second.
     ///
@@ -61,16 +65,7 @@ pub struct DownloadConfig {
     ///
     /// Called after each chunk is written with `(bytes_written_so_far, content_length)`.
     /// `content_length` is `None` when the server does not send `Content-Length`.
-    pub on_progress: Option<Box<dyn Fn(u64, Option<u64>) + Send>>,
-}
-
-impl Default for DownloadConfig {
-    fn default() -> Self {
-        DownloadConfig {
-            max_bytes_per_sec: 0,
-            on_progress: None,
-        }
-    }
+    pub on_progress: Option<Box<DownloadProgressFn>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -83,7 +78,7 @@ fn make_byte_limiter(bytes_per_sec: u64) -> Arc<ByteLimiter> {
     // governor works in tokens-per-second; we use 1 token ≈ 1 KiB to keep
     // the quota within u32 limits (max ~4 TiB/s in theory).
     // The quota is rounded up to at least 1.
-    let kib_per_sec = ((bytes_per_sec + 1023) / 1024).max(1).min(u32::MAX as u64) as u32;
+    let kib_per_sec = bytes_per_sec.div_ceil(1024).max(1).min(u32::MAX as u64) as u32;
     let quota = Quota::per_second(NonZeroU32::new(kib_per_sec).expect("kib_per_sec > 0"));
     Arc::new(RateLimiter::direct(quota))
 }
@@ -108,10 +103,15 @@ pub async fn download_throttled(
     dest: &Path,
     config: DownloadConfig,
 ) -> Result<u64, Error> {
-    let limiter: Option<Arc<ByteLimiter>> = if config.max_bytes_per_sec > 0 {
-        Some(make_byte_limiter(config.max_bytes_per_sec))
+    let (limiter, burst_cap): (Option<Arc<ByteLimiter>>, u32) = if config.max_bytes_per_sec > 0 {
+        let burst_cap = config
+            .max_bytes_per_sec
+            .div_ceil(1024)
+            .max(1)
+            .min(u32::MAX as u64) as u32;
+        (Some(make_byte_limiter(config.max_bytes_per_sec)), burst_cap)
     } else {
-        None
+        (None, 0)
     };
 
     let mut stream = http.get_stream(url).await?;
@@ -133,21 +133,22 @@ pub async fn download_throttled(
 
         if let Some(lim) = &limiter {
             // Convert chunk bytes to KiB tokens (1 KiB per token, rounded up, min 1).
-            let kib_tokens = ((bytes.len() + 1023) / 1024).max(1);
+            let kib_tokens = bytes.len().div_ceil(1024).max(1);
             let mut remaining = kib_tokens;
             while remaining > 0 {
-                // Request at most 1 KiB at a time to stay within burst capacity.
-                let tokens = NonZeroU32::new(1).unwrap();
-                // until_n_ready is async; if the capacity is exceeded it returns
-                // an error immediately, so we fall back to single-token waits.
+                // Request up to the burst capacity in one call to avoid per-KiB timer wakes.
+                let ask = remaining.min(burst_cap as usize) as u32;
+                let tokens = NonZeroU32::new(ask).unwrap();
                 match lim.until_n_ready(tokens).await {
-                    Ok(()) => {}
+                    Ok(()) => {
+                        remaining -= ask as usize;
+                    }
                     Err(_insufficient) => {
-                        // Bucket capacity < requested tokens: just wait a tick.
+                        // Bucket capacity < requested tokens: fall back to a single-token wait.
                         lim.until_ready().await;
+                        remaining -= 1;
                     }
                 }
-                remaining -= 1;
             }
         }
 

@@ -13,7 +13,6 @@ pub struct BenchmarkRow {
     pub peak_tools: usize,
     pub cum_prompt_tokens: u32,
     pub cum_total_tokens: u32,
-    #[allow(dead_code)]
     pub history_bytes: usize,
     pub completed: bool,
     pub error: Option<String>,
@@ -54,7 +53,7 @@ fn flag_excess_work(label: String, tool_calls: u32, expected_tool_count: usize) 
 
 pub fn print_benchmark_table(rows: &[BenchmarkRow], baseline_standard_total: u32) {
     println!(
-        "| {:<32} | {:>10} | {:>10} | {:>9} | {:>10} | {:>11} | {:>11} | {:>12} | {:>4} |",
+        "| {:<32} | {:>10} | {:>10} | {:>9} | {:>10} | {:>11} | {:>11} | {:>12} | {:>4} | {:>8} |",
         "config",
         "llm_rounds",
         "tool_calls",
@@ -64,9 +63,10 @@ pub fn print_benchmark_table(rows: &[BenchmarkRow], baseline_standard_total: u32
         "cum_prompt",
         "vs_standard",
         "done",
+        "history",
     );
     println!(
-        "|{}|{}|{}|{}|{}|{}|{}|{}|{}|",
+        "|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|",
         "-".repeat(34),
         "-".repeat(12),
         "-".repeat(12),
@@ -76,6 +76,7 @@ pub fn print_benchmark_table(rows: &[BenchmarkRow], baseline_standard_total: u32
         "-".repeat(13),
         "-".repeat(14),
         "-".repeat(6),
+        "-".repeat(10),
     );
 
     let mut saw_excess = false;
@@ -83,8 +84,8 @@ pub fn print_benchmark_table(rows: &[BenchmarkRow], baseline_standard_total: u32
     for row in rows {
         if let Some(err) = &row.error {
             println!(
-                "| {:<32} | {:>10} | {:>10} | {:>9} | {:>10} | {:>11} | {:>11} | {:>12} | {:>4} |",
-                row.label, err, 0, 0, 0, 0, 0, "ERR", "—",
+                "| {:<32} | {:>10} | {:>10} | {:>9} | {:>10} | {:>11} | {:>11} | {:>12} | {:>4} | {:>8} |",
+                row.label, err, 0, 0, 0, 0, 0, "ERR", "—", 0,
             );
             continue;
         }
@@ -114,7 +115,7 @@ pub fn print_benchmark_table(rows: &[BenchmarkRow], baseline_standard_total: u32
         let done = if row.completed { "Y" } else { "N" };
 
         println!(
-            "| {:<32} | {:>10} | {:>10} | {:>9} | {:>10} | {:>11} | {:>11} | {:>12} | {:>4} |",
+            "| {:<32} | {:>10} | {:>10} | {:>9} | {:>10} | {:>11} | {:>11} | {:>12} | {:>4} | {:>8} |",
             row.label,
             row.llm_rounds,
             row.tool_calls,
@@ -124,6 +125,7 @@ pub fn print_benchmark_table(rows: &[BenchmarkRow], baseline_standard_total: u32
             row.cum_prompt_tokens,
             vs_standard,
             done,
+            row.history_bytes,
         );
     }
 
@@ -151,15 +153,8 @@ pub fn print_multiturn_table(rows: &[(String, MultiTurnReport)]) {
         .unwrap_or(0);
 
     println!(
-        "| {:<32} | {:>9} | {:>11} | {:>10} | {:>11} | {:>12} | {:>6} | {}",
-        "config",
-        "final_msgs",
-        "final_tokens",
-        "peak_tokens",
-        "cum_total",
-        "vs_standard",
-        "errors",
-        "ctx_sizes",
+        "| {:<32} | {:>9} | {:>11} | {:>10} | {:>11} | {:>12} | {:>6} | ctx_sizes",
+        "config", "final_msgs", "final_tokens", "peak_tokens", "cum_total", "vs_standard", "errors",
     );
     println!(
         "|{}|{}|{}|{}|{}|{}|{}|{}|",

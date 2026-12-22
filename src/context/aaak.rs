@@ -56,12 +56,14 @@ impl AaakCompressor {
         tool_messages: &[ChatMessage],
         id_to_name: &std::collections::HashMap<String, String>,
     ) -> String {
-        let mut args_by_id = std::collections::HashMap::new();
+        let mut args_by_id: std::collections::HashMap<&str, &str> =
+            std::collections::HashMap::with_capacity(tool_calls.len());
         for tc in tool_calls {
-            args_by_id.insert(tc.id.clone(), tc.function.arguments.clone());
+            args_by_id.insert(tc.id.as_str(), tc.function.arguments.as_str());
         }
 
-        let mut name_counts = std::collections::HashMap::<&str, usize>::new();
+        let mut name_counts =
+            std::collections::HashMap::<&str, usize>::with_capacity(id_to_name.len());
         for name in id_to_name.values() {
             *name_counts.entry(name.as_str()).or_insert(0) += 1;
         }
@@ -73,23 +75,62 @@ impl AaakCompressor {
             }
             let tc_id = tool_msg.tool_call_id.as_deref().unwrap_or("");
             let name = id_to_name.get(tc_id).map(String::as_str).unwrap_or(tc_id);
-            let args = args_by_id.get(tc_id).map(String::as_str).unwrap_or("{}");
+            let args = args_by_id.get(tc_id).copied().unwrap_or("{}");
             let raw = tool_msg
                 .content
                 .as_ref()
                 .and_then(|c| c.as_text())
                 .unwrap_or("");
-            let formatted_args = if name_counts.get(name).copied().unwrap_or(0) > 1 {
-                format_tool_args(args)
-            } else {
-                String::new()
-            };
             out.push_str("T:");
             out.push_str(name);
             out.push('(');
-            out.push_str(&formatted_args);
+            if name_counts.get(name).copied().unwrap_or(0) > 1 {
+                push_formatted_tool_args(&mut out, args);
+            }
             out.push_str(")→");
-            out.push_str(&format_tool_result(raw, 2000));
+            push_formatted_tool_result(&mut out, raw, 2000);
+        }
+        out
+    }
+
+    pub(crate) fn encode_tool_round_refs(
+        tool_calls: &[ToolCall],
+        tool_messages: &[ChatMessage],
+        id_to_call: &std::collections::HashMap<&str, (&str, &str)>,
+    ) -> String {
+        let mut name_counts =
+            std::collections::HashMap::<&str, usize>::with_capacity(id_to_call.len());
+        for &(name, _) in id_to_call.values() {
+            *name_counts.entry(name).or_insert(0) += 1;
+        }
+
+        let mut out = String::with_capacity(64 + tool_messages.len() * 128);
+        out.push_str("[AT]\n");
+        for (idx, tool_msg) in tool_messages.iter().enumerate() {
+            if idx > 0 {
+                out.push_str(" | ");
+            }
+            let tc_id = tool_msg.tool_call_id.as_deref().unwrap_or("");
+            let (name, args) = id_to_call.get(tc_id).copied().unwrap_or_else(|| {
+                tool_calls
+                    .iter()
+                    .find(|tc| tc.id == tc_id)
+                    .map(|tc| (tc.function.name.as_str(), tc.function.arguments.as_str()))
+                    .unwrap_or((tc_id, "{}"))
+            });
+            let raw = tool_msg
+                .content
+                .as_ref()
+                .and_then(|c| c.as_text())
+                .unwrap_or("");
+            out.push_str("T:");
+            out.push_str(name);
+            out.push('(');
+            if name_counts.get(name).copied().unwrap_or(0) > 1 {
+                push_formatted_tool_args(&mut out, args);
+            }
+            out.push_str(")→");
+            push_formatted_tool_result(&mut out, raw, 2000);
         }
         out
     }
@@ -198,85 +239,200 @@ pub(crate) fn transcript_from_messages(messages: &[ChatMessage]) -> String {
     lines.join("\n")
 }
 
-fn escape_aaak_value(value: &str, max_len: usize) -> String {
-    let s = value
-        .replace('\n', "\\n")
-        .replace('\r', "\\r")
-        .replace('|', "\\|");
-    if s.chars().count() > max_len {
-        format!("{}...", s.chars().take(max_len - 3).collect::<String>())
+fn push_escaped_aaak_value(out: &mut String, value: &str, max_len: usize) {
+    let mut chars_written = 0usize;
+    let mut buf = String::with_capacity(value.len().min(max_len));
+    let mut truncated = false;
+    for ch in value.chars() {
+        let (rep, len) = match ch {
+            '\n' => ("\\n", 2),
+            '\r' => ("\\r", 2),
+            '|' => ("\\|", 2),
+            _ => {
+                if chars_written + 1 > max_len {
+                    truncated = true;
+                    break;
+                }
+                buf.push(ch);
+                chars_written += 1;
+                continue;
+            }
+        };
+        if chars_written + len > max_len {
+            truncated = true;
+            break;
+        }
+        buf.push_str(rep);
+        chars_written += len;
+    }
+    if truncated {
+        let keep = max_len.saturating_sub(3);
+        let cut = buf
+            .char_indices()
+            .nth(keep)
+            .map_or(buf.len(), |(idx, _)| idx);
+        out.push_str(&buf[..cut]);
+        out.push_str("...");
     } else {
-        s
+        out.push_str(&buf);
     }
 }
 
-fn format_scalar_for_flatten(v: &Value) -> String {
+fn push_scalar_for_flatten(out: &mut String, v: &Value) {
+    use std::fmt::Write as _;
     match v {
-        Value::Null => "null".into(),
-        Value::Bool(b) => b.to_string(),
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         Value::Number(n) => {
             if let Some(i) = n.as_i64() {
-                i.to_string()
+                let _ = write!(out, "{i}");
             } else if let Some(f) = n.as_f64() {
                 let s = format!("{f:.15}");
-                s.trim_end_matches('0').trim_end_matches('.').to_string()
+                out.push_str(s.trim_end_matches('0').trim_end_matches('.'));
             } else {
-                n.to_string()
+                let _ = write!(out, "{n}");
             }
         }
         Value::String(s) => {
-            let escaped = s
-                .replace('\\', "\\\\")
-                .replace('\n', "\\n")
-                .replace('\r', "\\r")
-                .replace('|', "\\|");
-            if s.is_empty() || s.contains([' ', '\t', '"', '=']) {
-                format!("\"{}\"", escaped.replace('"', "\\\""))
-            } else {
-                escaped
+            let needs_quotes = s.is_empty() || s.contains([' ', '\t', '"', '=']);
+            if needs_quotes {
+                out.push('"');
+            }
+            for ch in s.chars() {
+                match ch {
+                    '\\' => out.push_str("\\\\"),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '|' => out.push_str("\\|"),
+                    '"' if needs_quotes => out.push_str("\\\""),
+                    _ => out.push(ch),
+                }
+            }
+            if needs_quotes {
+                out.push('"');
             }
         }
-        _ => format_scalar_for_flatten(&Value::String(v.to_string())),
+        _ => {
+            let rendered = v.to_string();
+            push_scalar_for_flatten(out, &Value::String(rendered));
+        }
     }
 }
 
-fn flatten_dict_lines(d: &serde_json::Map<String, Value>, prefix: &str) -> Vec<String> {
-    if d.is_empty() {
-        return vec![if prefix.is_empty() {
-            "<empty>".into()
-        } else {
-            format!("{prefix}=<empty>")
-        }];
+struct FlattenSink<'a> {
+    out: &'a mut String,
+    start_len: usize,
+    max_len: usize,
+    chars_written: usize,
+    truncated: bool,
+}
+
+impl<'a> FlattenSink<'a> {
+    fn new(out: &'a mut String, max_len: usize) -> Self {
+        let start_len = out.len();
+        Self {
+            out,
+            start_len,
+            max_len,
+            chars_written: 0,
+            truncated: false,
+        }
     }
-    let mut keys: Vec<_> = d.keys().collect();
-    keys.sort();
-    let mut lines = Vec::new();
+
+    fn push_line_str(&mut self, s: &str) {
+        if self.truncated {
+            return;
+        }
+        let line_chars = s.chars().count();
+        // Leading "\n  " adds 3 chars.
+        if self.chars_written + 3 + line_chars > self.max_len {
+            self.out.push_str("\n  ");
+            self.chars_written += 3;
+            let remain = self.max_len.saturating_sub(self.chars_written);
+            for ch in s.chars().take(remain) {
+                self.out.push(ch);
+                self.chars_written += 1;
+            }
+            self.truncated = true;
+            return;
+        }
+        self.out.push_str("\n  ");
+        self.out.push_str(s);
+        self.chars_written += 3 + line_chars;
+    }
+
+    fn finish(self) {
+        if !self.truncated {
+            return;
+        }
+        let keep = self.max_len.saturating_sub(3);
+        let tail = &self.out[self.start_len..];
+        let cut = tail
+            .char_indices()
+            .nth(keep)
+            .map_or(self.out.len(), |(idx, _)| self.start_len + idx);
+        self.out.truncate(cut);
+        self.out.push_str("...");
+    }
+}
+
+fn flatten_dict_into(d: &serde_json::Map<String, Value>, prefix: &str, sink: &mut FlattenSink<'_>) {
+    if sink.truncated {
+        return;
+    }
+    if d.is_empty() {
+        if prefix.is_empty() {
+            sink.push_line_str("<empty>");
+        } else {
+            sink.push_line_str(&format!("{prefix}=<empty>"));
+        }
+        return;
+    }
+    let mut keys: Vec<&str> = d.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    let mut line = String::new();
     for k in keys {
+        if sink.truncated {
+            break;
+        }
         let v = &d[k];
         let p = if prefix.is_empty() {
-            k.clone()
+            k.to_string()
         } else {
             format!("{prefix}.{k}")
         };
         match v {
-            Value::Object(nested) => lines.extend(flatten_dict_lines(nested, &p)),
-            Value::Array(arr) => lines.extend(flatten_list_lines(arr, &p)),
-            _ => lines.push(format!("{p}={}", format_scalar_for_flatten(v))),
+            Value::Object(nested) => flatten_dict_into(nested, &p, sink),
+            Value::Array(arr) => flatten_list_into(arr, &p, sink),
+            _ => {
+                line.clear();
+                line.push_str(&p);
+                line.push('=');
+                push_scalar_for_flatten(&mut line, v);
+                sink.push_line_str(&line);
+            }
         }
     }
-    lines
 }
 
-fn flatten_list_lines(arr: &[Value], prefix: &str) -> Vec<String> {
-    if arr.is_empty() {
-        return vec![if prefix.is_empty() {
-            "<empty>".into()
-        } else {
-            format!("{prefix}=[]")
-        }];
+fn flatten_list_into(arr: &[Value], prefix: &str, sink: &mut FlattenSink<'_>) {
+    use std::fmt::Write as _;
+    if sink.truncated {
+        return;
     }
-    let mut lines = Vec::new();
+    if arr.is_empty() {
+        if prefix.is_empty() {
+            sink.push_line_str("<empty>");
+        } else {
+            sink.push_line_str(&format!("{prefix}=[]"));
+        }
+        return;
+    }
+    let mut line = String::new();
     for (i, item) in arr.iter().enumerate() {
+        if sink.truncated {
+            break;
+        }
         let label = if prefix.is_empty() {
             format!("[{i}]")
         } else {
@@ -284,173 +440,274 @@ fn flatten_list_lines(arr: &[Value], prefix: &str) -> Vec<String> {
         };
         match item {
             Value::Object(map) => {
-                let mut scalar_parts = Vec::new();
-                let mut nested = Vec::new();
-                let mut keys: Vec<_> = map.keys().collect();
-                keys.sort();
-                for k in keys {
+                let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+                keys.sort_unstable();
+                line.clear();
+                let mut has_scalar = false;
+                let mut has_nested = false;
+                for &k in &keys {
                     let v = &map[k];
-                    let sub = format!("{label}.{k}");
-                    match v {
-                        Value::Object(o) => nested.extend(flatten_dict_lines(o, &sub)),
-                        Value::Array(a) => nested.extend(flatten_list_lines(a, &sub)),
-                        _ => scalar_parts.push(format!("{k}={}", format_scalar_for_flatten(v))),
+                    if matches!(v, Value::Object(_) | Value::Array(_)) {
+                        has_nested = true;
+                        continue;
+                    }
+                    if !has_scalar {
+                        line.push_str(&label);
+                        has_scalar = true;
+                    }
+                    line.push(' ');
+                    line.push_str(k);
+                    line.push('=');
+                    push_scalar_for_flatten(&mut line, v);
+                }
+                if has_scalar {
+                    sink.push_line_str(&line);
+                } else if !has_nested {
+                    line.clear();
+                    let _ = write!(line, "{label} <empty>");
+                    sink.push_line_str(&line);
+                }
+                if has_nested && !sink.truncated {
+                    for &k in &keys {
+                        if sink.truncated {
+                            break;
+                        }
+                        let v = &map[k];
+                        match v {
+                            Value::Object(o) => {
+                                let sub = format!("{label}.{k}");
+                                flatten_dict_into(o, &sub, sink);
+                            }
+                            Value::Array(a) => {
+                                let sub = format!("{label}.{k}");
+                                flatten_list_into(a, &sub, sink);
+                            }
+                            _ => {}
+                        }
                     }
                 }
-                if !scalar_parts.is_empty() {
-                    lines.push(format!("{label} {}", scalar_parts.join(" ")));
-                } else if nested.is_empty() {
-                    lines.push(format!("{label} <empty>"));
-                }
-                lines.extend(nested);
             }
-            Value::Array(a) => lines.extend(flatten_list_lines(a, &label)),
-            _ => lines.push(format!("{label}={}", format_scalar_for_flatten(item))),
+            Value::Array(a) => flatten_list_into(a, &label, sink),
+            _ => {
+                line.clear();
+                line.push_str(&label);
+                line.push('=');
+                push_scalar_for_flatten(&mut line, item);
+                sink.push_line_str(&line);
+            }
         }
     }
-    lines
 }
 
-fn flatten_json_to_body(obj: &Value) -> String {
-    let inner = match obj {
-        Value::Object(d) => flatten_dict_lines(d, ""),
-        Value::Array(a) => flatten_list_lines(a, ""),
-        other => vec![format_scalar_for_flatten(other)],
-    };
-    format!(
-        "\n{}",
-        inner
-            .iter()
-            .map(|ln| format!("  {ln}"))
-            .collect::<Vec<_>>()
-            .join("\n")
-    )
+fn push_truncated_str(out: &mut String, s: &str, max_len: usize) {
+    if s.len() <= max_len {
+        out.push_str(s);
+        return;
+    }
+    if let Some((cut, _)) = s.char_indices().nth(max_len) {
+        let keep = max_len.saturating_sub(3);
+        let prefix_end = s.char_indices().nth(keep).map_or(cut, |(idx, _)| idx);
+        out.push_str(&s[..prefix_end]);
+        out.push_str("...");
+    } else {
+        out.push_str(s);
+    }
 }
 
-fn format_tool_result(raw: &str, max_len: usize) -> String {
+fn push_formatted_tool_result(out: &mut String, raw: &str, max_len: usize) {
     let s = raw.trim();
-    if s.starts_with('{') || s.starts_with('[') {
-        if let Ok(obj) = serde_json::from_str::<Value>(s) {
-            let flat = flatten_json_to_body(&obj);
-            if flat.chars().count() > max_len {
-                return format!("{}...", flat.chars().take(max_len - 3).collect::<String>());
+    if (s.starts_with('{') || s.starts_with('['))
+        && let Ok(obj) = serde_json::from_str::<Value>(s)
+    {
+        let mut sink = FlattenSink::new(out, max_len);
+        match &obj {
+            Value::Object(d) => flatten_dict_into(d, "", &mut sink),
+            Value::Array(a) => flatten_list_into(a, "", &mut sink),
+            other => {
+                let mut line = String::new();
+                push_scalar_for_flatten(&mut line, other);
+                sink.push_line_str(&line);
             }
-            return flat;
         }
+        sink.finish();
+        return;
     }
     if s.contains('\n') {
-        let lines: Vec<&str> = s.lines().collect();
-        if lines.len() > 1 {
-            let header = lines[0].trim();
+        let mut line_iter = s.lines();
+        if let Some(first) = line_iter.next() {
+            let header = first.trim();
             if header.contains(',') && !header.contains(':') {
-                let comma_count = header.matches(',').count();
-                let data_rows: Vec<&str> = lines[1..]
-                    .iter()
-                    .copied()
-                    .filter(|ln| ln.trim().matches(',').count() == comma_count)
-                    .collect();
-                if data_rows.len() >= 2 {
-                    let stats = csv_stats_comment(header.split(',').collect(), &data_rows);
-                    let annotated = if stats.is_empty() {
-                        s.to_string()
-                    } else {
-                        format!("{s}\n{stats}")
-                    };
-                    if annotated.chars().count() > max_len {
-                        return format!(
-                            "{}...",
-                            annotated.chars().take(max_len - 3).collect::<String>()
-                        );
+                let comma_count = header.bytes().filter(|&b| b == b',').count();
+                let mut data_rows: Vec<&str> = Vec::new();
+                for ln in line_iter {
+                    if ln.trim().bytes().filter(|&b| b == b',').count() == comma_count {
+                        data_rows.push(ln);
                     }
-                    return annotated;
+                }
+                if data_rows.len() >= 2 {
+                    let col_names: Vec<&str> = header.split(',').collect();
+                    let stats = csv_stats_comment(col_names, &data_rows);
+                    if stats.is_empty() {
+                        push_truncated_str(out, s, max_len);
+                    } else {
+                        let s_chars = s.chars().count();
+                        if s_chars + 1 + stats.chars().count() > max_len {
+                            let mut combined = String::with_capacity(s.len() + 1 + stats.len());
+                            combined.push_str(s);
+                            combined.push('\n');
+                            combined.push_str(&stats);
+                            push_truncated_str(out, &combined, max_len);
+                        } else {
+                            out.push_str(s);
+                            out.push('\n');
+                            out.push_str(&stats);
+                        }
+                    }
+                    return;
                 }
             }
         }
-        let body = s
-            .lines()
-            .map(|ln| format!("  {}", ln.replace('|', "\\|")))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let preserved = format!("\n{body}");
-        if preserved.chars().count() > max_len {
-            return format!(
-                "{}...",
-                preserved.chars().take(max_len - 3).collect::<String>()
-            );
+        let start_len = out.len();
+        let mut chars_written = 0usize;
+        let mut truncated = false;
+        'lines: for ln in s.lines() {
+            if chars_written + 3 > max_len {
+                truncated = true;
+                break;
+            }
+            out.push_str("\n  ");
+            chars_written += 3;
+            for ch in ln.chars() {
+                let add = if ch == '|' { 2 } else { 1 };
+                if chars_written + add > max_len {
+                    truncated = true;
+                    break 'lines;
+                }
+                if ch == '|' {
+                    out.push_str("\\|");
+                } else {
+                    out.push(ch);
+                }
+                chars_written += add;
+            }
         }
-        return preserved;
+        if truncated {
+            let keep = max_len.saturating_sub(3);
+            let tail = &out[start_len..];
+            let cut = tail
+                .char_indices()
+                .nth(keep)
+                .map_or(out.len(), |(idx, _)| start_len + idx);
+            out.truncate(cut);
+            out.push_str("...");
+        }
+        return;
     }
-    escape_aaak_value(s, max_len)
+    push_escaped_aaak_value(out, s, max_len);
 }
 
 fn csv_stats_comment(col_names: Vec<&str>, data_rows: &[&str]) -> String {
-    let rows: Vec<Vec<&str>> = data_rows
-        .iter()
-        .map(|r| r.split(',').collect())
-        .filter(|r: &Vec<&str>| r.len() == col_names.len())
-        .collect();
+    use std::fmt::Write as _;
+    let n = col_names.len();
+    let mut rows: Vec<Vec<&str>> = Vec::with_capacity(data_rows.len());
+    for r in data_rows {
+        let mut cols = Vec::with_capacity(n);
+        cols.extend(r.split(','));
+        if cols.len() == n {
+            rows.push(cols);
+        }
+    }
     if rows.is_empty() {
         return String::new();
     }
-    let n = col_names.len();
-    let mut numeric_cols = Vec::new();
-    for ci in 0..n {
-        if rows.iter().all(|r| r[ci].parse::<f64>().is_ok()) {
-            numeric_cols.push(ci);
+    let mut numeric_peaks: Vec<(usize, f64, usize)> = Vec::new();
+    let mut is_numeric = vec![false; n];
+    for (ci, flag) in is_numeric.iter_mut().enumerate() {
+        let mut all_ok = true;
+        let mut peak_val = f64::NEG_INFINITY;
+        let mut peak_row_idx = 0usize;
+        let mut saw_non_nan = false;
+        for (ri, r) in rows.iter().enumerate() {
+            let Ok(v) = r[ci].parse::<f64>() else {
+                all_ok = false;
+                break;
+            };
+            if !saw_non_nan || v > peak_val {
+                peak_val = v;
+                peak_row_idx = ri;
+                saw_non_nan = true;
+            }
+        }
+        if all_ok {
+            *flag = true;
+            numeric_peaks.push((ci, peak_val, peak_row_idx));
         }
     }
-    if numeric_cols.is_empty() {
+    if numeric_peaks.is_empty() {
         return String::new();
     }
-    let label_cols: Vec<usize> = (0..n).filter(|ci| !numeric_cols.contains(ci)).collect();
-    let mut parts = Vec::new();
-    for ci in numeric_cols {
-        let vals: Vec<f64> = rows.iter().filter_map(|r| r[ci].parse().ok()).collect();
-        let peak_val = vals.iter().copied().fold(f64::NAN, f64::max);
-        let peak_row = rows
-            .iter()
-            .find(|r| r[ci].parse::<f64>().ok() == Some(peak_val))
-            .unwrap();
-        let labels: Vec<&str> = label_cols.iter().map(|&lc| peak_row[lc]).collect();
-        parts.push(format!(
-            "{}={}({})",
-            col_names[ci],
-            peak_val,
-            labels.join(",")
-        ));
+    let mut out = String::from("# peak:");
+    for (ci, peak_val, peak_row_idx) in numeric_peaks {
+        let peak_row = &rows[peak_row_idx];
+        let _ = write!(out, " {}={peak_val}(", col_names[ci]);
+        let mut first_label = true;
+        for (lc, &num) in is_numeric.iter().enumerate() {
+            if !num {
+                if !first_label {
+                    out.push(',');
+                }
+                out.push_str(peak_row[lc]);
+                first_label = false;
+            }
+        }
+        out.push(')');
     }
-    format!("# peak: {}", parts.join(" "))
+    out
 }
 
-fn format_tool_args(args_str: &str) -> String {
+fn push_formatted_tool_args(out: &mut String, args_str: &str) {
+    use std::fmt::Write as _;
     let s = args_str.trim();
     if s.is_empty() || s == "{}" {
-        return String::new();
+        return;
     }
     let Ok(obj) = serde_json::from_str::<Value>(s) else {
-        return escape_aaak_value(s, 400);
+        push_escaped_aaak_value(out, s, 400);
+        return;
     };
     let Some(map) = obj.as_object() else {
-        return escape_aaak_value(s, 400);
+        push_escaped_aaak_value(out, s, 400);
+        return;
     };
-    let mut pairs = Vec::new();
-    for (k, v) in map {
-        let val = match v {
-            Value::Array(a) => format!(
-                "[{}]",
-                a.iter()
-                    .map(|i| i.to_string())
-                    .collect::<Vec<_>>()
-                    .join(",")
-            ),
-            Value::Object(_) => serde_json::to_string(v).unwrap_or_default(),
-            Value::Bool(b) => b.to_string(),
-            Value::Null => "null".into(),
-            _ => v.to_string(),
-        };
-        pairs.push(format!("{k}={val}"));
+    for (idx, (k, v)) in map.iter().enumerate() {
+        if idx > 0 {
+            out.push(';');
+        }
+        out.push_str(k);
+        out.push('=');
+        match v {
+            Value::Array(a) => {
+                out.push('[');
+                for (i, item) in a.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    let _ = write!(out, "{item}");
+                }
+                out.push(']');
+            }
+            Value::Object(_) => {
+                if let Ok(s) = serde_json::to_string(v) {
+                    out.push_str(&s);
+                }
+            }
+            Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            Value::Null => out.push_str("null"),
+            _ => {
+                let _ = write!(out, "{v}");
+            }
+        }
     }
-    pairs.join(";")
 }
 
 #[cfg(test)]

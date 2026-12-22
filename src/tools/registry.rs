@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use serde_json::Value;
@@ -29,10 +30,13 @@ pub trait Tool: Send + Sync {
     }
 }
 
+type RegisteredTool = (Arc<dyn Tool>, ToolRetryPolicy);
+
 /// Registry of tools keyed by name, each with an optional per-tool error policy.
 #[derive(Default)]
 pub struct ToolRegistry {
-    tools: RwLock<HashMap<String, (Arc<dyn Tool>, ToolRetryPolicy)>>,
+    tools: RwLock<HashMap<String, RegisteredTool>>,
+    revision: AtomicU64,
 }
 
 impl ToolRegistry {
@@ -40,7 +44,20 @@ impl ToolRegistry {
     pub fn new() -> Self {
         Self {
             tools: RwLock::new(HashMap::new()),
+            revision: AtomicU64::new(0),
         }
+    }
+
+    /// Monotonic counter bumped on every registration or removal.
+    #[must_use]
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
+    /// Return whether no available tools are currently registered.
+    pub async fn is_empty(&self) -> bool {
+        let map = self.tools.read().await;
+        !map.values().any(|(tool, _)| tool.is_available())
     }
 
     /// Register a tool with the default (fail-fast) error policy.
@@ -65,6 +82,7 @@ impl ToolRegistry {
             return Err(ToolInvokeError::DuplicateRegistration { name });
         }
         map.insert(name, (tool, policy));
+        self.revision.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
@@ -81,6 +99,59 @@ impl ToolRegistry {
         specs
     }
 
+    /// List registered tool specs sorted by name alongside the registry revision.
+    pub(crate) async fn list_specs_with_revision(&self) -> (Vec<ToolSpec>, u64) {
+        let map = self.tools.read().await;
+        let rev = self.revision.load(Ordering::Acquire);
+        let mut specs: Vec<ToolSpec> = map
+            .values()
+            .filter(|(tool, _)| tool.is_available())
+            .map(|(tool, _)| tool.spec())
+            .collect();
+        specs.sort_by(|a, b| a.name.cmp(&b.name));
+        (specs, rev)
+    }
+
+    /// Return a new sorted spec list only if the available tools or `revision` differ from `known`.
+    pub(crate) async fn specs_if_changed(
+        &self,
+        known: &[ToolSpec],
+        known_revision: &mut Option<u64>,
+    ) -> Option<Vec<ToolSpec>> {
+        let map = self.tools.read().await;
+        let rev = self.revision.load(Ordering::Acquire);
+        if *known_revision == Some(rev) {
+            let mut avail_count = 0usize;
+            let mut all_present = true;
+            for (name, (tool, _)) in map.iter() {
+                if tool.is_available() {
+                    avail_count += 1;
+                    if known
+                        .binary_search_by(|s| s.name.as_str().cmp(name.as_str()))
+                        .is_err()
+                    {
+                        all_present = false;
+                        break;
+                    }
+                }
+            }
+            if all_present && avail_count == known.len() {
+                return None;
+            }
+        }
+        let mut specs: Vec<ToolSpec> = map
+            .values()
+            .filter(|(tool, _)| tool.is_available())
+            .map(|(tool, _)| tool.spec())
+            .collect();
+        specs.sort_by(|a, b| a.name.cmp(&b.name));
+        *known_revision = Some(rev);
+        if specs == known {
+            return None;
+        }
+        Some(specs)
+    }
+
     /// Return the error policy registered for `name`, or `ToolRetryPolicy::default()`.
     pub async fn policy_for(&self, name: &str) -> ToolRetryPolicy {
         let map = self.tools.read().await;
@@ -95,6 +166,9 @@ impl ToolRegistry {
             if map.remove(name).is_some() {
                 removed += 1;
             }
+        }
+        if removed > 0 {
+            self.revision.fetch_add(1, Ordering::Release);
         }
         removed
     }

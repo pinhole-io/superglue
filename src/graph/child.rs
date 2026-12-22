@@ -2,6 +2,8 @@
 //!
 //! A child runs outside the parent wave. The parent writes one value.
 
+use std::sync::Arc;
+
 use serde_json::Value;
 use tokio::task::JoinSet;
 
@@ -18,7 +20,7 @@ pub(crate) const MAX_GRAPH_DEPTH: u32 = 8;
 
 pub(crate) async fn run_subgraph(
     client: &Client,
-    graph: &Graph,
+    graph: &Arc<Graph>,
     state: &Value,
     depth: u32,
 ) -> Result<Value, GraphError> {
@@ -26,13 +28,12 @@ pub(crate) async fn run_subgraph(
     let Value::Object(_) = state else {
         return Err(GraphError::InputType);
     };
-    let run = graph.execute(client, state.clone(), depth).await?;
-    Ok(run.into_value())
+    graph.execute_value(client, state.clone(), depth).await
 }
 
 pub(crate) async fn run_fanout(
     client: &Client,
-    graph: &Graph,
+    graph: &Arc<Graph>,
     state: &Value,
     items_path: &str,
     depth: u32,
@@ -60,11 +61,13 @@ pub(crate) async fn run_fanout(
         let mut seed = parent.clone();
         seed.insert("item".to_string(), item);
         seed.insert("index".to_string(), Value::from(index as u64));
-        let graph = graph.clone();
+        let graph = Arc::clone(graph);
         let client = client.clone();
         set.spawn(async move {
-            let run = graph.execute(&client, Value::Object(seed), depth).await?;
-            Ok::<_, GraphError>((index, run.into_value()))
+            let value = graph
+                .execute_value(&client, Value::Object(seed), depth)
+                .await?;
+            Ok::<_, GraphError>((index, value))
         });
     }
 

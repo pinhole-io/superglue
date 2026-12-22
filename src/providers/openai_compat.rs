@@ -10,16 +10,26 @@ use serde_json::{Value, json};
 use crate::chat::reasoning::{normalize_reasoning_effort_str, supports_chat_sampling_params};
 use crate::http::join_base_url;
 use crate::openai::{
-    ChatCompletionResponse, ChatTool, ResponseFormat, StopSequence, StreamOptions, ToolChoice,
-    openai_wire_messages, provider_blocks_from_chat_json, reasoning_items_from_output,
+    ChatCompletionResponse, ChatTool, MessageContent, OpenAiWireMessage, ReasoningTrace,
+    ResponseFormat, StopSequence, StreamOptions, ToolCall, ToolChoice, openai_wire_messages_ref,
+    provider_blocks_from_chat_json, reasoning_items_from_output,
 };
 
 use super::adapter::{
     LlmProvider, NormalizedCompletion, NormalizedResponse, ProviderParseError, ProviderRequest,
-    ProviderRequestContext, ProviderResponsesContext, rate_limit_key_for,
+    ProviderRequestBytes, ProviderRequestContext, ProviderResponsesBody,
+    ProviderResponsesBytesContext, ProviderResponsesContext, rate_limit_key_for,
 };
 use super::model_ref::wire_model_id;
 use super::provider_id::ProviderId;
+
+type ChatExtraPrep = (
+    Option<String>,
+    Option<StreamOptions>,
+    HashMap<String, Value>,
+    Option<u32>,
+    bool,
+);
 
 #[derive(Debug, Clone, Copy)]
 pub struct OpenAiCompatProvider {
@@ -31,14 +41,17 @@ impl OpenAiCompatProvider {
     pub fn new(provider: ProviderId) -> Self {
         Self { provider }
     }
-}
 
-impl LlmProvider for OpenAiCompatProvider {
-    fn provider_id(&self) -> ProviderId {
-        self.provider
-    }
-
-    fn build_chat_request(&self, ctx: &ProviderRequestContext<'_>) -> ProviderRequest {
+    fn build_chat_meta(
+        &self,
+        ctx: &ProviderRequestContext<'_>,
+    ) -> (
+        String,
+        Vec<(String, String)>,
+        bool,
+        String,
+        super::rate_limit::RateLimitKey,
+    ) {
         let uses_gateway = ctx.credentials.uses_gateway();
         let base_url = ctx.credentials.base_url_for(ctx.model_ref.provider);
         let url = join_base_url(&base_url, "/v1/chat/completions");
@@ -64,17 +77,17 @@ impl LlmProvider for OpenAiCompatProvider {
                 ctx.options.request_id.as_deref(),
             );
         }
+        let wire_model = wire_model_id(ctx.model_ref, &base_url, ctx.model_ref.provider);
+        let rate_limit_key =
+            rate_limit_key_for(ctx.model_ref, ctx.credentials).expect("credentials checked");
+        (url, headers, uses_gateway, wire_model, rate_limit_key)
+    }
 
-        let tools_owned: Option<Vec<ChatTool>> = ctx.chat_tools.map(|t| t.to_vec()).or_else(|| {
-            ctx.tools.map(|specs| {
-                specs
-                    .iter()
-                    .map(|s| ChatTool::from(s.clone()))
-                    .collect::<Vec<ChatTool>>()
-            })
-        });
-        let tools_ref: Option<&[ChatTool]> = tools_owned.as_deref().or(ctx.chat_tools);
-
+    fn prepare_chat_extra(
+        &self,
+        ctx: &ProviderRequestContext<'_>,
+        uses_gateway: bool,
+    ) -> ChatExtraPrep {
         let options = ctx.options;
         let reasoning_effort =
             resolve_reasoning_effort(self.provider, &ctx.model_ref.model, options, uses_gateway);
@@ -105,11 +118,83 @@ impl LlmProvider for OpenAiCompatProvider {
             extra.insert("max_tokens".to_string(), json!(max));
         }
 
-        let wire_model = wire_model_id(ctx.model_ref, &base_url, ctx.model_ref.provider);
         let sampling = supports_chat_sampling_params(&ctx.model_ref.model)
             && supports_chat_sampling_params(&ctx.model_ref.raw);
 
-        let wire_messages = openai_wire_messages(ctx.messages);
+        (
+            reasoning_effort,
+            stream_options,
+            extra,
+            max_completion_tokens,
+            sampling,
+        )
+    }
+
+    fn build_responses_meta(
+        &self,
+        model_ref: &super::model_ref::ModelRef,
+        credentials: &super::credentials::ProviderCredentials,
+        options: &crate::chat::ChatOptions,
+    ) -> (
+        String,
+        Vec<(String, String)>,
+        String,
+        super::rate_limit::RateLimitKey,
+    ) {
+        let uses_gateway = credentials.uses_gateway();
+        let base_url = credentials.base_url_for(model_ref.provider);
+        let url = join_base_url(&base_url, "/v1/responses");
+        let api_key = credentials
+            .key_for(model_ref.provider)
+            .expect("credentials checked before build");
+        let auth = format!("Bearer {}", api_key.expose_secret());
+        let mut headers = vec![
+            ("Authorization".to_string(), auth),
+            ("Content-Type".to_string(), "application/json".to_string()),
+        ];
+        if !uses_gateway
+            && model_ref.provider == ProviderId::Xai
+            && let Some(key) = options.prompt_cache_key.as_ref()
+        {
+            headers.push(("x-grok-conv-id".to_string(), key.clone()));
+        }
+        if !uses_gateway {
+            append_client_request_id(self.provider, &mut headers, options.request_id.as_deref());
+        }
+        let wire_model = wire_model_id(model_ref, &base_url, model_ref.provider);
+        let rate_limit_key =
+            rate_limit_key_for(model_ref, credentials).expect("credentials checked");
+        (url, headers, wire_model, rate_limit_key)
+    }
+}
+
+impl LlmProvider for OpenAiCompatProvider {
+    fn provider_id(&self) -> ProviderId {
+        self.provider
+    }
+
+    fn build_chat_request(&self, ctx: &ProviderRequestContext<'_>) -> ProviderRequest {
+        let (url, headers, uses_gateway, wire_model, rate_limit_key) = self.build_chat_meta(ctx);
+        let tools_owned: Option<Vec<ChatTool>> = if ctx.chat_tools.is_some() {
+            None
+        } else {
+            ctx.tools.map(|specs| {
+                specs
+                    .iter()
+                    .map(|s| ChatTool::from(s.clone()))
+                    .collect::<Vec<ChatTool>>()
+            })
+        };
+        let tools_ref: Option<ToolsField<'_>> =
+            ctx.chat_tools_raw.map(ToolsField::Raw).or_else(|| {
+                ctx.chat_tools
+                    .or(tools_owned.as_deref())
+                    .map(ToolsField::Slice)
+            });
+        let (reasoning_effort, stream_options, extra, max_completion_tokens, sampling) =
+            self.prepare_chat_extra(ctx, uses_gateway);
+        let options = ctx.options;
+        let wire_messages = openai_wire_messages_ref(ctx.messages);
         let req_ref = ChatCompletionRequestRef {
             model: &wire_model,
             messages: &wire_messages,
@@ -133,15 +218,13 @@ impl LlmProvider for OpenAiCompatProvider {
             stream_options: stream_options.as_ref(),
             reasoning_effort: reasoning_effort.as_deref(),
             extra: &extra,
+            extra_json: None,
         };
 
         let mut body = serde_json::to_value(&req_ref).expect("ChatCompletionRequestRef serializes");
         if let Some(extra) = &options.extra_json {
             merge_extra_json(&mut body, extra);
         }
-
-        let rate_limit_key =
-            rate_limit_key_for(ctx.model_ref, ctx.credentials).expect("credentials checked");
 
         ProviderRequest {
             url,
@@ -150,6 +233,148 @@ impl LlmProvider for OpenAiCompatProvider {
             rate_limit_key,
             model_ref: ctx.model_ref.clone(),
             bare_model: ctx.model_ref.model.clone(),
+        }
+    }
+
+    fn build_chat_request_bytes(&self, ctx: &ProviderRequestContext<'_>) -> ProviderRequestBytes {
+        let (url, headers, uses_gateway, wire_model, rate_limit_key) = self.build_chat_meta(ctx);
+        let tools_owned: Option<Vec<ChatTool>> =
+            if ctx.chat_tools_raw.is_some() || ctx.chat_tools.is_some() {
+                None
+            } else {
+                ctx.tools.map(|specs| {
+                    specs
+                        .iter()
+                        .map(|s| ChatTool::from(s.clone()))
+                        .collect::<Vec<ChatTool>>()
+                })
+            };
+        let tools_ref: Option<ToolsField<'_>> = if let Some(raw) = ctx.chat_tools_raw {
+            Some(ToolsField::Raw(raw))
+        } else if let Some(chat_tools) = ctx.chat_tools {
+            Some(ToolsField::Slice(chat_tools))
+        } else {
+            tools_owned.as_deref().map(ToolsField::Slice)
+        };
+        let (reasoning_effort, stream_options, mut extra, max_completion_tokens, sampling) =
+            self.prepare_chat_extra(ctx, uses_gateway);
+        let options = ctx.options;
+        let wire_messages = openai_wire_messages_ref(ctx.messages);
+
+        let extra_map = options
+            .extra_json
+            .as_ref()
+            .and_then(|v| v.as_object())
+            .filter(|m| !m.is_empty());
+        let overrides_required =
+            extra_map.is_some_and(|m| m.contains_key("model") || m.contains_key("messages"));
+
+        let body = if let Some(extra_map) = extra_map
+            && !overrides_required
+        {
+            for k in extra_map.keys() {
+                extra.remove(k);
+            }
+            let omit = |key: &str| !extra_map.contains_key(key);
+            let req_ref = ChatCompletionRequestRef {
+                model: &wire_model,
+                messages: &wire_messages,
+                tools: omit("tools").then_some(tools_ref).flatten(),
+                tool_choice: omit("tool_choice")
+                    .then_some(options.tool_choice.as_ref())
+                    .flatten(),
+                parallel_tool_calls: omit("parallel_tool_calls")
+                    .then_some(options.parallel_tool_calls)
+                    .flatten(),
+                temperature: omit("temperature")
+                    .then(|| sampling.then_some(options.temperature).flatten())
+                    .flatten(),
+                top_p: omit("top_p")
+                    .then(|| sampling.then_some(options.top_p).flatten())
+                    .flatten(),
+                n: omit("n").then_some(options.n).flatten(),
+                max_completion_tokens: omit("max_completion_tokens")
+                    .then_some(max_completion_tokens)
+                    .flatten(),
+                presence_penalty: omit("presence_penalty")
+                    .then(|| sampling.then_some(options.presence_penalty).flatten())
+                    .flatten(),
+                frequency_penalty: omit("frequency_penalty")
+                    .then(|| sampling.then_some(options.frequency_penalty).flatten())
+                    .flatten(),
+                stop: omit("stop").then_some(options.stop.as_ref()).flatten(),
+                response_format: omit("response_format")
+                    .then_some(options.response_format.as_ref())
+                    .flatten(),
+                logprobs: omit("logprobs").then_some(options.logprobs).flatten(),
+                top_logprobs: omit("top_logprobs")
+                    .then_some(options.top_logprobs)
+                    .flatten(),
+                seed: omit("seed").then_some(options.seed).flatten(),
+                store: omit("store").then_some(options.store).flatten(),
+                service_tier: omit("service_tier")
+                    .then_some(options.service_tier.as_deref())
+                    .flatten(),
+                stream: omit("stream").then(|| ctx.stream.then_some(true)).flatten(),
+                stream_options: omit("stream_options")
+                    .then_some(stream_options.as_ref())
+                    .flatten(),
+                reasoning_effort: omit("reasoning_effort")
+                    .then_some(reasoning_effort.as_deref())
+                    .flatten(),
+                extra: &extra,
+                extra_json: Some(extra_map),
+            };
+            bytes::Bytes::from(
+                serde_json::to_vec(&req_ref).expect("ChatCompletionRequestRef serializes"),
+            )
+        } else {
+            let req_ref = ChatCompletionRequestRef {
+                model: &wire_model,
+                messages: &wire_messages,
+                tools: tools_ref,
+                tool_choice: options.tool_choice.as_ref(),
+                parallel_tool_calls: options.parallel_tool_calls,
+                temperature: sampling.then_some(options.temperature).flatten(),
+                top_p: sampling.then_some(options.top_p).flatten(),
+                n: options.n,
+                max_completion_tokens,
+                presence_penalty: sampling.then_some(options.presence_penalty).flatten(),
+                frequency_penalty: sampling.then_some(options.frequency_penalty).flatten(),
+                stop: options.stop.as_ref(),
+                response_format: options.response_format.as_ref(),
+                logprobs: options.logprobs,
+                top_logprobs: options.top_logprobs,
+                seed: options.seed,
+                store: options.store,
+                service_tier: options.service_tier.as_deref(),
+                stream: ctx.stream.then_some(true),
+                stream_options: stream_options.as_ref(),
+                reasoning_effort: reasoning_effort.as_deref(),
+                extra: &extra,
+                extra_json: None,
+            };
+            if let Some(extra_json) = &options.extra_json
+                && overrides_required
+            {
+                let mut val =
+                    serde_json::to_value(&req_ref).expect("ChatCompletionRequestRef serializes");
+                merge_extra_json(&mut val, extra_json);
+                bytes::Bytes::from(
+                    serde_json::to_vec(&val).expect("ChatCompletionRequest serializes"),
+                )
+            } else {
+                bytes::Bytes::from(
+                    serde_json::to_vec(&req_ref).expect("ChatCompletionRequestRef serializes"),
+                )
+            }
+        };
+
+        ProviderRequestBytes {
+            url,
+            headers,
+            body,
+            rate_limit_key,
         }
     }
 
@@ -179,44 +404,50 @@ impl LlmProvider for OpenAiCompatProvider {
         })
     }
 
+    fn parse_chat_response_bytes(
+        &self,
+        bytes: &[u8],
+    ) -> Result<NormalizedCompletion, ProviderParseError> {
+        let mut response: OpenAiChatResponseEnvelope = serde_json::from_slice(bytes)?;
+        let mut choice = response
+            .choices
+            .drain(..)
+            .next()
+            .ok_or_else(|| ProviderParseError::InvalidResponse("no choices".into()))?;
+        let content = choice
+            .message
+            .content
+            .as_ref()
+            .and_then(|c| c.as_text().map(str::to_string));
+        let tool_calls = choice.message.tool_calls.take().unwrap_or_default();
+        let usage = response.usage.as_ref().map(crate::usage::usage_from_compat);
+        let mut trace = ReasoningTrace::default();
+        trace.observe_message_fields(
+            choice.message.reasoning_content,
+            choice.message.reasoning,
+            choice.message.reasoning_details,
+        );
+        Ok(NormalizedCompletion {
+            content,
+            tool_calls,
+            usage,
+            finish_reason: choice.finish_reason,
+            stop_reason: None,
+            provider_blocks: trace.to_provider_blocks(),
+        })
+    }
+
     fn build_responses_request(&self, ctx: &ProviderResponsesContext<'_>) -> ProviderRequest {
-        let uses_gateway = ctx.credentials.uses_gateway();
-        let base_url = ctx.credentials.base_url_for(ctx.model_ref.provider);
-        let url = join_base_url(&base_url, "/v1/responses");
-        let api_key = ctx
-            .credentials
-            .key_for(ctx.model_ref.provider)
-            .expect("credentials checked before build");
-        let auth = format!("Bearer {}", api_key.expose_secret());
-        let mut headers = vec![
-            ("Authorization".to_string(), auth),
-            ("Content-Type".to_string(), "application/json".to_string()),
-        ];
-        if !uses_gateway
-            && ctx.model_ref.provider == ProviderId::Xai
-            && let Some(key) = ctx.options.prompt_cache_key.as_ref()
-        {
-            headers.push(("x-grok-conv-id".to_string(), key.clone()));
-        }
-        if !uses_gateway {
-            append_client_request_id(
-                self.provider,
-                &mut headers,
-                ctx.options.request_id.as_deref(),
-            );
-        }
+        let (url, headers, wire_model, rate_limit_key) =
+            self.build_responses_meta(ctx.model_ref, ctx.credentials, ctx.options);
 
         let mut body = ctx.body.clone();
         if let Some(obj) = body.as_object_mut() {
-            let wire_model = wire_model_id(ctx.model_ref, &base_url, ctx.model_ref.provider);
             obj.insert("model".to_string(), json!(wire_model));
             if ctx.stream {
                 obj.insert("stream".to_string(), json!(true));
             }
         }
-
-        let rate_limit_key =
-            rate_limit_key_for(ctx.model_ref, ctx.credentials).expect("credentials checked");
 
         ProviderRequest {
             url,
@@ -225,6 +456,131 @@ impl LlmProvider for OpenAiCompatProvider {
             rate_limit_key,
             model_ref: ctx.model_ref.clone(),
             bare_model: ctx.model_ref.model.clone(),
+        }
+    }
+
+    fn build_responses_request_bytes(
+        &self,
+        ctx: &ProviderResponsesBytesContext<'_>,
+    ) -> ProviderRequestBytes {
+        let spec = match &ctx.body {
+            ProviderResponsesBody::Value(val) => {
+                let req = self.build_responses_request(&ProviderResponsesContext {
+                    model_ref: ctx.model_ref,
+                    credentials: ctx.credentials,
+                    body: val,
+                    messages: ctx.messages,
+                    tools: ctx.tools,
+                    stream: ctx.stream,
+                    options: ctx.options,
+                });
+                let mut shaped_body = req.body;
+                if let Some(obj) = shaped_body.as_object_mut() {
+                    if !self.supports_previous_response_id() {
+                        obj.remove("previous_response_id");
+                        obj.remove("store");
+                    }
+                    if !self.supports_prompt_cache_key() {
+                        obj.remove("prompt_cache_key");
+                    }
+                }
+                let body = bytes::Bytes::from(
+                    serde_json::to_vec(&shaped_body).expect("ProviderRequest body serializes"),
+                );
+                return ProviderRequestBytes {
+                    url: req.url,
+                    headers: req.headers,
+                    body,
+                    rate_limit_key: req.rate_limit_key,
+                };
+            }
+            ProviderResponsesBody::Structured(spec) => spec,
+        };
+
+        let (url, headers, wire_model, rate_limit_key) =
+            self.build_responses_meta(ctx.model_ref, ctx.credentials, ctx.options);
+        let allow_prev_id = self.supports_previous_response_id();
+        let allow_cache_key = self.supports_prompt_cache_key();
+
+        let extra_map = ctx
+            .options
+            .extra_json
+            .as_ref()
+            .and_then(|v| v.as_object())
+            .filter(|m| !m.is_empty());
+        let overrides_required =
+            extra_map.is_some_and(|m| m.contains_key("model") || m.contains_key("input"));
+
+        let body = if let Some(extra_map) = extra_map
+            && !overrides_required
+        {
+            let omit = |key: &str| !extra_map.contains_key(key);
+            let req_ref = ResponseCreateRequestBytesRef {
+                model: &wire_model,
+                input: spec.input,
+                instructions: omit("instructions").then_some(spec.instructions).flatten(),
+                tools: omit("tools").then_some(spec.tools).flatten(),
+                stream: omit("stream").then(|| ctx.stream.then_some(true)).flatten(),
+                previous_response_id: (allow_prev_id && omit("previous_response_id"))
+                    .then_some(spec.previous_response_id)
+                    .flatten(),
+                tool_choice: omit("tool_choice").then_some(spec.tool_choice).flatten(),
+                reasoning: omit("reasoning").then_some(spec.reasoning).flatten(),
+                prompt_cache_key: (allow_cache_key && omit("prompt_cache_key"))
+                    .then_some(spec.prompt_cache_key)
+                    .flatten(),
+                extra_json: Some(FilteredExtraMap {
+                    map: extra_map,
+                    strip_prev_id_and_store: !allow_prev_id,
+                    strip_prompt_cache_key: !allow_cache_key,
+                }),
+            };
+            bytes::Bytes::from(
+                serde_json::to_vec(&req_ref).expect("ResponseCreateRequestBytesRef serializes"),
+            )
+        } else {
+            let req_ref = ResponseCreateRequestBytesRef {
+                model: &wire_model,
+                input: spec.input,
+                instructions: spec.instructions,
+                tools: spec.tools,
+                stream: ctx.stream.then_some(true),
+                previous_response_id: allow_prev_id.then_some(spec.previous_response_id).flatten(),
+                tool_choice: spec.tool_choice,
+                reasoning: spec.reasoning,
+                prompt_cache_key: allow_cache_key.then_some(spec.prompt_cache_key).flatten(),
+                extra_json: None,
+            };
+            if let Some(extra_json) = &ctx.options.extra_json
+                && overrides_required
+            {
+                let mut val = serde_json::to_value(&req_ref)
+                    .expect("ResponseCreateRequestBytesRef serializes");
+                merge_extra_json(&mut val, extra_json);
+                if let Some(obj) = val.as_object_mut() {
+                    if !allow_prev_id {
+                        obj.remove("previous_response_id");
+                        obj.remove("store");
+                    }
+                    if !allow_cache_key {
+                        obj.remove("prompt_cache_key");
+                    }
+                }
+                bytes::Bytes::from(
+                    serde_json::to_vec(&val).expect("ResponseCreateRequest serializes"),
+                )
+            } else {
+                bytes::Bytes::from(
+                    serde_json::to_vec(&req_ref).expect("ResponseCreateRequestBytesRef serializes"),
+                )
+            }
+        };
+
+        ProviderRequestBytes {
+            url,
+            headers,
+            body,
+            rate_limit_key,
         }
     }
 
@@ -238,7 +594,7 @@ impl LlmProvider for OpenAiCompatProvider {
             .unwrap_or_default()
             .to_string();
         let output = json.get("output").cloned().unwrap_or_else(|| json!([]));
-        let usage = json.get("usage").and_then(|u| {
+        let usage = json.get("usage").map(|u| {
             let input = u.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
             let output_tokens = u.get("output_tokens").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
             let total =
@@ -254,7 +610,7 @@ impl LlmProvider for OpenAiCompatProvider {
                 reasoning_tokens: None,
             });
             usage.cost_usd = crate::costing::billed_cost_usd_from_usage_json(u);
-            Some(usage)
+            usage
         });
         Ok(NormalizedResponse {
             id,
@@ -308,12 +664,47 @@ fn merge_extra_json(body: &mut Value, extra: &Value) {
     }
 }
 
+#[derive(Deserialize)]
+struct OpenAiChatResponseEnvelope {
+    choices: Vec<OpenAiChatChoiceEnvelope>,
+    #[serde(default)]
+    usage: Option<crate::openai::Usage>,
+}
+
+#[derive(Deserialize)]
+struct OpenAiChatChoiceEnvelope {
+    message: OpenAiChatMessageEnvelope,
+    #[serde(default)]
+    finish_reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct OpenAiChatMessageEnvelope {
+    #[serde(default)]
+    content: Option<MessageContent>,
+    #[serde(default)]
+    tool_calls: Option<Vec<ToolCall>>,
+    #[serde(default)]
+    reasoning_content: Option<String>,
+    #[serde(default)]
+    reasoning: Option<Value>,
+    #[serde(default)]
+    reasoning_details: Option<Vec<Value>>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum ToolsField<'a> {
+    Raw(&'a serde_json::value::RawValue),
+    Slice(&'a [ChatTool]),
+}
+
 #[derive(Serialize)]
 struct ChatCompletionRequestRef<'a> {
     model: &'a str,
-    messages: &'a [Value],
+    messages: &'a [OpenAiWireMessage<'a>],
     #[serde(skip_serializing_if = "Option::is_none")]
-    tools: Option<&'a [ChatTool]>,
+    tools: Option<ToolsField<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_choice: Option<&'a ToolChoice>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -352,6 +743,53 @@ struct ChatCompletionRequestRef<'a> {
     reasoning_effort: Option<&'a str>,
     #[serde(flatten)]
     extra: &'a HashMap<String, Value>,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    extra_json: Option<&'a serde_json::Map<String, Value>>,
+}
+
+struct FilteredExtraMap<'a> {
+    map: &'a serde_json::Map<String, Value>,
+    strip_prev_id_and_store: bool,
+    strip_prompt_cache_key: bool,
+}
+
+impl Serialize for FilteredExtraMap<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut ser = serializer.serialize_map(None)?;
+        for (k, v) in self.map {
+            if self.strip_prev_id_and_store && (k == "previous_response_id" || k == "store") {
+                continue;
+            }
+            if self.strip_prompt_cache_key && k == "prompt_cache_key" {
+                continue;
+            }
+            ser.serialize_entry(k, v)?;
+        }
+        ser.end()
+    }
+}
+
+#[derive(Serialize)]
+struct ResponseCreateRequestBytesRef<'a> {
+    model: &'a str,
+    input: &'a crate::responses::ResponseInput,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    instructions: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<&'a [crate::responses::ResponseTool]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    previous_response_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_choice: Option<&'a ToolChoice>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning: Option<&'a crate::responses::ResponseReasoning>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_cache_key: Option<&'a str>,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    extra_json: Option<FilteredExtraMap<'a>>,
 }
 
 #[cfg(test)]
@@ -384,6 +822,7 @@ mod tests {
             messages: &[ChatMessage::text("user", "hi")],
             tools: None,
             chat_tools: None,
+            chat_tools_raw: None,
             stream: false,
             options: &options,
         };
@@ -419,6 +858,7 @@ mod tests {
             messages: &[ChatMessage::text("user", "hi")],
             tools: None,
             chat_tools: None,
+            chat_tools_raw: None,
             stream: false,
             options: &options,
         };
@@ -443,6 +883,7 @@ mod tests {
             messages: &[ChatMessage::text("user", "hi")],
             tools: None,
             chat_tools: None,
+            chat_tools_raw: None,
             stream: false,
             options: &options,
         };
@@ -543,6 +984,7 @@ mod tests {
             messages,
             tools: None,
             chat_tools: None,
+            chat_tools_raw: None,
             stream: false,
             options,
         }
@@ -633,6 +1075,7 @@ mod tests {
                 messages: &messages,
                 tools: None,
                 chat_tools: None,
+                chat_tools_raw: None,
                 stream: false,
                 options: &options,
             },
@@ -684,6 +1127,7 @@ mod tests {
                 messages: &messages,
                 tools: None,
                 chat_tools: None,
+                chat_tools_raw: None,
                 stream: false,
                 options: &options,
             },
@@ -746,6 +1190,7 @@ mod tests {
             messages,
             tools: None,
             chat_tools: None,
+            chat_tools_raw: None,
             stream: false,
             options,
         }
@@ -798,5 +1243,126 @@ mod tests {
             req.body.get("temperature").and_then(|v| v.as_f64()),
             Some(0.0)
         );
+    }
+
+    #[test]
+    fn chat_request_bytes_flattens_extra_json_without_duplicate_keys() {
+        let mut creds = ProviderCredentials::new();
+        creds.insert_key(ProviderId::OpenAi, "sk-test");
+        let model_ref = ModelRef {
+            provider: ProviderId::OpenAi,
+            capability: None,
+            model: "gpt-4o".into(),
+            raw: "openai:gpt-4o".into(),
+        };
+        let options = ChatOptions {
+            temperature: Some(0.2),
+            extra_json: Some(json!({"temperature": 0.9, "custom_flag": true})),
+            ..Default::default()
+        };
+        let messages = [ChatMessage::text("user", "hi")];
+        let req = OpenAiCompatProvider::new(ProviderId::OpenAi)
+            .build_chat_request_bytes(&openai_chat_ctx(&creds, &model_ref, &messages, &options));
+        let raw = std::str::from_utf8(&req.body).unwrap();
+        assert_eq!(raw.matches("\"temperature\"").count(), 1);
+        let parsed: Value = serde_json::from_slice(&req.body).unwrap();
+        assert_eq!(parsed["temperature"].as_f64(), Some(0.9));
+        assert_eq!(parsed["custom_flag"].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn responses_request_bytes_strips_disallowed_fields_and_flattens_extra_json() {
+        let mut creds = ProviderCredentials::new();
+        creds.insert_key(ProviderId::Groq, "gsk-test");
+        let model_ref = ModelRef {
+            provider: ProviderId::Groq,
+            capability: None,
+            model: "llama-3.3-70b-versatile".into(),
+            raw: "groq:llama-3.3-70b-versatile".into(),
+        };
+        let options = ChatOptions {
+            extra_json: Some(json!({"store": true, "top_k": 40})),
+            ..Default::default()
+        };
+        let input = crate::responses::ResponseInput::Text("hi".into());
+        let messages = [ChatMessage::text("user", "hi")];
+        let req = OpenAiCompatProvider::new(ProviderId::Groq).build_responses_request_bytes(
+            &ProviderResponsesBytesContext {
+                model_ref: &model_ref,
+                credentials: &creds,
+                body: ProviderResponsesBody::Structured(
+                    crate::providers::adapter::ResponseRequestSpec {
+                        input: &input,
+                        instructions: Some("be concise"),
+                        tools: None,
+                        previous_response_id: Some("resp_1"),
+                        tool_choice: None,
+                        reasoning: None,
+                        prompt_cache_key: Some("cache_1"),
+                    },
+                ),
+                messages: &messages,
+                tools: None,
+                stream: true,
+                options: &options,
+            },
+        );
+        let parsed: Value = serde_json::from_slice(&req.body).unwrap();
+        assert_eq!(parsed["model"].as_str(), Some("llama-3.3-70b-versatile"));
+        assert_eq!(parsed["stream"].as_bool(), Some(true));
+        assert_eq!(parsed["top_k"].as_u64(), Some(40));
+        assert!(parsed.get("previous_response_id").is_none());
+        assert!(parsed.get("store").is_none());
+        assert!(parsed.get("prompt_cache_key").is_none());
+    }
+
+    #[test]
+    fn build_chat_request_bytes_uses_cached_tools_raw_and_parses_response_bytes() {
+        let mut creds = ProviderCredentials::new();
+        creds.insert_key(ProviderId::OpenAi, "sk-test");
+        let model_ref = ModelRef {
+            provider: ProviderId::OpenAi,
+            capability: None,
+            model: "gpt-4o".into(),
+            raw: "openai:gpt-4o".into(),
+        };
+        let specs = vec![crate::tools::ToolSpec {
+            name: "echo".into(),
+            description: Some("echo text".into()),
+            parameters_schema: json!({"type": "object"}),
+            static_tool: false,
+        }];
+        let active = crate::tools::ActiveToolSet::new(specs, crate::tools::ToolMode::Standard);
+        let options = ChatOptions::default();
+        let messages = [ChatMessage::text("user", "hi")];
+        let provider = OpenAiCompatProvider::new(ProviderId::OpenAi);
+
+        let ctx_raw = ProviderRequestContext {
+            model_ref: &model_ref,
+            credentials: &creds,
+            messages: &messages,
+            tools: active.specs_for_llm(),
+            chat_tools: active.chat_tools_for_llm(),
+            chat_tools_raw: active.chat_tools_raw_for_llm(),
+            stream: false,
+            options: &options,
+        };
+        let ctx_slice = ProviderRequestContext {
+            chat_tools_raw: None,
+            ..ctx_raw
+        };
+        let req_raw: Value =
+            serde_json::from_slice(&provider.build_chat_request_bytes(&ctx_raw).body).unwrap();
+        let req_slice: Value =
+            serde_json::from_slice(&provider.build_chat_request_bytes(&ctx_slice).body).unwrap();
+        assert_eq!(req_raw, req_slice);
+
+        let resp_bytes = br#"{"id":"c1","choices":[{"index":0,"message":{"role":"assistant","content":"hi","reasoning_content":"thought"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}"#;
+        let val: Value = serde_json::from_slice(resp_bytes).unwrap();
+        let a = provider.parse_chat_response(&val).unwrap();
+        let b = provider.parse_chat_response_bytes(resp_bytes).unwrap();
+        assert_eq!(a.content, b.content);
+        assert_eq!(a.finish_reason, b.finish_reason);
+        assert_eq!(a.provider_blocks, b.provider_blocks);
     }
 }

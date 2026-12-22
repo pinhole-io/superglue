@@ -153,6 +153,11 @@ impl GraphSpec {
     /// Decode a graph. An unknown step `kind` returns [`GraphError::UnknownStep`].
     pub fn from_json(text: &str) -> Result<Self, GraphError> {
         let value: Value = serde_json::from_str(text).map_err(|_| GraphError::InvalidSpec)?;
+        Self::from_value(value)
+    }
+
+    /// Decode a graph from an already-parsed JSON value.
+    pub fn from_value(value: Value) -> Result<Self, GraphError> {
         let Some(nodes) = value.get("nodes").and_then(Value::as_array) else {
             return Err(GraphError::InvalidSpec);
         };

@@ -33,7 +33,7 @@ pub struct CaptureTap {
     stream: bool,
     max_response_bytes: usize,
     started_at: Instant,
-    ts_start: String,
+    ts_start: Option<String>,
     request: Option<Value>,
     response: Option<Value>,
     sse: Vec<String>,
@@ -56,6 +56,7 @@ impl CaptureTap {
             max_response_bytes,
         } = ctx;
         let sink = sink.filter(|s| !s.should_exclude(&user_id));
+        let ts_start = sink.as_ref().map(|_| Utc::now().to_rfc3339());
         Self {
             sink,
             request_id,
@@ -67,7 +68,7 @@ impl CaptureTap {
             stream,
             max_response_bytes,
             started_at: Instant::now(),
-            ts_start: Utc::now().to_rfc3339(),
+            ts_start,
             request: None,
             response: None,
             sse: Vec::new(),
@@ -75,6 +76,11 @@ impl CaptureTap {
             sse_truncated: false,
             finished: false,
         }
+    }
+
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.sink.is_some()
     }
 
     pub fn set_request(&mut self, request: &Value) {
@@ -104,6 +110,17 @@ impl CaptureTap {
 
     pub fn set_response(&mut self, response: &Value) {
         if self.sink.is_some() {
+            if self.max_response_bytes > 0 {
+                let len = crate::gateway::proxy::serialized_json_len(response);
+                if len > self.max_response_bytes {
+                    self.response = Some(serde_json::json!({
+                        "truncated": true,
+                        "bytes": len,
+                        "max_bytes": self.max_response_bytes,
+                    }));
+                    return;
+                }
+            }
             self.response = Some(response.clone());
         }
     }
@@ -120,7 +137,7 @@ impl CaptureTap {
         let record = CaptureRecord {
             schema: CAPTURE_SCHEMA,
             request_id: self.request_id.clone(),
-            ts_start: self.ts_start.clone(),
+            ts_start: self.ts_start.take().unwrap_or_default(),
             duration_ms: self.started_at.elapsed().as_millis() as u64,
             user_id: self.user_id.clone(),
             key_id: self.key_id.clone(),
@@ -154,7 +171,7 @@ impl CaptureTap {
         let record = CaptureRecord {
             schema: CAPTURE_SCHEMA,
             request_id: self.request_id.clone(),
-            ts_start: self.ts_start.clone(),
+            ts_start: self.ts_start.take().unwrap_or_default(),
             duration_ms: self.started_at.elapsed().as_millis() as u64,
             user_id: self.user_id.clone(),
             key_id: self.key_id.clone(),

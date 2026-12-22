@@ -88,13 +88,11 @@ pub async fn upload_file(
         return Err(FileError::UnsupportedProvider(provider));
     }
 
-    let path_buf = path.to_path_buf();
-    let bytes = tokio::task::spawn_blocking(move || std::fs::read(path_buf))
-        .await
-        .map_err(|e| FileError::Other(format!("file read task failed: {e}")))??;
-    if bytes.len() > max_bytes {
+    let metadata = tokio::fs::metadata(path).await?;
+    let meta_bytes = usize::try_from(metadata.len()).unwrap_or(usize::MAX);
+    if meta_bytes > max_bytes {
         return Err(FileError::FileTooLarge {
-            bytes: bytes.len(),
+            bytes: meta_bytes,
             max: max_bytes,
         });
     }
@@ -109,8 +107,19 @@ pub async fn upload_file(
             provider,
             file_id: String::new(),
             filename,
-            bytes: bytes.len(),
+            bytes: meta_bytes,
             purpose,
+        });
+    }
+
+    let path_buf = path.to_path_buf();
+    let bytes = tokio::task::spawn_blocking(move || std::fs::read(path_buf))
+        .await
+        .map_err(|e| FileError::Other(format!("file read task failed: {e}")))??;
+    if bytes.len() > max_bytes {
+        return Err(FileError::FileTooLarge {
+            bytes: bytes.len(),
+            max: max_bytes,
         });
     }
 
@@ -168,7 +177,13 @@ startxref\n380\n%%EOF\n"
 pub fn message_with_file_bytes(text: Option<&str>, filename: &str, bytes: &[u8]) -> ChatMessage {
     use base64::{Engine, engine::general_purpose::STANDARD};
     let mime = mime_from_filename(filename);
-    let file_data = format!("data:{};base64,{}", mime, STANDARD.encode(bytes));
+    let prefix_len = "data:".len() + mime.len() + ";base64,".len();
+    let encoded_len = base64::encoded_len(bytes.len(), true).unwrap_or(0);
+    let mut file_data = String::with_capacity(prefix_len + encoded_len);
+    file_data.push_str("data:");
+    file_data.push_str(mime);
+    file_data.push_str(";base64,");
+    STANDARD.encode_string(bytes, &mut file_data);
     let mut parts = Vec::new();
     if let Some(t) = text {
         parts.push(ContentPart::Text {

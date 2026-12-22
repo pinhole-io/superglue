@@ -21,6 +21,10 @@ pub use routes::router;
 
 pub use cli::{DbArgs, GatewayCommand, OutputFormat};
 pub use config::{GatewayConfig, TlsConfig};
+#[doc(hidden)]
+pub use db::{
+    CreateProfileParams, Database, ProfileRouteStep, RecordUsageParams, UpdateProfileParams,
+};
 pub use error::GatewayError;
 
 use std::net::SocketAddr;
@@ -30,14 +34,14 @@ use std::time::Duration;
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 use tracing::{debug, info, warn};
 
 use crate::gateway::auth::{AuthCache, AuthFailureLimiter, hash_key};
 use crate::gateway::catalog_cache::ModelCatalogCache;
-use crate::gateway::db::Database;
+use crate::gateway::proxy_provider::ProxyTargetCache;
 use crate::http::{ClientConfig, HttpClient};
 use crate::providers::ProviderCredentials;
 
@@ -56,6 +60,7 @@ pub struct GatewayState {
     pub master_key_hash: [u8; 32],
     pub(crate) auth_cache: AuthCache,
     pub(crate) auth_failures: AuthFailureLimiter,
+    pub(crate) proxy_cache: ProxyTargetCache,
     #[cfg(feature = "capture")]
     pub capture: Option<Arc<CaptureRuntime>>,
 }
@@ -97,6 +102,7 @@ impl GatewayState {
             master_key_hash,
             auth_cache: AuthCache::new(),
             auth_failures: AuthFailureLimiter::new(),
+            proxy_cache: ProxyTargetCache::new(),
             #[cfg(feature = "capture")]
             capture: None,
         })
@@ -177,13 +183,18 @@ impl TlsListener {
             .local_addr()
             .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
         let (tx, rx) = mpsc::channel(TLS_ACCEPT_QUEUE);
+        let handshake_permits = Arc::new(Semaphore::new(TLS_ACCEPT_QUEUE));
         tokio::spawn(async move {
             loop {
                 match tcp.accept().await {
                     Ok((stream, peer_addr)) => {
+                        let Ok(permit) = handshake_permits.clone().acquire_owned().await else {
+                            break;
+                        };
                         let acceptor = acceptor.clone();
                         let tx = tx.clone();
                         tokio::spawn(async move {
+                            let _permit = permit;
                             match tokio::time::timeout(
                                 TLS_HANDSHAKE_TIMEOUT,
                                 acceptor.accept(stream),

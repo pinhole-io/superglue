@@ -27,6 +27,7 @@ pub struct SpoolWriter {
     encoder: Option<GzEncoder<File>>,
     bytes_written: u64,
     opened_at: Instant,
+    line_buf: Vec<u8>,
 }
 
 impl SpoolWriter {
@@ -48,6 +49,7 @@ impl SpoolWriter {
             encoder: Some(encoder),
             bytes_written: 0,
             opened_at: Instant::now(),
+            line_buf: Vec::with_capacity(4096),
         })
     }
 
@@ -64,15 +66,16 @@ impl SpoolWriter {
     }
 
     pub fn append(&mut self, record: &CaptureRecord) -> io::Result<()> {
-        let line = record
-            .to_ndjson_line()
+        self.line_buf.clear();
+        serde_json::to_writer(&mut self.line_buf, record)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        self.line_buf.push(b'\n');
         let encoder = self
             .encoder
             .as_mut()
             .ok_or_else(|| io::Error::other("spool encoder is closed"))?;
-        encoder.write_all(&line)?;
-        self.bytes_written += line.len() as u64;
+        encoder.write_all(&self.line_buf)?;
+        self.bytes_written += self.line_buf.len() as u64;
         Ok(())
     }
 

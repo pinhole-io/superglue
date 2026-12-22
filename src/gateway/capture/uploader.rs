@@ -1,6 +1,7 @@
 //! Upload rotated spool files to S3 with retry/backoff.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use aws_sdk_s3::Client as S3Client;
@@ -8,11 +9,13 @@ use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::ServerSideEncryption;
 use aws_smithy_async::rt::sleep::TokioSleep;
 use chrono::{DateTime, Utc};
+use tokio::sync::Semaphore;
 use tracing::{info, warn};
 
 use super::CaptureConfig;
 
 const MAX_UPLOAD_ATTEMPTS: u32 = 5;
+pub(crate) const MAX_CONCURRENT_UPLOADS: usize = 4;
 
 pub async fn build_s3_client(config: &CaptureConfig) -> Result<S3Client, String> {
     let mut loader =
@@ -53,17 +56,17 @@ pub async fn upload_spool_file(
         .ok_or_else(|| "spool path has no file name".to_string())?;
     let key = s3_object_key(&config.s3_prefix, file_name, Utc::now());
     let content_type = content_type_for_file(file_name);
-    let body = tokio::fs::read(path)
-        .await
-        .map_err(|e| format!("read spool file {}: {e}", path.display()))?;
     let mut delay = Duration::from_secs(1);
     for attempt in 1..=MAX_UPLOAD_ATTEMPTS {
+        let body = ByteStream::from_path(path)
+            .await
+            .map_err(|e| format!("open spool file {}: {e}", path.display()))?;
         let mut req = client
             .put_object()
             .bucket(&config.s3_bucket)
             .key(&key)
             .content_type(content_type)
-            .body(ByteStream::from(body.clone()));
+            .body(body);
         if let Some(kms_key_id) = &config.s3_kms_key_id {
             req = req
                 .server_side_encryption(ServerSideEncryption::AwsKms)
@@ -103,7 +106,15 @@ pub async fn upload_spool_file(
     Err("upload retries exhausted".into())
 }
 
-pub async fn upload_spool_file_background(client: S3Client, config: CaptureConfig, path: PathBuf) {
+pub async fn upload_spool_file_background(
+    client: S3Client,
+    config: CaptureConfig,
+    path: PathBuf,
+    permits: Arc<Semaphore>,
+) {
+    let Ok(_permit) = permits.acquire().await else {
+        return;
+    };
     if let Err(err) = upload_spool_file(&client, &config, &path).await {
         warn!(%err, path = %path.display(), "capture spool upload failed; leaving file on disk");
     }

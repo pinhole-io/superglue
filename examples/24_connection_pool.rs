@@ -1,11 +1,14 @@
 //! Example 24: HTTP connection pool and timeout defaults.
 
-mod support;
+#[path = "support/base_url.rs"]
+mod base_url_support;
+#[path = "support/model.rs"]
+mod model_support;
 
 use std::time::Duration;
 
+use model_support::model;
 use superglue::http::ClientConfig;
-use support::model;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -28,7 +31,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = superglue::Client::builder()
         .api_key(api_key)
         .model(model())
-        .base_url(support::base_url())
+        .base_url(base_url_support::base_url())
         .connect_timeout(Duration::from_secs(30))
         .pool_max_idle_per_host(50)
         .timeout(Duration::from_secs(90))

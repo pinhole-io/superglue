@@ -25,7 +25,7 @@ async fn openai_verbose_json_returns_words() {
     let http = HttpClient::new(ClientConfig::default()).expect("http client");
     let mut creds = ProviderCredentials::new();
     creds.insert_key(ProviderId::OpenAi, "sk-test");
-    creds.insert_base_url(ProviderId::OpenAi, &server.uri());
+    creds.insert_base_url(ProviderId::OpenAi, server.uri());
 
     let transcript = transcribe(
         &http,

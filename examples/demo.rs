@@ -1,10 +1,16 @@
 //! Demo: simple client + one tool.
 
-mod support;
+#[path = "support/base_url.rs"]
+mod base_url_support;
+#[path = "support/fn_tool.rs"]
+mod fn_tool;
+#[path = "support/model.rs"]
+mod model_support;
 
+use fn_tool::FnTool;
+use model_support::model;
 use serde_json::json;
 use superglue::tools::ToolSpec;
-use support::{FnTool, model};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -54,7 +60,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = superglue::Client::builder()
         .api_key(api_key)
         .model(model())
-        .base_url(support::base_url())
+        .base_url(base_url_support::base_url())
         .system_prompt("You are a concise assistant. Use tools when relevant.")
         .build()?;
 

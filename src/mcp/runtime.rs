@@ -1,10 +1,11 @@
 //! Connect MCP servers from [`McpServersFile`] configuration.
 
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
 use chrono::Utc;
+use futures_util::future::join_all;
 
 use crate::tools::ToolRegistry;
 
@@ -39,40 +40,58 @@ pub async fn connect_enabled_servers(options: McpConnectOptions<'_>) -> McpConne
     let mut connected_ids = Vec::new();
     let mut registered_tool_names = Vec::new();
 
-    for server in enabled_servers(options.config) {
-        match connect_server(&server, options.full_registry, options.readonly_registry).await {
+    let servers = enabled_servers(options.config);
+    let results = join_all(servers.into_iter().map(|server| async move {
+        let res = connect_server(&server, options.full_registry, options.readonly_registry).await;
+        (server.id, res)
+    }))
+    .await;
+
+    let mut status_updates: Vec<(String, McpServerStatus)> = Vec::new();
+    for (server_id, res) in results {
+        match res {
             Ok(conn) => {
-                if let Some(path) = options.status_path {
-                    let _ = record_server_status(
-                        path,
-                        &server.id,
-                        &McpServerStatus {
+                if options.status_path.is_some() {
+                    status_updates.push((
+                        server_id.clone(),
+                        McpServerStatus {
                             last_connect_at: Some(Utc::now().to_rfc3339()),
                             last_connect_ok: Some(true),
                             last_connect_message: Some(format!("{} tools", conn.tool_count)),
                             last_error: None,
                         },
-                    );
+                    ));
                 }
-                connected_ids.push(server.id.clone());
+                connected_ids.push(server_id);
                 sessions.extend(conn.sessions);
                 registered_tool_names.extend(conn.registered_names);
             }
             Err(e) => {
-                if let Some(path) = options.status_path {
-                    let _ = record_server_status(
-                        path,
-                        &server.id,
-                        &McpServerStatus {
+                if options.status_path.is_some() {
+                    status_updates.push((
+                        server_id,
+                        McpServerStatus {
                             last_connect_at: Some(Utc::now().to_rfc3339()),
                             last_connect_ok: Some(false),
                             last_connect_message: None,
                             last_error: Some(e.to_string()),
                         },
-                    );
+                    ));
                 }
             }
         }
+    }
+
+    if let Some(path) = options.status_path
+        && !status_updates.is_empty()
+    {
+        let path = path.to_path_buf();
+        let _ = tokio::task::spawn_blocking(move || {
+            for (server_id, status) in status_updates {
+                let _ = record_server_status(&path, &server_id, &status);
+            }
+        })
+        .await;
     }
 
     McpConnectSummary {
@@ -99,6 +118,7 @@ async fn connect_server(
     .await?;
 
     let prefix = server.id.as_str();
+    let tools = session.list_tools().await?;
     let registered_names = if server.tools.uses_split_registration() {
         register_split_tools(
             &session,
@@ -106,17 +126,19 @@ async fn connect_server(
             readonly_registry,
             prefix,
             &server.tools,
+            &tools,
         )
         .await?
     } else {
-        let readonly_names = session
-            .register_tools(readonly_registry, Some(prefix))
+        let mut names = session
+            .register_tools_from_list(readonly_registry, Some(prefix), &tools, |_| true)
             .await?;
-        let mut full_names = session.register_tools(full_registry, Some(prefix)).await?;
-        // Merge: readonly names + any additional names registered only in full.
-        let mut names = readonly_names;
-        for n in full_names.drain(..) {
-            if !names.contains(&n) {
+        let full_names = session
+            .register_tools_from_list(full_registry, Some(prefix), &tools, |_| true)
+            .await?;
+        let mut seen: HashSet<String> = names.iter().cloned().collect();
+        for n in full_names {
+            if seen.insert(n.clone()) {
                 names.push(n);
             }
         }
@@ -146,41 +168,27 @@ async fn register_split_tools(
     full_registry: &ToolRegistry,
     readonly_registry: &ToolRegistry,
     prefix: &str,
-    tools: &McpToolPolicy,
+    tools_policy: &McpToolPolicy,
+    tools: &[rmcp::model::Tool],
 ) -> Result<Vec<String>, McpError> {
-    let readonly_set: HashMap<&str, ()> = tools
-        .readonly
-        .iter()
-        .map(|s| s.as_str())
-        .map(|s| (s, ()))
-        .collect();
-    let write_set: HashMap<&str, ()> = tools
-        .write
-        .iter()
-        .map(|s| s.as_str())
-        .map(|s| (s, ()))
-        .collect();
+    let readonly_set: HashSet<&str> = tools_policy.readonly.iter().map(String::as_str).collect();
+    let write_set: HashSet<&str> = tools_policy.write.iter().map(String::as_str).collect();
 
     let mut all_names = session
-        .register_tools_if(readonly_registry, Some(prefix), |name| {
-            readonly_set.contains_key(name)
+        .register_tools_from_list(readonly_registry, Some(prefix), tools, |name| {
+            readonly_set.contains(name)
         })
         .await?;
 
-    let write_names = session
-        .register_tools_if(full_registry, Some(prefix), |name| {
-            write_set.contains_key(name)
+    let full_names = session
+        .register_tools_from_list(full_registry, Some(prefix), tools, |name| {
+            write_set.contains(name) || readonly_set.contains(name)
         })
         .await?;
 
-    let readonly_in_full = session
-        .register_tools_if(full_registry, Some(prefix), |name| {
-            readonly_set.contains_key(name)
-        })
-        .await?;
-
-    for n in write_names.into_iter().chain(readonly_in_full) {
-        if !all_names.contains(&n) {
+    let mut seen: HashSet<String> = all_names.iter().cloned().collect();
+    for n in full_names {
+        if seen.insert(n.clone()) {
             all_names.push(n);
         }
     }

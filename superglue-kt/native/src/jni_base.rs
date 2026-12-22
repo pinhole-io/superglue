@@ -5,8 +5,11 @@ use std::time::Duration;
 
 use jni::JNIEnv;
 use jni::JavaVM;
+use jni::objects::{GlobalRef, JMethodID, JValue};
+use jni::signature::{Primitive, ReturnType};
 use jni::sys::jstring;
-use serde_json::json;
+use serde::Serialize;
+use serde_json::Value;
 use superglue::http::HttpClient;
 use tokio::runtime::Runtime;
 
@@ -131,55 +134,259 @@ pub fn effective_http(
         .map_err(|e| e.to_string())
 }
 
-pub fn completion_outcome_json(outcome: superglue::chat::CompletionOutcome) -> String {
-    let u = outcome.usage.as_ref().map(superglue::usage_to_json);
-    let messages = match serde_json::to_value(&outcome.messages) {
-        Ok(m) => m,
-        Err(e) => return format!(r#"{{"error":"messages: {e}"}}"#),
+const MAX_CACHED_TOKEN_WORKERS: usize = 8;
+
+struct TokenStreamJob {
+    jvm: Arc<JavaVM>,
+    callback: GlobalRef,
+    rx: tokio::sync::mpsc::UnboundedReceiver<String>,
+    done: std::sync::mpsc::SyncSender<()>,
+}
+
+/// Completion handle for a streamed JNI token callback job.
+pub struct TokenStreamHandle {
+    done: std::sync::mpsc::Receiver<()>,
+}
+
+impl TokenStreamHandle {
+    pub fn join(self) {
+        let _ = self.done.recv();
+    }
+}
+
+static TOKEN_WORKER_POOL: OnceLock<
+    std::sync::Mutex<Vec<std::sync::mpsc::SyncSender<TokenStreamJob>>>,
+> = OnceLock::new();
+
+fn token_worker_pool() -> &'static std::sync::Mutex<Vec<std::sync::mpsc::SyncSender<TokenStreamJob>>>
+{
+    TOKEN_WORKER_POOL.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+/// Dispatch token stream delivery onto a reusable permanently-attached JNI worker thread.
+pub fn spawn_token_stream(
+    jvm: Arc<JavaVM>,
+    callback: GlobalRef,
+    rx: tokio::sync::mpsc::UnboundedReceiver<String>,
+) -> TokenStreamHandle {
+    let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+    let mut job = TokenStreamJob {
+        jvm,
+        callback,
+        rx,
+        done: done_tx,
     };
-    let v = json!({
-        "content": outcome.content,
-        "rounds": outcome.rounds,
-        "usage": u,
-        "requestId": outcome.request_id,
-        "modelUsed": outcome.model_used,
-        "messages": messages,
-    });
-    v.to_string()
+
+    loop {
+        let pooled = {
+            let mut pool = token_worker_pool()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            pool.pop()
+        };
+        let Some(tx) = pooled else {
+            break;
+        };
+        match tx.send(job) {
+            Ok(()) => return TokenStreamHandle { done: done_rx },
+            Err(err) => job = err.0,
+        }
+    }
+
+    let (tx, job_rx) = std::sync::mpsc::sync_channel::<TokenStreamJob>(1);
+    let _ = tx.send(job);
+    std::thread::spawn(move || run_token_worker(tx, job_rx));
+    TokenStreamHandle { done: done_rx }
+}
+
+fn run_token_worker(
+    worker_tx: std::sync::mpsc::SyncSender<TokenStreamJob>,
+    job_rx: std::sync::mpsc::Receiver<TokenStreamJob>,
+) {
+    let Ok(first) = job_rx.recv() else {
+        return;
+    };
+    let worker_jvm = Arc::clone(&first.jvm);
+    let Ok(mut env) = worker_jvm.attach_current_thread_permanently() else {
+        return;
+    };
+    deliver_token_stream_with_env(&mut env, &first.callback, first.rx);
+    let _ = first.done.send(());
+
+    loop {
+        {
+            let mut pool = token_worker_pool()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if pool.len() >= MAX_CACHED_TOKEN_WORKERS {
+                return;
+            }
+            pool.push(worker_tx.clone());
+        }
+        let Ok(job) = job_rx.recv() else {
+            return;
+        };
+        if Arc::ptr_eq(&worker_jvm, &job.jvm) {
+            deliver_token_stream_with_env(&mut env, &job.callback, job.rx);
+        } else {
+            deliver_token_stream(job.jvm, job.callback, job.rx);
+        }
+        let _ = job.done.send(());
+    }
+}
+
+pub fn deliver_token_stream(
+    jvm: Arc<JavaVM>,
+    callback: GlobalRef,
+    rx: tokio::sync::mpsc::UnboundedReceiver<String>,
+) {
+    let Ok(mut env) = jvm.attach_current_thread() else {
+        return;
+    };
+    deliver_token_stream_with_env(&mut env, &callback, rx);
+}
+
+fn deliver_token_stream_with_env(
+    env: &mut JNIEnv,
+    callback: &GlobalRef,
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<String>,
+) {
+    let method_id = env
+        .get_object_class(callback)
+        .and_then(|cls| env.get_method_id(&cls, "onToken", "(Ljava/lang/String;)V"));
+    let Ok(method_id) = method_id else {
+        while let Some(delta) = rx.blocking_recv() {
+            let _: jni::errors::Result<()> = env.with_local_frame(8, |env| {
+                let jdelta = env.new_string(&delta)?;
+                env.call_method(
+                    callback,
+                    "onToken",
+                    "(Ljava/lang/String;)V",
+                    &[JValue::Object(&jdelta)],
+                )?;
+                Ok(())
+            });
+        }
+        return;
+    };
+    while let Some(first) = rx.blocking_recv() {
+        let _: jni::errors::Result<()> = env.with_local_frame(8, |env| {
+            deliver_one_token(env, callback, method_id, &first)?;
+            while let Ok(next) = rx.try_recv() {
+                deliver_one_token(env, callback, method_id, &next)?;
+            }
+            Ok(())
+        });
+    }
+}
+
+fn deliver_one_token(
+    env: &mut JNIEnv,
+    callback: &GlobalRef,
+    method_id: JMethodID,
+    delta: &str,
+) -> jni::errors::Result<()> {
+    let jdelta = env.new_string(delta)?;
+    // SAFETY: `method_id` was looked up on `callback`'s class for `(Ljava/lang/String;)V`,
+    // `jdelta` is a live local reference in the active local frame, and return type is void.
+    unsafe {
+        env.call_method_unchecked(
+            callback,
+            method_id,
+            ReturnType::Primitive(Primitive::Void),
+            &[JValue::Object(&jdelta).as_jni()],
+        )?;
+    }
+    let _ = env.delete_local_ref(jdelta);
+    Ok(())
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CompletionOutcomePayload<'a> {
+    content: &'a Option<String>,
+    rounds: u32,
+    usage: Option<Value>,
+    request_id: &'a str,
+    model_used: &'a str,
+    messages: &'a [superglue::openai::ChatMessage],
+}
+
+pub fn completion_outcome_json(outcome: superglue::chat::CompletionOutcome) -> String {
+    let usage = outcome.usage.as_ref().map(superglue::usage_to_json);
+    let payload = CompletionOutcomePayload {
+        content: &outcome.content,
+        rounds: outcome.rounds,
+        usage,
+        request_id: &outcome.request_id,
+        model_used: &outcome.model_used,
+        messages: &outcome.messages,
+    };
+    serde_json::to_string(&payload).unwrap_or_else(|e| format!(r#"{{"error":"messages: {e}"}}"#))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ResponseOutcomePayload<'a> {
+    id: &'a str,
+    content: &'a Option<String>,
+    rounds: u32,
+    usage: Option<Value>,
+    request_id: &'a str,
+    model_used: &'a str,
 }
 
 pub fn response_outcome_json(outcome: superglue::responses::ResponseOutcome) -> String {
-    let u = outcome.usage.as_ref().map(superglue::usage_to_json);
-    let v = json!({
-        "id": outcome.id,
-        "content": outcome.content,
-        "rounds": outcome.rounds,
-        "usage": u,
-        "requestId": outcome.request_id,
-        "modelUsed": outcome.model_used,
-    });
-    v.to_string()
+    let usage = outcome.usage.as_ref().map(superglue::usage_to_json);
+    let payload = ResponseOutcomePayload {
+        id: &outcome.id,
+        content: &outcome.content,
+        rounds: outcome.rounds,
+        usage,
+        request_id: &outcome.request_id,
+        model_used: &outcome.model_used,
+    };
+    serde_json::to_string(&payload).unwrap_or_else(|e| format!(r#"{{"error":"{e}"}}"#))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ResponseStreamOutcomePayload<'a> {
+    id: &'a str,
+    content: &'a str,
+    usage: Option<Value>,
+    request_id: &'a str,
+    model_used: &'a str,
 }
 
 pub fn response_stream_outcome_json(o: superglue::responses::ResponseStreamOutcome) -> String {
-    let u = o.usage.as_ref().map(superglue::usage_to_json);
-    let v = json!({
-        "id": o.id,
-        "content": o.content,
-        "usage": u,
-        "requestId": o.request_id,
-        "modelUsed": o.model_used,
-    });
-    v.to_string()
+    let usage = o.usage.as_ref().map(superglue::usage_to_json);
+    let payload = ResponseStreamOutcomePayload {
+        id: &o.id,
+        content: &o.content,
+        usage,
+        request_id: &o.request_id,
+        model_used: &o.model_used,
+    };
+    serde_json::to_string(&payload).unwrap_or_else(|e| format!(r#"{{"error":"{e}"}}"#))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StreamOutcomePayload<'a> {
+    content: &'a str,
+    finish_reason: &'a Option<String>,
+    usage: Option<Value>,
+    request_id: &'a str,
 }
 
 pub fn stream_outcome_json(o: superglue::chat::StreamOutcome) -> String {
-    let u = o.usage.as_ref().map(superglue::usage_to_json);
-    let v = json!({
-        "content": o.content,
-        "finishReason": o.finish_reason,
-        "usage": u,
-        "requestId": o.request_id,
-    });
-    v.to_string()
+    let usage = o.usage.as_ref().map(superglue::usage_to_json);
+    let payload = StreamOutcomePayload {
+        content: &o.content,
+        finish_reason: &o.finish_reason,
+        usage,
+        request_id: &o.request_id,
+    };
+    serde_json::to_string(&payload).unwrap_or_else(|e| format!(r#"{{"error":"{e}"}}"#))
 }

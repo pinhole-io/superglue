@@ -23,7 +23,7 @@ use rust_embed::Embed;
 
 use crate::gateway::GatewayState;
 use crate::gateway::auth::{
-    AuthContext, authenticate_hashed_with_expiry, extract_raw_key, hash_key, hashes_equal,
+    AuthContext, authenticate_hashed_with_expiry, extract_raw_key_str, hash_key, hashes_equal,
     master_auth_context,
 };
 use crate::gateway::error::GatewayError;
@@ -208,14 +208,14 @@ async fn authenticate_request(
     headers: &axum::http::HeaderMap,
     ip: IpAddr,
 ) -> Result<AuthContext, GatewayError> {
-    let raw = match extract_raw_key(headers) {
+    let raw = match extract_raw_key_str(headers) {
         Ok(raw) => raw,
         Err(err) => {
             state.auth_failures.record_failure(ip)?;
             return Err(err);
         }
     };
-    let candidate = hash_key(&raw);
+    let candidate = hash_key(raw);
     let master_key_hash = state.master_key_hash;
     if hashes_equal(&candidate, &master_key_hash) {
         return Ok(master_auth_context());

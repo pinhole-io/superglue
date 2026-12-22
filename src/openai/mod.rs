@@ -3,9 +3,11 @@
 #[path = "traces.rs"]
 mod traces;
 
+#[doc(hidden)]
+pub use traces::ReasoningTrace;
 pub(crate) use traces::{
-    ReasoningTrace, anthropic_content_blocks, openai_wire_messages, provider_blocks_from_chat_json,
-    reasoning_items_from_output, responses_reasoning_items,
+    OpenAiWireMessage, anthropic_content_blocks, openai_wire_messages_ref,
+    provider_blocks_from_chat_json, reasoning_items_from_output, responses_reasoning_items,
 };
 
 use std::collections::HashMap;
@@ -111,6 +113,15 @@ impl MessageContent {
             MessageContent::Parts(parts) => crate::images::parts_text_for_summary(parts),
         }
     }
+
+    /// Byte length of [`Self::text_for_summary`] without allocating.
+    #[must_use]
+    pub fn text_summary_len(&self) -> usize {
+        match self {
+            MessageContent::Text(s) => s.len(),
+            MessageContent::Parts(parts) => crate::images::parts_text_summary_len(parts),
+        }
+    }
 }
 
 impl From<String> for MessageContent {
@@ -129,7 +140,7 @@ impl From<&str> for MessageContent {
 // Messages
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ChatMessage {
     /// "system" | "developer" | "user" | "assistant" | "tool" | "function"
     pub role: String,
@@ -158,20 +169,6 @@ impl ChatMessage {
         ChatMessage {
             role: role.into(),
             content: Some(MessageContent::Text(content.into())),
-            tool_calls: None,
-            tool_call_id: None,
-            name: None,
-            refusal: None,
-            provider_blocks: None,
-        }
-    }
-}
-
-impl Default for ChatMessage {
-    fn default() -> Self {
-        Self {
-            role: String::new(),
-            content: None,
             tool_calls: None,
             tool_call_id: None,
             name: None,

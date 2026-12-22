@@ -1,8 +1,9 @@
 //! Wave runner. Ready nodes in one wave start together.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use serde_json::{Map, Value};
 use tokio::task::JoinSet;
@@ -43,7 +44,21 @@ impl Graph {
         input: Value,
         depth: u32,
     ) -> Pin<Box<dyn Future<Output = Result<GraphRun, GraphError>> + Send + 'a>> {
-        Box::pin(self.execute_at(client, input, depth))
+        Box::pin(self.execute_at(client, input, depth, true))
+    }
+
+    pub(crate) fn execute_value<'a>(
+        &'a self,
+        client: &'a Client,
+        input: Value,
+        depth: u32,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, GraphError>> + Send + 'a>> {
+        Box::pin(async move {
+            Ok(self
+                .execute_at(client, input, depth, false)
+                .await?
+                .into_value())
+        })
     }
 
     async fn execute_at(
@@ -51,6 +66,7 @@ impl Graph {
         client: &Client,
         input: Value,
         depth: u32,
+        render_trace: bool,
     ) -> Result<GraphRun, GraphError> {
         let Value::Object(mut state) = input else {
             return Err(GraphError::InputType);
@@ -65,7 +81,7 @@ impl Graph {
             status: vec![Status::Pending; self.nodes.len()],
             runs: vec![0; self.nodes.len()],
         };
-        let mut taken = HashSet::new();
+        let mut taken = render_trace.then(HashSet::new);
         for (place, node) in self.nodes.iter().enumerate() {
             if node.depends.is_empty() && !self.incoming.contains(&node.id) {
                 run.status[place] = Status::Active;
@@ -82,15 +98,22 @@ impl Graph {
             if client.is_graph_cancelled() {
                 return Err(GraphError::Cancelled);
             }
-            let snapshot = Value::Object(state.clone());
+            let snapshot = Arc::new(Value::Object(state.clone()));
             let patches = run_wave(client, self, &ready, snapshot, depth).await?;
-            apply_patches(&mut state, &patches)?;
-            let merged = Value::Object(state.clone());
-            select_routes(self, &ready, &patches, &merged, &mut run, &mut taken)?;
+            apply_patches(&mut state, patches)?;
+            let merged = Value::Object(std::mem::take(&mut state));
+            select_routes(self, &ready, &merged, &mut run, taken.as_mut())?;
+            let Value::Object(next_state) = merged else {
+                unreachable!("merged was constructed from Value::Object");
+            };
+            state = next_state;
         }
 
         let value = read_output(self, &run, &Value::Object(state))?;
-        let mermaid = trace::render(self, &run.runs, &taken);
+        let mermaid = match taken {
+            Some(ref taken) => trace::render(self, &run.runs, taken),
+            None => String::new(),
+        };
         Ok(GraphRun::new(value, mermaid))
     }
 }
@@ -161,14 +184,13 @@ fn prospects(graph: &Graph, run: &RunState) -> Vec<Prospect> {
             prospect[place] = Prospect::Shut;
         }
     }
-    let sources = sources_of(graph);
-    settle_prospects(graph, run, &sources, &mut prospect);
+    settle_prospects(graph, run, &graph.sources, &mut prospect);
     for place in &mut prospect {
         if *place == Prospect::Unknown {
             *place = Prospect::Shut;
         }
     }
-    promote_open(graph, run, &sources, &mut prospect);
+    promote_open(graph, run, &graph.sources, &mut prospect);
     prospect
 }
 
@@ -293,39 +315,19 @@ fn route_prospect(
     }
 }
 
-fn sources_of(graph: &Graph) -> Vec<Vec<usize>> {
-    let mut sources = vec![Vec::new(); graph.nodes.len()];
-    for (place, node) in graph.nodes.iter().enumerate() {
-        for route in &node.routes {
-            for target in route.targets() {
-                if let Some(&target_place) = graph.index.get(target) {
-                    sources[target_place].push(place);
-                }
-            }
-        }
-        for target in &node.otherwise {
-            if let Some(&target_place) = graph.index.get(target) {
-                sources[target_place].push(place);
-            }
-        }
-    }
-    sources
-}
-
 async fn run_wave(
     client: &Client,
     graph: &Graph,
     ready: &[usize],
-    snapshot: Value,
+    snapshot: Arc<Value>,
     depth: u32,
 ) -> Result<Vec<(usize, String, Value)>, GraphError> {
     let mut set = JoinSet::new();
-    for place in ready {
-        let place = *place;
+    for &place in ready {
         let node = &graph.nodes[place];
         let step = node.step.clone();
         let write = node.write.clone();
-        let state = snapshot.clone();
+        let state = Arc::clone(&snapshot);
         let client = client.clone();
         set.spawn(async move {
             let value = step.execute(&client, &state, depth).await?;
@@ -341,16 +343,18 @@ async fn run_wave(
 
 fn apply_patches(
     state: &mut Map<String, Value>,
-    patches: &[(usize, String, Value)],
+    patches: Vec<(usize, String, Value)>,
 ) -> Result<(), GraphError> {
-    let mut seen = HashSet::new();
-    for (_, key, _) in patches {
-        if !seen.insert(key.clone()) {
-            return Err(GraphError::StateConflict(key.clone()));
+    {
+        let mut seen = HashSet::with_capacity(patches.len());
+        for (_, key, _) in &patches {
+            if !seen.insert(key.as_str()) {
+                return Err(GraphError::StateConflict(key.clone()));
+            }
         }
     }
     for (_, key, value) in patches {
-        state.insert(key.clone(), value.clone());
+        state.insert(key, value);
     }
     Ok(())
 }
@@ -358,20 +362,15 @@ fn apply_patches(
 fn select_routes(
     graph: &Graph,
     ready: &[usize],
-    patches: &[(usize, String, Value)],
     state: &Value,
     run: &mut RunState,
-    taken: &mut HashSet<(usize, usize)>,
+    mut taken: Option<&mut HashSet<(usize, usize)>>,
 ) -> Result<(), GraphError> {
-    let written: HashMap<usize, &Value> = patches
-        .iter()
-        .map(|(place, _, value)| (*place, value))
-        .collect();
-    for place in ready {
-        let node = &graph.nodes[*place];
-        run.runs[*place] += 1;
-        run.status[*place] = Status::Pending;
-        let Some(value) = written.get(place) else {
+    for &place in ready {
+        let node = &graph.nodes[place];
+        run.runs[place] += 1;
+        run.status[place] = Status::Pending;
+        let Some(value) = state.get(&node.write) else {
             continue;
         };
         let mut selected: Option<usize> = None;
@@ -381,17 +380,21 @@ fn select_routes(
                 break;
             }
         }
-        let targets = if let Some(slot) = selected {
-            taken.insert((*place, slot));
-            node.routes[slot].targets().to_vec()
+        let targets: &[String] = if let Some(slot) = selected {
+            if let Some(taken) = taken.as_deref_mut() {
+                taken.insert((place, slot));
+            }
+            node.routes[slot].targets()
         } else if !node.otherwise.is_empty() {
-            taken.insert((*place, node.routes.len()));
-            node.otherwise.clone()
+            if let Some(taken) = taken.as_deref_mut() {
+                taken.insert((place, node.routes.len()));
+            }
+            &node.otherwise
         } else {
-            Vec::new()
+            &[]
         };
         for target in targets {
-            let Some(&target_place) = graph.index.get(&target) else {
+            let Some(&target_place) = graph.index.get(target) else {
                 continue;
             };
             let target_node = &graph.nodes[target_place];

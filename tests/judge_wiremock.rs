@@ -12,10 +12,12 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn no_retry_http() -> HttpClient {
-    let mut config = ClientConfig::default();
-    config.retry = RetryPolicy {
-        max_retries: 0,
-        ..RetryPolicy::default()
+    let config = ClientConfig {
+        retry: RetryPolicy {
+            max_retries: 0,
+            ..RetryPolicy::default()
+        },
+        ..ClientConfig::default()
     };
     HttpClient::new(config).expect("http")
 }

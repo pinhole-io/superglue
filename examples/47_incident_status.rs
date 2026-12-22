@@ -8,14 +8,18 @@
 //! A pass publishes it. A failure rewrites it once.
 //! The second judge publishes the rewrite or holds it for a person.
 
-mod support;
+#[path = "support/base_url.rs"]
+mod base_url_support;
+#[path = "support/model.rs"]
+mod model_support;
 
+use base_url_support::base_url;
+use model_support::model;
 use serde_json::json;
 use superglue::agents::AgentSpec;
 use superglue::graph::{Graph, GraphError};
 use superglue::judge::{JudgeBuilder, JudgeConfig, OnError};
 use superglue::providers::ProviderId;
-use support::{base_url, model};
 
 const NOTES: &[&str] = &[
     "Checkout error rate rose to 8% at 14:10 UTC. The payments API returned HTTP 504.",

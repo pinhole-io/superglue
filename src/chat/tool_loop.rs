@@ -2,6 +2,7 @@
 
 use super::stream_tools;
 use std::future::Future;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use futures_util::StreamExt;
@@ -22,7 +23,7 @@ use crate::guardrails::{GuardrailError, GuardrailOutcome, GuardrailRegistry, Gua
 use crate::hooks::{HookRegistry, HookStage};
 use crate::http::{
     Error as HttpError, HttpClient,
-    sse::{HeartbeatAction, HeartbeatWatch, SseParser},
+    sse::{HeartbeatAction, HeartbeatWatch, SseCallbackError, SseParser},
 };
 use crate::openai::{ChatCompletionChunk, ChatMessage, MessageContent};
 use crate::proto;
@@ -50,6 +51,7 @@ fn tool_round_closes(messages: &[crate::openai::ChatMessage]) -> bool {
                 .content
                 .as_ref()
                 .and_then(|content| content.as_text())
+                .filter(|text| text.contains("close_tools"))
                 .and_then(|text| serde_json::from_str::<Value>(text).ok())
                 .and_then(|value| value.get("close_tools").and_then(Value::as_bool))
                 .unwrap_or(false)
@@ -75,12 +77,59 @@ pub type RoundBoundary = Arc<
         + Sync,
 >;
 
+type StreamToolFut<'a> =
+    Pin<Box<dyn Future<Output = Result<(String, ChatMessage), ChatError>> + Send + 'a>>;
+
+/// Callbacks invoked for streamed assistant text and reasoning text.
+pub struct StreamCallbacks<FO, FR> {
+    /// Receives each assistant text delta.
+    pub on_delta: FO,
+    /// Receives each reasoning text delta.
+    pub on_reasoning_delta: FR,
+}
+
+impl<FO, FR> StreamCallbacks<FO, FR> {
+    /// Construct callbacks from the two delta handlers.
+    #[must_use]
+    pub fn new(on_delta: FO, on_reasoning_delta: FR) -> Self {
+        Self {
+            on_delta,
+            on_reasoning_delta,
+        }
+    }
+}
+
+/// Stream handlers plus an optional round-boundary hook.
+pub struct StreamToolHandlers<FO, FR> {
+    /// Text and reasoning callbacks.
+    pub callbacks: StreamCallbacks<FO, FR>,
+    /// Optional messages injected at each safe round boundary.
+    pub round_boundary: Option<RoundBoundary>,
+}
+
+impl<FO, FR> StreamToolHandlers<FO, FR> {
+    /// Construct handlers with no round boundary.
+    #[must_use]
+    pub fn new(callbacks: StreamCallbacks<FO, FR>) -> Self {
+        Self {
+            callbacks,
+            round_boundary: None,
+        }
+    }
+}
+
+impl<FO, FR> From<StreamCallbacks<FO, FR>> for StreamToolHandlers<FO, FR> {
+    fn from(callbacks: StreamCallbacks<FO, FR>) -> Self {
+        Self::new(callbacks)
+    }
+}
+
 /// Stream a chat completion with multi-round tool execution (SSE).
 ///
-/// Text deltas are forwarded to `on_delta`. Reasoning text goes to
-/// `on_reasoning_delta`. Tool rounds mirror [`complete_with_tools`].
+/// Text deltas are forwarded to `callbacks.on_delta`. Reasoning text goes to
+/// `callbacks.on_reasoning_delta`. Tool rounds mirror [`complete_with_tools`].
 #[instrument(
-    skip(http, registry, hooks, guardrails, caller_messages, options, on_delta, on_reasoning_delta),
+    skip(http, registry, hooks, guardrails, caller_messages, options, callbacks),
     fields(model = %options.model)
 )]
 pub async fn stream_complete_with_tools<FO, FR>(
@@ -90,8 +139,7 @@ pub async fn stream_complete_with_tools<FO, FR>(
     guardrails: &GuardrailRegistry,
     caller_messages: Vec<ChatMessage>,
     options: &ChatOptions,
-    on_delta: FO,
-    on_reasoning_delta: FR,
+    callbacks: StreamCallbacks<FO, FR>,
 ) -> Result<StreamToolOutcome, ChatError>
 where
     FO: FnMut(String) + Send,
@@ -104,9 +152,7 @@ where
         guardrails,
         caller_messages,
         options,
-        on_delta,
-        on_reasoning_delta,
-        None,
+        StreamToolHandlers::from(callbacks),
     )
     .await
 }
@@ -119,14 +165,20 @@ pub async fn stream_complete_with_tools_at_boundary<FO, FR>(
     guardrails: &GuardrailRegistry,
     caller_messages: Vec<ChatMessage>,
     options: &ChatOptions,
-    mut on_delta: FO,
-    mut on_reasoning_delta: FR,
-    round_boundary: Option<RoundBoundary>,
+    handlers: StreamToolHandlers<FO, FR>,
 ) -> Result<StreamToolOutcome, ChatError>
 where
     FO: FnMut(String) + Send,
     FR: FnMut(String) + Send,
 {
+    let StreamToolHandlers {
+        callbacks,
+        round_boundary,
+    } = handlers;
+    let StreamCallbacks {
+        mut on_delta,
+        mut on_reasoning_delta,
+    } = callbacks;
     let start = Instant::now();
     let request_id = options
         .request_id
@@ -157,10 +209,10 @@ where
         let (outcome, guard_name) = guardrails.run_input(&last_user).await;
         match outcome {
             GuardrailOutcome::Allow(transformed) => {
-                if transformed != last_user {
-                    if let Some(msg) = messages.iter_mut().rev().find(|m| m.role == "user") {
-                        msg.content = Some(MessageContent::Text(transformed));
-                    }
+                if transformed != last_user
+                    && let Some(msg) = messages.iter_mut().rev().find(|m| m.role == "user")
+                {
+                    msg.content = Some(MessageContent::Text(transformed));
                 }
             }
             GuardrailOutcome::Block(reason) => {
@@ -188,8 +240,9 @@ where
     let loop_guard = new_tool_loop_guard();
     let mut last_prefix_hash = None;
 
-    let mut all_specs = registry.list_specs().await;
+    let (mut all_specs, specs_rev) = registry.list_specs_with_revision().await;
     let mut active_set = ActiveToolSet::new(all_specs.clone(), options.tool_mode);
+    active_set.registry_revision = Some(specs_rev);
     active_set.restore_routed_from_messages(&messages);
     let mut closing = false;
     let mut stream_code_allowlist: Option<Arc<HashSet<String>>> =
@@ -214,49 +267,59 @@ where
         }
         api_calls += 1;
 
-        let last_user = messages
-            .iter()
-            .rev()
-            .find(|m| m.role == "user")
-            .and_then(|m| m.content.as_ref())
-            .and_then(|c| c.as_text().map(str::to_string))
-            .unwrap_or_default();
-        hooks
-            .run(
-                HookStage::PreCompletion,
-                observation_hook_ctx(
+        let mut last_user_cache: Option<String> = None;
+        let last_user_ref = |msgs: &[ChatMessage]| -> String {
+            msgs.iter()
+                .rev()
+                .find(|m| m.role == "user")
+                .and_then(|m| m.content.as_ref())
+                .and_then(|c| c.as_text().map(str::to_string))
+                .unwrap_or_default()
+        };
+        if !hooks.is_empty_for(&HookStage::PreCompletion).await {
+            let last_user = last_user_ref(&messages);
+            last_user_cache = Some(last_user.clone());
+            hooks
+                .run(
                     HookStage::PreCompletion,
-                    last_user.clone(),
-                    &request_id,
-                    api_calls,
-                    &options.model,
-                ),
-            )
-            .await
-            .map_err(|e| fail_partial(ChatError::Hook(e), &messages, injected_prefix))?;
+                    observation_hook_ctx(
+                        HookStage::PreCompletion,
+                        last_user,
+                        &request_id,
+                        api_calls,
+                        &options.model,
+                    ),
+                )
+                .await
+                .map_err(|e| fail_partial(ChatError::Hook(e), &messages, injected_prefix))?;
+        }
 
         maybe_summarize_messages(
-            http,
-            &credentials,
             &mut messages,
-            &options.summarize_context,
-            options.aaak_compression_enabled,
-            options.aaak_compression_model.as_deref(),
-            &options.model,
-            options,
-            &request_id,
-            last_prompt_tokens,
+            super::SummarizeMessagesCall {
+                http,
+                credentials: &credentials,
+                config: &options.summarize_context,
+                aaak_enabled: options.aaak_compression_enabled,
+                aaak_model: options.aaak_compression_model.as_deref(),
+                summarize_model: &options.model,
+                options,
+                request_id: &request_id,
+                last_prompt_tokens,
+            },
         )
         .await
         .map_err(|e| fail_partial(e, &messages, injected_prefix))?;
 
-        emit_safe(options.status_emitter.as_ref(), {
-            let mut ev =
-                ProcessEvent::new(ProcessEventKind::LlmCallStart, &request_id, &options.model);
-            ev.round = api_calls;
-            ev
-        })
-        .await;
+        if options.status_emitter.is_some() {
+            emit_safe(options.status_emitter.as_ref(), {
+                let mut ev =
+                    ProcessEvent::new(ProcessEventKind::LlmCallStart, &request_id, &options.model);
+                ev.round = api_calls;
+                ev
+            })
+            .await;
+        }
 
         if refresh_available_tools(registry, &mut all_specs, &mut active_set, options.tool_mode)
             .await
@@ -274,6 +337,11 @@ where
         } else {
             active_set.chat_tools_for_llm()
         };
+        let chat_tools_raw = if closing {
+            None
+        } else {
+            active_set.chat_tools_raw_for_llm()
+        };
         log_prefix_guard(options, tool_specs, &mut last_prefix_hash);
         let request_messages = messages_with_volatile_suffix(options, &messages);
         notify_llm_payload(options, api_calls, &request_id, &request_messages);
@@ -288,16 +356,17 @@ where
             tool_specs,
             &params,
         );
-        let (mut byte_stream, model_ref) = match provider_chat_stream(
+        let (mut byte_stream, model_ref) = match provider_chat_stream(ProviderChatCall {
             http,
-            &credentials,
-            &request_messages,
+            credentials: &credentials,
+            messages: &request_messages,
             tool_specs,
             chat_tools,
+            chat_tools_raw,
             options,
-            &request_id,
-            api_calls,
-        )
+            request_id: &request_id,
+            round: api_calls,
+        })
         .await
         {
             Ok(stream) => stream,
@@ -325,18 +394,11 @@ where
 
         let mut parser = SseParser::new();
         let mut progress = HeartbeatWatch::new(http.config.stream_idle_timeout);
-        let mut round_content = String::new();
+        let mut round_content = String::with_capacity(512);
         let mut tool_dispatch = stream_tools::StreamingToolDispatch::new();
         let mut completed_tools: BTreeMap<String, ChatMessage> = BTreeMap::new();
         let mut dispatched_tool_ids: BTreeMap<String, ()> = BTreeMap::new();
-        let mut in_flight: FuturesUnordered<
-            Pin<
-                Box<
-                    dyn std::future::Future<Output = Result<(String, ChatMessage), ChatError>>
-                        + Send,
-                >,
-            >,
-        > = FuturesUnordered::new();
+        let mut in_flight: FuturesUnordered<StreamToolFut<'_>> = FuturesUnordered::new();
         let mut dispatch_ctx = DispatchCtx {
             hooks,
             registry,
@@ -416,17 +478,137 @@ where
                             continue;
                         }
                     };
-                    let text = String::from_utf8_lossy(&bytes);
-                    let events = parser
-                        .push_str(&text)
-                        .map_err(|e| {
-                            fail_partial(
-                                ChatError::Http(HttpError::InvalidJson(e.to_string())),
-                                &messages,
-                                injected_prefix,
-                            )
+                    let mut pending_reasoning: Vec<String> = Vec::new();
+                    let sse_outcome = parser
+                        .push_bytes_with(&bytes, |event| {
+                            if event.event == Some("error") {
+                                return Err(ChatError::Api(format!(
+                                    "stream error event: {}",
+                                    event.data.trim()
+                                )));
+                            }
+                            let data = event.data.trim();
+                            if data == "[DONE]" {
+                                stream_done = true;
+                                return Ok(ControlFlow::Break(()));
+                            }
+                            if data.is_empty() {
+                                return Ok(ControlFlow::Continue(()));
+                            }
+                            if is_anthropic {
+                                if let Some(delta) = anthropic_acc
+                                    .apply_sse_data(data)
+                                    .map_err(ChatError::Serde)?
+                                {
+                                    match delta {
+                                        crate::providers::anthropic_stream::AnthropicStreamDelta::Text(
+                                            t,
+                                        ) => {
+                                            round_content.push_str(&t);
+                                            on_delta(t);
+                                        }
+                                        crate::providers::anthropic_stream::AnthropicStreamDelta::Thinking(
+                                            t,
+                                        ) => {
+                                            on_reasoning_delta(t.clone());
+                                            if options.status_emitter.is_some() {
+                                                pending_reasoning.push(t);
+                                            }
+                                        }
+                                    }
+                                }
+                                // Anthropic never sends `[DONE]`; stop at `message_stop`
+                                // rather than waiting for the socket to close.
+                                if anthropic_acc.is_terminal() {
+                                    stream_done = true;
+                                    return Ok(ControlFlow::Break(()));
+                                }
+                            } else if let Some(fast) = try_parse_fast_chat_chunk(data) {
+                                if let FastChatChunkResult::One(choice) = fast {
+                                    reasoning_trace.observe_text_fields(
+                                        choice.delta.reasoning_content.as_deref(),
+                                        choice.delta.reasoning.as_deref(),
+                                    );
+                                    if let Some(text) = choice.delta.reasoning_text() {
+                                        on_reasoning_delta(text.to_string());
+                                        if options.status_emitter.is_some() {
+                                            pending_reasoning.push(text.to_string());
+                                        }
+                                    }
+                                    if let Some(fr) = choice.finish_reason {
+                                        round_finish = Some(fr.into_owned());
+                                    }
+                                    if let Some(delta) = choice.delta.content
+                                        && !delta.is_empty()
+                                    {
+                                        round_content.push_str(&delta);
+                                        on_delta(delta.into_owned());
+                                    }
+                                }
+                            } else {
+                                let chunk: ChatCompletionChunk =
+                                    serde_json::from_str(data).map_err(ChatError::Serde)?;
+                                for choice in &chunk.choices {
+                                    reasoning_trace.observe_delta(&choice.delta);
+                                    if let Some(text) = choice.delta.reasoning_text() {
+                                        on_reasoning_delta(text.clone());
+                                        if options.status_emitter.is_some() {
+                                            pending_reasoning.push(text);
+                                        }
+                                    }
+                                }
+                                let prev_len = round_content.len();
+                                let ready = stream_tools::apply_openai_chunk(
+                                    &chunk,
+                                    &mut round_content,
+                                    &mut tool_dispatch,
+                                    &mut round_finish,
+                                    &mut round_usage,
+                                );
+                                if round_content.len() > prev_len {
+                                    on_delta(round_content[prev_len..].to_string());
+                                }
+                                if !active_set.has_router() {
+                                    for tc in ready {
+                                        push_early_stream_tool(
+                                            tc,
+                                            &mut in_flight,
+                                            &mut dispatched_tool_ids,
+                                            dispatch_ctx.clone(),
+                                        );
+                                    }
+                                }
+                            }
+                            Ok(ControlFlow::Continue(()))
+                        })
+                        .map_err(|err| {
+                            let chat_err = match err {
+                                SseCallbackError::Parse(e) => {
+                                    ChatError::Http(HttpError::InvalidJson(e.to_string()))
+                                }
+                                SseCallbackError::Callback(e) => e,
+                            };
+                            fail_partial(chat_err, &messages, injected_prefix)
                         })?;
-                    match progress.observe(&parser, &events, round_finish.is_some()) {
+
+                    if !pending_reasoning.is_empty() {
+                        for text in pending_reasoning.drain(..) {
+                            emit_reasoning_delta(
+                                options.status_emitter.as_ref(),
+                                &request_id,
+                                &options.model,
+                                api_calls,
+                                &text,
+                            )
+                            .await;
+                        }
+                    }
+
+                    match progress.observe_chunk(
+                        &parser,
+                        sse_outcome.saw_model_event,
+                        round_finish.is_some(),
+                    ) {
                         HeartbeatAction::Ignore => continue,
                         HeartbeatAction::Finish => {
                             stream_done = true;
@@ -455,105 +637,6 @@ where
                             continue;
                         }
                         HeartbeatAction::Model => {}
-                    }
-
-                    for event in events {
-                        if event.event.as_deref() == Some("error") {
-                            return Err(fail_partial(
-                                ChatError::Api(format!(
-                                    "stream error event: {}",
-                                    event.data.trim()
-                                )),
-                                &messages,
-                                injected_prefix,
-                            ));
-                        }
-                        let data = event.data.trim();
-                        if data == "[DONE]" {
-                            stream_done = true;
-                            break;
-                        }
-                        if data.is_empty() {
-                            continue;
-                        }
-                        if is_anthropic {
-                            if let Some(delta) = anthropic_acc
-                                .apply_sse_data(data)
-                                .map_err(|e| {
-                                    fail_partial(ChatError::Serde(e), &messages, injected_prefix)
-                                })?
-                            {
-                                match delta {
-                                    crate::providers::anthropic_stream::AnthropicStreamDelta::Text(
-                                        t,
-                                    ) => {
-                                        round_content.push_str(&t);
-                                        on_delta(t);
-                                    }
-                                    crate::providers::anthropic_stream::AnthropicStreamDelta::Thinking(
-                                        t,
-                                    ) => {
-                                        on_reasoning_delta(t.clone());
-                                        emit_reasoning_delta(
-                                            options.status_emitter.as_ref(),
-                                            &request_id,
-                                            &options.model,
-                                            api_calls,
-                                            &t,
-                                        )
-                                        .await;
-                                    }
-                                }
-                            }
-                            // Anthropic never sends `[DONE]`; stop at `message_stop`
-                            // rather than waiting for the socket to close.
-                            if crate::providers::anthropic_stream::AnthropicStreamAccumulator::
-                                is_terminal_sse_data(data)
-                            {
-                                stream_done = true;
-                                break;
-                            }
-                        } else {
-                            let chunk: ChatCompletionChunk = serde_json::from_str(data)
-                                .map_err(|e| {
-                                    fail_partial(ChatError::Serde(e), &messages, injected_prefix)
-                                })?;
-                            for choice in &chunk.choices {
-                                reasoning_trace.observe_delta(&choice.delta);
-                                if let Some(text) = choice.delta.reasoning_text() {
-                                    on_reasoning_delta(text.clone());
-                                    emit_reasoning_delta(
-                                        options.status_emitter.as_ref(),
-                                        &request_id,
-                                        &options.model,
-                                        api_calls,
-                                        &text,
-                                    )
-                                    .await;
-                                }
-                            }
-                            let prev_len = round_content.len();
-                            let ready = stream_tools::apply_openai_chunk(
-                                &chunk,
-                                &mut round_content,
-                                &mut tool_dispatch,
-                                &mut round_finish,
-                                &mut round_usage,
-                            );
-                            if round_content.len() > prev_len {
-                                on_delta(round_content[prev_len..].to_string());
-                            }
-                            if !active_set.has_router() {
-                                for tc in ready {
-                                    push_early_stream_tool(
-                                        tc,
-                                        &mut in_flight,
-                                        &mut dispatched_tool_ids,
-                                        dispatch_ctx.clone(),
-                                    );
-                                }
-                            }
-                        }
                     }
                 }
             }
@@ -608,23 +691,26 @@ where
             round.usage.as_ref(),
         );
 
-        let tool_call_count = round
-            .tool_calls
-            .iter()
-            .filter(|tc| tc.kind == "function")
-            .count() as u32;
-        emit_safe(options.status_emitter.as_ref(), {
-            let mut ev = ProcessEvent::new(ProcessEventKind::LlmCallEnd, &request_id, &model_used);
-            ev.round = api_calls;
-            ev.tool_call_count = tool_call_count;
-            ev.usage = round.usage.clone();
-            ev.estimated_cost_usd = ev
-                .usage
-                .as_mut()
-                .map(|u| apply_resolved_cost_usd(&model_used, u, u.cost_usd));
-            ev
-        })
-        .await;
+        if options.status_emitter.is_some() {
+            let tool_call_count = round
+                .tool_calls
+                .iter()
+                .filter(|tc| tc.kind == "function")
+                .count() as u32;
+            emit_safe(options.status_emitter.as_ref(), {
+                let mut ev =
+                    ProcessEvent::new(ProcessEventKind::LlmCallEnd, &request_id, &model_used);
+                ev.round = api_calls;
+                ev.tool_call_count = tool_call_count;
+                ev.usage = round.usage;
+                ev.estimated_cost_usd = ev
+                    .usage
+                    .as_mut()
+                    .map(|u| apply_resolved_cost_usd(&model_used, u, u.cost_usd));
+                ev
+            })
+            .await;
+        }
 
         if let Some(ref u) = round.usage {
             if u.prompt_tokens > 0 {
@@ -636,19 +722,21 @@ where
             ));
         }
 
-        hooks
-            .run(
-                HookStage::PostCompletion,
-                observation_hook_ctx(
+        if !hooks.is_empty_for(&HookStage::PostCompletion).await {
+            hooks
+                .run(
                     HookStage::PostCompletion,
-                    round.content.clone(),
-                    &request_id,
-                    api_calls,
-                    &model_used,
-                ),
-            )
-            .await
-            .map_err(|e| fail_partial(ChatError::Hook(e), &messages, injected_prefix))?;
+                    observation_hook_ctx(
+                        HookStage::PostCompletion,
+                        round.content.clone(),
+                        &request_id,
+                        api_calls,
+                        &model_used,
+                    ),
+                )
+                .await
+                .map_err(|e| fail_partial(ChatError::Hook(e), &messages, injected_prefix))?;
+        }
 
         // Groq (and some weaker models) intermittently finish with stop + empty
         // content and no tool_calls. Retry the same messages once before failing.
@@ -698,8 +786,11 @@ where
 
         if !closing && !round.tool_calls.is_empty() {
             if active_set.has_router() && is_router_call(&round.tool_calls) {
-                let query =
-                    router_query_from_calls(&round.tool_calls).unwrap_or_else(|| last_user.clone());
+                let query = router_query_from_calls(&round.tool_calls).unwrap_or_else(|| {
+                    last_user_cache
+                        .take()
+                        .unwrap_or_else(|| last_user_ref(&messages))
+                });
                 let user_context = user_context_for_route(&messages, &query);
                 let matched = resolve_tool_route(
                     http,
@@ -719,27 +810,32 @@ where
                     stream_code_allowlist = Some(Arc::new(active_set.code_allowlist()));
                     dispatch_ctx.code_allowlist = stream_code_allowlist.clone();
                 }
-                let matched_names: Vec<String> = if active_set.mode() == ToolMode::Code {
-                    active_set.code_allowlist().into_iter().collect()
-                } else {
-                    active_set
-                        .specs_for_llm()
-                        .unwrap_or(&[])
-                        .iter()
-                        .filter(|s| !s.static_tool && s.name != crate::tools::ROUTER_TOOL_NAME)
-                        .map(|s| s.name.clone())
-                        .collect()
-                };
-                emit_safe(options.status_emitter.as_ref(), {
-                    let mut ev =
-                        ProcessEvent::new(ProcessEventKind::ToolRoute, &request_id, route_model);
-                    ev.round = api_calls;
-                    ev.metadata.insert("route_query".to_string(), query.clone());
-                    ev.metadata
-                        .insert("matched_tools".to_string(), matched_names.join(","));
-                    ev
-                })
-                .await;
+                if options.status_emitter.is_some() {
+                    let matched_names: Vec<String> = if active_set.mode() == ToolMode::Code {
+                        active_set.code_allowlist().into_iter().collect()
+                    } else {
+                        active_set
+                            .specs_for_llm()
+                            .unwrap_or(&[])
+                            .iter()
+                            .filter(|s| !s.static_tool && s.name != crate::tools::ROUTER_TOOL_NAME)
+                            .map(|s| s.name.clone())
+                            .collect()
+                    };
+                    emit_safe(options.status_emitter.as_ref(), {
+                        let mut ev = ProcessEvent::new(
+                            ProcessEventKind::ToolRoute,
+                            &request_id,
+                            route_model,
+                        );
+                        ev.round = api_calls;
+                        ev.metadata.insert("route_query".to_string(), query.clone());
+                        ev.metadata
+                            .insert("matched_tools".to_string(), matched_names.join(","));
+                        ev
+                    })
+                    .await;
+                }
                 if let Some(catalog) = catalog {
                     messages.push(msg.clone());
                     messages.push(ChatMessage {
@@ -843,7 +939,7 @@ where
         let mut final_content = round.content;
         let final_finish = round.finish_reason;
         let final_usage = accumulated_usage;
-        messages.push(msg.clone());
+        messages.push(msg);
 
         if !guardrails.output_is_empty().await {
             let (out_outcome, guard_name) = guardrails.run_output(&final_content).await;
@@ -865,7 +961,7 @@ where
             }
         }
 
-        let client_messages = conversation_messages_for_client(&messages, injected_prefix, 0);
+        let client_messages = into_conversation_messages_for_client(messages, injected_prefix, 0);
         let outcome = StreamToolOutcome {
             content: final_content,
             finish_reason: final_finish,

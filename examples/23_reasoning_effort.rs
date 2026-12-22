@@ -1,16 +1,22 @@
 //! Example 23: Per-call and client-level `reasoning_effort`.
 
-mod support;
+#[path = "support/api_key.rs"]
+mod api_key;
+#[path = "support/base_url.rs"]
+mod base_url_support;
+#[path = "support/model.rs"]
+mod model_support;
 
+use api_key::require_api_key;
+use model_support::model;
 use superglue::agents::AgentSpec;
-use support::{model, require_api_key};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = superglue::Client::builder()
         .api_key(require_api_key())
         .model(model())
-        .base_url(support::base_url())
+        .base_url(base_url_support::base_url())
         .reasoning_effort("medium")
         .system_prompt("Answer in one short sentence.")
         .build()?;

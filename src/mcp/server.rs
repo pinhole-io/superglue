@@ -3,6 +3,7 @@
 //! The caller owns the tools. This module owns the protocol and the byte stream.
 //! Stdio is one transport. Any split reader and writer is another.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use rmcp::model::{
@@ -31,7 +32,7 @@ pub struct ToolDef {
 struct Registered {
     name: String,
     description: String,
-    schema: Map<String, Value>,
+    schema: Arc<Map<String, Value>>,
     call: ToolFn,
 }
 
@@ -40,7 +41,7 @@ impl Clone for Registered {
         Self {
             name: self.name.clone(),
             description: self.description.clone(),
-            schema: self.schema.clone(),
+            schema: Arc::clone(&self.schema),
             call: Arc::clone(&self.call),
         }
     }
@@ -49,6 +50,7 @@ impl Clone for Registered {
 struct Inner {
     name: String,
     tools: Vec<Registered>,
+    by_name: HashMap<String, usize>,
 }
 
 /// MCP server that lists and calls the registered tools.
@@ -64,6 +66,7 @@ impl ToolServer {
             inner: Arc::new(Inner {
                 name: name.into(),
                 tools: Vec::new(),
+                by_name: HashMap::new(),
             }),
         }
     }
@@ -71,15 +74,20 @@ impl ToolServer {
     /// Add one tool. A repeated name replaces the earlier tool.
     pub fn tool(self, def: ToolDef) -> Self {
         let mut tools = self.inner.tools.clone();
-        if let Some(slot) = tools.iter_mut().find(|tool| tool.name == def.name) {
-            *slot = registered(def);
+        let mut by_name = self.inner.by_name.clone();
+        if let Some(&idx) = by_name.get(&def.name) {
+            tools[idx] = registered(def);
         } else {
+            let idx = tools.len();
+            let name = def.name.clone();
             tools.push(registered(def));
+            by_name.insert(name, idx);
         }
         Self {
             inner: Arc::new(Inner {
                 name: self.inner.name.clone(),
                 tools,
+                by_name,
             }),
         }
     }
@@ -95,10 +103,10 @@ impl ToolServer {
 
     /// Call one tool. An unknown name is an error the caller can show.
     pub fn call(&self, name: &str, args: Value) -> Result<Value, String> {
-        let Some(tool) = self.inner.tools.iter().find(|tool| tool.name == name) else {
+        let Some(&idx) = self.inner.by_name.get(name) else {
             return Err(format!("unknown tool {name}"));
         };
-        (tool.call)(args)
+        (self.inner.tools[idx].call)(args)
     }
 
     /// Serve one MCP session on the process stdio streams.
@@ -130,7 +138,7 @@ fn registered(def: ToolDef) -> Registered {
     Registered {
         name: def.name,
         description: def.description,
-        schema: def.input_schema,
+        schema: Arc::new(def.input_schema),
         call: def.call,
     }
 }
@@ -157,7 +165,7 @@ impl ServerHandler for ToolServer {
                 rmcp::model::Tool::new(
                     tool.name.clone(),
                     tool.description.clone(),
-                    Arc::new(tool.schema.clone()),
+                    Arc::clone(&tool.schema),
                 )
             })
             .collect();
@@ -200,7 +208,7 @@ mod tests {
             name: "echo".to_string(),
             description: "Return the arguments.".to_string(),
             input_schema: Map::new(),
-            call: Arc::new(|args| Ok(args)),
+            call: Arc::new(Ok),
         })
     }
 

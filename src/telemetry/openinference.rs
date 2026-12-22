@@ -30,6 +30,29 @@ const MAX_CHARS: usize = 16_384;
 
 const MIME_TEXT: &str = "text/plain";
 
+#[cfg(feature = "otlp")]
+static TRACING_INIT_WITHOUT_OTLP: AtomicBool = AtomicBool::new(false);
+
+#[cfg(feature = "otlp")]
+pub(crate) fn mark_otlp_disabled() {
+    TRACING_INIT_WITHOUT_OTLP.store(true, Ordering::Relaxed);
+}
+
+#[cfg(feature = "otlp")]
+pub(crate) fn mark_otlp_enabled() {
+    TRACING_INIT_WITHOUT_OTLP.store(false, Ordering::Relaxed);
+}
+
+#[cfg(feature = "otlp")]
+pub(crate) fn is_otlp_active() -> bool {
+    !TRACING_INIT_WITHOUT_OTLP.load(Ordering::Relaxed) && tracing::dispatcher::has_been_set()
+}
+
+#[cfg(not(feature = "otlp"))]
+pub(crate) fn is_otlp_active() -> bool {
+    false
+}
+
 /// OpenInference `openinference.span.kind` values used by this crate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SpanKind {
@@ -136,12 +159,15 @@ fn float_attr(key: impl Into<String>, value: f64) -> Attr {
 }
 
 fn truncate(value: &str) -> String {
-    if value.chars().count() <= MAX_CHARS {
-        return value.to_string();
+    match value.char_indices().nth(MAX_CHARS) {
+        None => value.to_string(),
+        Some((idx, _)) => {
+            let mut out = String::with_capacity(idx + '…'.len_utf8());
+            out.push_str(&value[..idx]);
+            out.push('…');
+            out
+        }
     }
-    let mut out: String = value.chars().take(MAX_CHARS).collect();
-    out.push('…');
-    out
 }
 
 fn hash_text(value: &str) -> String {
@@ -473,6 +499,9 @@ impl LlmSpan {
     pub(crate) fn begin_chat(start: &LlmStart<'_>) -> Self {
         #[cfg(feature = "otlp")]
         {
+            if !is_otlp_active() {
+                return Self { inner: None };
+            }
             let span = tracing::info_span!("ChatCompletion");
             apply(&span, &llm_request_attributes(start, payload_mode()));
             Self {
@@ -542,6 +571,9 @@ impl GuardSpan {
     pub(crate) fn begin(stage: &str, input: &str) -> Self {
         #[cfg(feature = "otlp")]
         {
+            if !is_otlp_active() {
+                return Self { span: None };
+            }
             let span = tracing::info_span!("guardrail");
             let mut attrs = guardrail_attributes(stage);
             attrs.extend(io_attributes(Some(input), None, MIME_TEXT, payload_mode()));
@@ -574,14 +606,23 @@ impl GuardSpan {
 }
 
 pub(crate) fn tag_chain(session_id: &str) {
+    if !is_otlp_active() {
+        return;
+    }
     apply_current(&chain_attributes(session_id));
 }
 
 pub(crate) fn tag_agent(agent_id: &str, session_id: &str) {
+    if !is_otlp_active() {
+        return;
+    }
     apply_current(&agent_attributes(agent_id, session_id));
 }
 
 pub(crate) fn tag_llm(session_id: &str, model_name: &str, provider: &str) {
+    if !is_otlp_active() {
+        return;
+    }
     let mut attrs = vec![str_attr(SPAN_KIND, SpanKind::Llm.as_str())];
     push_session(&mut attrs, session_id);
     if !model_name.is_empty() {
@@ -595,24 +636,38 @@ pub(crate) fn tag_llm(session_id: &str, model_name: &str, provider: &str) {
 }
 
 pub(crate) fn tag_tool(session_id: &str, name: &str, tool_id: &str) {
+    if !is_otlp_active() {
+        return;
+    }
     apply_current(&tool_attributes(session_id, name, tool_id));
 }
 
 pub(crate) fn set_input_text(value: &str) {
+    if !is_otlp_active() {
+        return;
+    }
     apply_current(&io_attributes(Some(value), None, MIME_TEXT, payload_mode()));
 }
 
 pub(crate) fn set_output_text(value: &str) {
+    if !is_otlp_active() {
+        return;
+    }
     apply_current(&io_attributes(None, Some(value), MIME_TEXT, payload_mode()));
 }
 
 pub(crate) fn set_usage(usage: &proto::Usage) {
+    if !is_otlp_active() {
+        return;
+    }
     apply_current(&usage_attributes(usage));
 }
 
 pub(crate) fn fail_current(message: &str) {
     #[cfg(feature = "otlp")]
-    mark_error(&tracing::Span::current(), message);
+    if is_otlp_active() {
+        mark_error(&tracing::Span::current(), message);
+    }
     #[cfg(not(feature = "otlp"))]
     {
         let _ = message;

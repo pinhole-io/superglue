@@ -9,7 +9,7 @@ use napi_derive::napi;
 use serde_json::Value;
 use superglue::providers::ProviderCredentials;
 use superglue::realtime::{
-    VoiceError, VoiceSession as SgVoiceSession, voice_config_from_json, voice_event_audio,
+    VoiceError, VoiceSession as SgVoiceSession, voice_config_from_value, voice_event_audio,
     voice_event_json,
 };
 
@@ -32,15 +32,15 @@ pub(crate) async fn connect(
     config: Value,
     on_event: ThreadsafeFunction<VoiceEventJs, ()>,
 ) -> Result<VoiceSession> {
-    let config = voice_config_from_json(&config.to_string(), credentials).map_err(voice_error)?;
+    let config = voice_config_from_value(config, credentials).map_err(voice_error)?;
     let (session, mut events) = SgVoiceSession::connect(config).await.map_err(voice_error)?;
-    tokio::task::spawn_blocking(move || {
-        while let Some(event) = events.blocking_recv() {
+    tokio::spawn(async move {
+        while let Some(event) = events.recv().await {
             let payload = VoiceEventJs {
                 event: voice_event_json(&event),
                 audio: voice_event_audio(&event).map(|audio| Buffer::from(audio.to_vec())),
             };
-            let _ = on_event.call(Ok(payload), ThreadsafeFunctionCallMode::Blocking);
+            let _ = on_event.call(Ok(payload), ThreadsafeFunctionCallMode::NonBlocking);
         }
     });
     Ok(VoiceSession { inner: session })

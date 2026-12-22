@@ -32,10 +32,12 @@ fn typesafe_creds(base_url: &str) -> ProviderCredentials {
 }
 
 fn no_retry_http() -> HttpClient {
-    let mut config = ClientConfig::default();
-    config.retry = RetryPolicy {
-        max_retries: 0,
-        ..RetryPolicy::default()
+    let config = ClientConfig {
+        retry: RetryPolicy {
+            max_retries: 0,
+            ..RetryPolicy::default()
+        },
+        ..ClientConfig::default()
     };
     HttpClient::new(config).expect("http")
 }
@@ -82,8 +84,7 @@ async fn system_one_validation_error() {
         SystemOneRequest::new("x", Questions::new()),
     )
     .await
-    .err()
-    .expect("422");
+    .expect_err("422");
     assert!(matches!(err, SystemOneError::Validation(_)));
 }
 
@@ -104,8 +105,7 @@ async fn system_one_rate_limit_without_retry() {
         SystemOneRequest::new("x", Questions::new()),
     )
     .await
-    .err()
-    .expect("429");
+    .expect_err("429");
     assert!(matches!(err, SystemOneError::Http(_)));
 }
 
@@ -117,8 +117,7 @@ async fn system_one_missing_key() {
         SystemOneRequest::new("x", Questions::new()),
     )
     .await
-    .err()
-    .expect("missing key");
+    .expect_err("missing key");
     assert!(matches!(err, SystemOneError::Credentials(_)));
 }
 

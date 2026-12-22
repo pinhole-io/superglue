@@ -44,9 +44,11 @@ pub mod openinference;
 pub mod scrub;
 
 use std::{
-    fs::OpenOptions,
-    io::{self, Write},
-    path::PathBuf,
+    fs::{File, OpenOptions},
+    io::{self, BufWriter, Write},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 use tracing_subscriber::{
@@ -112,7 +114,7 @@ impl Default for TelemetryConfig {
     }
 }
 
-pub use scrub::ScrubMode;
+pub use scrub::{ScrubMode, UnknownScrubMode};
 
 // ---------------------------------------------------------------------------
 // Public initialisation
@@ -141,7 +143,7 @@ pub fn init_tracing_with_file(config: TelemetryConfig, log_path: Option<PathBuf>
     let filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(&config.log_level));
 
-    let writer = DualMakeWriter { path: log_path };
+    let writer = DualMakeWriter::new(log_path);
     let fmt_layer: Box<dyn Layer<Registry> + Send + Sync> =
         boxed_fmt_layer_with_writer(&config, writer.clone());
 
@@ -163,6 +165,7 @@ pub fn init_tracing_with_file(config: TelemetryConfig, log_path: Option<PathBuf>
                     .build();
                 let tracer = provider.tracer("superglue");
                 let otel_layer = OpenTelemetryLayer::new(tracer).boxed();
+                openinference::mark_otlp_enabled();
                 let _ = tracing_subscriber::registry()
                     .with(fmt_layer)
                     .with(otel_layer)
@@ -172,6 +175,7 @@ pub fn init_tracing_with_file(config: TelemetryConfig, log_path: Option<PathBuf>
             }
             Err(e) => {
                 // Fall through to fmt-only; warn after the subscriber is installed.
+                openinference::mark_otlp_disabled();
                 let fmt_layer: Box<dyn Layer<Registry> + Send + Sync> =
                     boxed_fmt_layer_with_writer(&config, writer);
                 let _ = tracing_subscriber::registry()
@@ -183,6 +187,9 @@ pub fn init_tracing_with_file(config: TelemetryConfig, log_path: Option<PathBuf>
             }
         }
     }
+
+    #[cfg(feature = "otlp")]
+    openinference::mark_otlp_disabled();
 
     let _ = tracing_subscriber::registry()
         .with(fmt_layer)
@@ -223,25 +230,98 @@ where
 
 #[derive(Clone)]
 struct DualMakeWriter {
-    path: Option<PathBuf>,
+    shared: Option<Arc<Mutex<CachedLogFile>>>,
+}
+
+impl DualMakeWriter {
+    fn new(path: Option<PathBuf>) -> Self {
+        Self {
+            shared: path.map(|path| Arc::new(Mutex::new(CachedLogFile::new(path)))),
+        }
+    }
+}
+
+struct CachedLogFile {
+    path: PathBuf,
+    writer: Option<BufWriter<File>>,
+    inode: Option<u64>,
+    last_stat: Instant,
+}
+
+impl CachedLogFile {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            writer: None,
+            inode: None,
+            last_stat: Instant::now() - Duration::from_secs(10),
+        }
+    }
+
+    fn ensure_writer(&mut self) -> Option<&mut BufWriter<File>> {
+        let now = Instant::now();
+        let needs_reopen = if self.writer.is_none() {
+            true
+        } else if now.duration_since(self.last_stat) >= Duration::from_secs(1) {
+            self.last_stat = now;
+            path_inode(&self.path) != self.inode
+        } else {
+            false
+        };
+        if needs_reopen {
+            if let Some(mut old) = self.writer.take() {
+                let _ = old.flush();
+            }
+            if let Ok(file) = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.path)
+            {
+                self.inode = file_inode(&file);
+                self.last_stat = now;
+                self.writer = Some(BufWriter::new(file));
+            } else {
+                self.inode = None;
+            }
+        }
+        self.writer.as_mut()
+    }
+}
+
+#[cfg(unix)]
+fn file_inode(file: &File) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    file.metadata().ok().map(|m| m.ino())
+}
+
+#[cfg(not(unix))]
+fn file_inode(_file: &File) -> Option<u64> {
+    None
+}
+
+#[cfg(unix)]
+fn path_inode(path: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).ok().map(|m| m.ino())
+}
+
+#[cfg(not(unix))]
+fn path_inode(path: &Path) -> Option<u64> {
+    path.exists().then_some(0)
 }
 
 struct DualWriter {
     stderr: io::Stderr,
-    file: Option<std::fs::File>,
+    shared: Option<Arc<Mutex<CachedLogFile>>>,
 }
 
 impl<'a> MakeWriter<'a> for DualMakeWriter {
     type Writer = DualWriter;
 
     fn make_writer(&'a self) -> Self::Writer {
-        let file = self
-            .path
-            .as_ref()
-            .and_then(|path| OpenOptions::new().create(true).append(true).open(path).ok());
         DualWriter {
             stderr: io::stderr(),
-            file,
+            shared: self.shared.as_ref().map(Arc::clone),
         }
     }
 }
@@ -249,17 +329,34 @@ impl<'a> MakeWriter<'a> for DualMakeWriter {
 impl Write for DualWriter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.stderr.write_all(bytes)?;
-        if let Some(file) = &mut self.file {
-            file.write_all(bytes)?;
+        if let Some(shared) = &self.shared
+            && let Ok(mut guard) = shared.lock()
+            && let Some(writer) = guard.ensure_writer()
+        {
+            let _ = writer.write_all(bytes);
         }
         Ok(bytes.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
         self.stderr.flush()?;
-        if let Some(file) = &mut self.file {
-            file.flush()?;
+        if let Some(shared) = &self.shared
+            && let Ok(mut guard) = shared.lock()
+            && let Some(writer) = &mut guard.writer
+        {
+            let _ = writer.flush();
         }
         Ok(())
+    }
+}
+
+impl Drop for DualWriter {
+    fn drop(&mut self) {
+        if let Some(shared) = &self.shared
+            && let Ok(mut guard) = shared.lock()
+            && let Some(writer) = &mut guard.writer
+        {
+            let _ = writer.flush();
+        }
     }
 }

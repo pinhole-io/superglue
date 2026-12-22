@@ -10,5 +10,5 @@ pub(crate) use aaak::{
     passthrough_at_messages, transcript_from_messages,
 };
 pub use condense::condense_tool_round;
-pub(crate) use condense::truncate_args_preview;
+pub(crate) use condense::{condensable_round_start, truncate_args_preview};
 pub use summarize::SummarizeContextConfig;

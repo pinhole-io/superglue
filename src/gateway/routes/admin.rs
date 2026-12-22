@@ -8,7 +8,9 @@ use serde::Deserialize;
 
 use crate::gateway::GatewayState;
 use crate::gateway::auth::Auth;
-use crate::gateway::db::{ProfileRouteStep, UsageSummaryGroupBy};
+use crate::gateway::db::{
+    CreateProfileParams, ProfileRouteStep, UpdateProfileParams, UsageSummaryGroupBy,
+};
 use crate::gateway::error::{GatewayError, GatewayResult};
 use crate::gateway::routes::json_ok;
 use crate::providers::ProviderId;
@@ -207,6 +209,7 @@ pub async fn update_key(
     let allowed_models = body.allowed_models.clone();
     let active = body.active;
     let metadata = body.metadata.clone();
+    let key_id = id.clone();
     let key = state
         .db
         .run_blocking(move |db| {
@@ -215,7 +218,7 @@ pub async fn update_key(
             db.update_api_key(&id, active, allowed_models.as_deref(), expires, metadata)
         })
         .await?;
-    state.auth_cache.invalidate_all()?;
+    state.auth_cache.invalidate_key(&key_id)?;
     Ok(json_ok(key))
 }
 
@@ -229,7 +232,7 @@ pub async fn delete_key(
         .db
         .run_blocking(move |db| db.delete_api_key(&id))
         .await?;
-    state.auth_cache.invalidate_all()?;
+    state.auth_cache.invalidate_key(&deleted_id)?;
     Ok(json_ok(serde_json::json!({ "deleted": deleted_id })))
 }
 
@@ -290,15 +293,15 @@ pub async fn create_profile(
     let profile = state
         .db
         .run_blocking(move |db| {
-            db.create_profile(
-                &name,
-                description.as_deref(),
-                &allowed_models,
-                &routes,
-                budget_id.as_deref(),
-                max_reasoning_effort.as_deref(),
+            db.create_profile(CreateProfileParams {
+                name: &name,
+                description: description.as_deref(),
+                allowed_models: &allowed_models,
+                routes: &routes,
+                budget_id: budget_id.as_deref(),
+                max_reasoning_effort: max_reasoning_effort.as_deref(),
                 enabled,
-            )
+            })
         })
         .await?;
     Ok(json_ok(profile))
@@ -328,16 +331,16 @@ pub async fn update_profile(
     let profile = state
         .db
         .run_blocking(move |db| {
-            db.update_profile(
-                &id,
-                name.as_deref(),
-                description.as_ref().map(|d| d.as_deref()),
-                allowed_models.as_deref(),
-                routes.as_deref(),
-                budget_id.as_ref().map(|b| b.as_deref()),
-                max_reasoning_effort.as_ref().map(|e| e.as_deref()),
+            db.update_profile(UpdateProfileParams {
+                profile_id: &id,
+                name: name.as_deref(),
+                description: description.as_ref().map(|d| d.as_deref()),
+                allowed_models: allowed_models.as_deref(),
+                routes: routes.as_deref(),
+                budget_id: budget_id.as_ref().map(|b| b.as_deref()),
+                max_reasoning_effort: max_reasoning_effort.as_ref().map(|e| e.as_deref()),
                 enabled,
-            )
+            })
         })
         .await?;
     Ok(json_ok(profile))
@@ -366,7 +369,7 @@ pub async fn delete_user(
 ) -> GatewayResult<impl axum::response::IntoResponse> {
     let deleted_id = id.clone();
     let keys_deleted = state.db.run_blocking(move |db| db.delete_user(&id)).await?;
-    state.auth_cache.invalidate_all()?;
+    state.auth_cache.invalidate_user(&deleted_id)?;
     Ok(json_ok(serde_json::json!({
         "deleted": deleted_id,
         "keys_deleted": keys_deleted,
@@ -564,79 +567,91 @@ pub async fn list_providers(
     State(state): State<Arc<GatewayState>>,
     Auth(_auth): Auth,
 ) -> GatewayResult<impl axum::response::IntoResponse> {
-    let http = state.http.clone();
-    let credentials = state.credentials.clone();
-    let mut providers = Vec::new();
-    for provider in ProviderId::ALL {
-        let configured = credentials.has_key(provider);
-        let base_url = credentials.base_url_for(provider);
-        let key_suffix = credentials.key_for(provider).ok().map(|k| {
-            let secret = k.expose_secret();
-            if secret.len() <= 4 {
-                secret.to_string()
-            } else {
-                format!("...{}", &secret[secret.len() - 4..])
-            }
-        });
-        let (catalog_ok, model_count, error) = if configured {
-            match crate::gateway::model_catalog::fetch_provider_models_for_status(
-                &http,
-                &credentials,
-                provider,
-                &state.catalog,
-            )
-            .await
-            {
-                Ok(count) => (true, count, None),
-                Err(e) => (false, 0, Some(e.to_string())),
-            }
-        } else {
-            (false, 0, None)
-        };
-        providers.push(ProviderStatus {
-            id: provider.as_str().to_string(),
-            label: provider.display_name().to_string(),
-            kind: "builtin".into(),
-            configured,
-            base_url,
-            key_suffix,
-            catalog_ok,
-            model_count,
-            enabled: None,
-            error,
-        });
-    }
-    let proxies = state
-        .db
-        .run_blocking(|db| db.list_proxy_provider_secrets())
-        .await?;
-    for row in proxies {
-        let (catalog_ok, model_count, error) = if row.enabled {
-            let master = state.config.master_key_exposed().to_string();
-            let slug = row.slug.clone();
-            match proxy_status_count(&state, &row, &master).await {
-                Ok(count) => (true, count, None),
-                Err(err) => {
-                    tracing::warn!(slug = %slug, error = %err, "proxy catalog status failed");
-                    (false, 0, Some(err.to_string()))
+    let http = &state.http;
+    let credentials = &state.credentials;
+    let catalog = &state.catalog;
+
+    let (builtin_results, proxies) = tokio::join!(
+        futures_util::future::join_all(ProviderId::ALL.into_iter().map(|provider| async move {
+            let configured = credentials.has_key(provider);
+            let base_url = credentials.base_url_for(provider);
+            let key_suffix = credentials.key_for(provider).ok().map(|k| {
+                let secret = k.expose_secret();
+                if secret.len() <= 4 {
+                    secret.to_string()
+                } else {
+                    format!("...{}", &secret[secret.len() - 4..])
                 }
+            });
+            let (catalog_ok, model_count, error) = if configured {
+                match crate::gateway::model_catalog::fetch_provider_models_for_status(
+                    http,
+                    credentials,
+                    provider,
+                    catalog,
+                )
+                .await
+                {
+                    Ok(count) => (true, count, None),
+                    Err(e) => (false, 0, Some(e.to_string())),
+                }
+            } else {
+                (false, 0, None)
+            };
+            ProviderStatus {
+                id: provider.as_str().to_string(),
+                label: provider.display_name().to_string(),
+                kind: "builtin".into(),
+                configured,
+                base_url,
+                key_suffix,
+                catalog_ok,
+                model_count,
+                enabled: None,
+                error,
             }
-        } else {
-            (false, 0, None)
-        };
-        providers.push(ProviderStatus {
-            id: row.slug.clone(),
-            label: row.label.clone(),
-            kind: "proxy".into(),
-            configured: true,
-            base_url: row.base_url.clone(),
-            key_suffix: row.key_suffix.clone(),
-            catalog_ok,
-            model_count,
-            enabled: Some(row.enabled),
-            error,
-        });
-    }
+        })),
+        async {
+            state
+                .db
+                .run_blocking(|db| db.list_proxy_provider_secrets())
+                .await
+        }
+    );
+    let proxies = proxies?;
+    let master = state.config.master_key_exposed();
+    let state_ref = &state;
+    let proxy_statuses =
+        futures_util::future::join_all(proxies.into_iter().map(|row| async move {
+            let (catalog_ok, model_count, error) = if row.enabled {
+                let slug = row.slug.clone();
+                match proxy_status_count(state_ref, &row, master).await {
+                    Ok(count) => (true, count, None),
+                    Err(err) => {
+                        tracing::warn!(slug = %slug, error = %err, "proxy catalog status failed");
+                        (false, 0, Some(err.to_string()))
+                    }
+                }
+            } else {
+                (false, 0, None)
+            };
+            ProviderStatus {
+                id: row.slug,
+                label: row.label,
+                kind: "proxy".into(),
+                configured: true,
+                base_url: row.base_url,
+                key_suffix: row.key_suffix,
+                catalog_ok,
+                model_count,
+                enabled: Some(row.enabled),
+                error,
+            }
+        }))
+        .await;
+
+    let mut providers = builtin_results;
+    providers.extend(proxy_statuses);
     Ok(json_ok(serde_json::json!({ "providers": providers })))
 }
 
@@ -662,7 +677,7 @@ async fn proxy_status_count(
     };
     let models = state
         .catalog
-        .proxy_models(&state.proxy_http, &target)
+        .proxy_models_arc(&state.proxy_http, &target)
         .await?;
     Ok(u32::try_from(models.len()).unwrap_or(u32::MAX))
 }

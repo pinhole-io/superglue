@@ -1,17 +1,20 @@
 //! SQLite persistence for gateway keys, users, budgets, and usage.
 
+use std::collections::HashMap;
+use std::ops::Deref;
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::gateway::auth::hash_key;
 use crate::gateway::error::{GatewayError, GatewayResult};
 
-const SCHEMA_VERSION: i32 = 6;
+const SCHEMA_VERSION: i32 = 7;
+const READ_POOL_SIZE: usize = 4;
 const RESERVATION_TTL_MINUTES: i64 = 15;
 const MAX_PROFILE_MODELS: usize = 64;
 const MAX_PROFILE_ROUTES: usize = 16;
@@ -134,6 +137,15 @@ CREATE TABLE IF NOT EXISTS profile_routes (
 );
 ";
 
+const MIGRATION_V7: &str = "
+CREATE INDEX IF NOT EXISTS idx_users_profile_id ON users(profile_id);
+CREATE INDEX IF NOT EXISTS idx_users_budget_id ON users(budget_id);
+CREATE INDEX IF NOT EXISTS idx_api_keys_user_id ON api_keys(user_id);
+CREATE INDEX IF NOT EXISTS idx_budget_reservations_created_at ON budget_reservations(created_at);
+CREATE INDEX IF NOT EXISTS idx_budget_reset_logs_user_reset ON budget_reset_logs(user_id, reset_at DESC);
+CREATE INDEX IF NOT EXISTS idx_usage_logs_cost_usd ON usage_logs(cost_usd);
+";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BudgetResetLogRecord {
     pub id: String,
@@ -195,10 +207,94 @@ impl UsageSummaryGroupBy {
     }
 }
 
-/// Thread-safe SQLite handle (single connection + WAL).
+struct ReadPool {
+    conns: Mutex<Vec<Connection>>,
+    cv: Condvar,
+}
+
+impl ReadPool {
+    fn open(path: &Path, size: usize) -> GatewayResult<Self> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let mut conns = Vec::with_capacity(size);
+        for _ in 0..size {
+            let conn = Connection::open_with_flags(path, flags)?;
+            conn.busy_timeout(Duration::from_secs(5))?;
+            conn.execute_batch(
+                "PRAGMA query_only = ON; PRAGMA cache_size = -16384; PRAGMA mmap_size = 268435456; PRAGMA temp_store = MEMORY;",
+            )?;
+            conns.push(conn);
+        }
+        Ok(Self {
+            conns: Mutex::new(conns),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn acquire(&self) -> GatewayResult<PoolReadGuard<'_>> {
+        let mut guard = self
+            .conns
+            .lock()
+            .map_err(|_| GatewayError::Internal("read pool lock poisoned".into()))?;
+        loop {
+            if let Some(conn) = guard.pop() {
+                return Ok(PoolReadGuard {
+                    pool: self,
+                    conn: Some(conn),
+                });
+            }
+            guard = self
+                .cv
+                .wait(guard)
+                .map_err(|_| GatewayError::Internal("read pool lock poisoned".into()))?;
+        }
+    }
+}
+
+struct PoolReadGuard<'a> {
+    pool: &'a ReadPool,
+    conn: Option<Connection>,
+}
+
+impl Deref for PoolReadGuard<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Self::Target {
+        self.conn.as_ref().expect("read pool connection present")
+    }
+}
+
+impl Drop for PoolReadGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take()
+            && let Ok(mut guard) = self.pool.conns.lock()
+        {
+            guard.push(conn);
+            self.pool.cv.notify_one();
+        }
+    }
+}
+
+enum DbReadGuard<'a> {
+    Pool(PoolReadGuard<'a>),
+    Writer(MutexGuard<'a, Connection>),
+}
+
+impl Deref for DbReadGuard<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Pool(g) => g,
+            Self::Writer(g) => g,
+        }
+    }
+}
+
+/// Thread-safe SQLite handle (WAL writer + concurrent read-only pool).
 #[derive(Clone)]
 pub struct Database {
     conn: Arc<Mutex<Connection>>,
+    read_pool: Option<Arc<ReadPool>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -220,6 +316,43 @@ pub struct ProfileRouteStep {
     pub until_usd: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
+}
+
+/// Inputs for [`Database::create_profile`] and [`crate::gateway::remote::RemoteClient::create_profile`].
+#[derive(Debug, Clone, Copy)]
+pub struct CreateProfileParams<'a> {
+    pub name: &'a str,
+    pub description: Option<&'a str>,
+    pub allowed_models: &'a [String],
+    pub routes: &'a [ProfileRouteStep],
+    pub budget_id: Option<&'a str>,
+    pub max_reasoning_effort: Option<&'a str>,
+    pub enabled: bool,
+}
+
+/// Inputs for [`Database::update_profile`] and [`crate::gateway::remote::RemoteClient::update_profile`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UpdateProfileParams<'a> {
+    pub profile_id: &'a str,
+    pub name: Option<&'a str>,
+    pub description: Option<Option<&'a str>>,
+    pub allowed_models: Option<&'a [String]>,
+    pub routes: Option<&'a [ProfileRouteStep]>,
+    pub budget_id: Option<Option<&'a str>>,
+    pub max_reasoning_effort: Option<Option<&'a str>>,
+    pub enabled: Option<bool>,
+}
+
+/// Inputs for [`Database::record_usage`].
+#[derive(Debug, Clone, Copy)]
+pub struct RecordUsageParams<'a> {
+    pub key_id: Option<&'a str>,
+    pub user_id: &'a str,
+    pub model: &'a str,
+    pub prompt_tokens: u32,
+    pub completion_tokens: u32,
+    pub cost_usd: f64,
+    pub request_id: &'a str,
 }
 
 /// The live route step for one user, plus the profile reasoning cap.
@@ -354,14 +487,23 @@ pub struct CreateKeyResult {
 impl Database {
     /// Open (or create) the database at `path` and run migrations.
     pub fn open(path: impl AsRef<Path>) -> GatewayResult<Self> {
+        let path = path.as_ref();
         let conn = Connection::open(path)?;
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
         let _: String = conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
-        conn.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY;")?;
+        conn.execute_batch(
+            "PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -16384; PRAGMA mmap_size = 268435456;",
+        )?;
         run_migrations(&conn)?;
+        let read_pool = if path.to_str() == Some(":memory:") {
+            None
+        } else {
+            Some(Arc::new(ReadPool::open(path, READ_POOL_SIZE)?))
+        };
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            read_pool,
         })
     }
 
@@ -369,6 +511,13 @@ impl Database {
         self.conn
             .lock()
             .map_err(|_| GatewayError::Internal("database lock poisoned".into()))
+    }
+
+    fn read_conn(&self) -> GatewayResult<DbReadGuard<'_>> {
+        match &self.read_pool {
+            Some(pool) => Ok(DbReadGuard::Pool(pool.acquire()?)),
+            None => Ok(DbReadGuard::Writer(self.lock()?)),
+        }
     }
 
     /// Run a synchronous database operation on the blocking thread pool.
@@ -385,7 +534,7 @@ impl Database {
 
     /// Lightweight health check.
     pub fn ping(&self) -> GatewayResult<()> {
-        self.lock()?.query_row("SELECT 1", [], |_| Ok(()))?;
+        self.read_conn()?.query_row("SELECT 1", [], |_| Ok(()))?;
         Ok(())
     }
 
@@ -412,8 +561,8 @@ impl Database {
     }
 
     pub fn list_budgets(&self) -> GatewayResult<Vec<BudgetRecord>> {
-        let conn = self.lock()?;
-        let mut stmt = conn.prepare(
+        let conn = self.read_conn()?;
+        let mut stmt = conn.prepare_cached(
             "SELECT id, max_budget, duration_sec, enforce, created_at FROM budgets ORDER BY created_at",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -542,19 +691,18 @@ impl Database {
     }
 
     pub fn get_user(&self, user_id: &str) -> GatewayResult<Option<UserRecord>> {
-        let conn = self.lock()?;
-        conn.query_row(
+        let conn = self.read_conn()?;
+        let mut stmt = conn.prepare_cached(
             "SELECT id, alias, budget_id, profile_id, spend, next_budget_reset_at, created_at FROM users WHERE id = ?1",
-            params![user_id],
-            map_user,
-        )
-        .optional()
-        .map_err(Into::into)
+        )?;
+        stmt.query_row(params![user_id], map_user)
+            .optional()
+            .map_err(Into::into)
     }
 
     pub fn list_users(&self) -> GatewayResult<Vec<UserRecord>> {
-        let conn = self.lock()?;
-        let mut stmt = conn.prepare(
+        let conn = self.read_conn()?;
+        let mut stmt = conn.prepare_cached(
             "SELECT id, alias, budget_id, profile_id, spend, next_budget_reset_at, created_at FROM users ORDER BY created_at",
         )?;
         let rows = stmt.query_map([], map_user)?;
@@ -627,25 +775,24 @@ impl Database {
     }
 
     pub fn user_exists(&self, user_id: &str) -> GatewayResult<bool> {
-        let conn = self.lock()?;
-        let count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM users WHERE id = ?1",
-            params![user_id],
-            |row| row.get(0),
-        )?;
-        Ok(count > 0)
+        let conn = self.read_conn()?;
+        let mut stmt = conn.prepare_cached("SELECT 1 FROM users WHERE id = ?1 LIMIT 1")?;
+        Ok(stmt
+            .query_row(params![user_id], |_| Ok(()))
+            .optional()?
+            .is_some())
     }
 
-    pub fn create_profile(
-        &self,
-        name: &str,
-        description: Option<&str>,
-        allowed_models: &[String],
-        routes: &[ProfileRouteStep],
-        budget_id: Option<&str>,
-        max_reasoning_effort: Option<&str>,
-        enabled: bool,
-    ) -> GatewayResult<ProfileRecord> {
+    pub fn create_profile(&self, params: CreateProfileParams<'_>) -> GatewayResult<ProfileRecord> {
+        let CreateProfileParams {
+            name,
+            description,
+            allowed_models,
+            routes,
+            budget_id,
+            max_reasoning_effort,
+            enabled,
+        } = params;
         let name = name.trim();
         if name.is_empty() {
             return Err(GatewayError::bad_request("name is required"));
@@ -689,13 +836,59 @@ impl Database {
     }
 
     pub fn get_profile(&self, profile_id: &str) -> GatewayResult<Option<ProfileRecord>> {
-        let conn = self.lock()?;
+        let conn = self.read_conn()?;
         self.load_profile_in_conn(&conn, profile_id)
     }
 
     pub fn list_profiles(&self) -> GatewayResult<Vec<ProfileRecord>> {
-        let conn = self.lock()?;
-        let mut stmt = conn.prepare(
+        let conn = self.read_conn()?;
+        let mut models_by_profile: HashMap<String, Vec<String>> = HashMap::new();
+        {
+            let mut stmt = conn.prepare_cached(
+                "SELECT profile_id, model_pattern FROM profile_models ORDER BY profile_id, model_pattern",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (pid, pat) = row?;
+                models_by_profile.entry(pid).or_default().push(pat);
+            }
+        }
+        let mut routes_by_profile: HashMap<String, Vec<ProfileRouteStep>> = HashMap::new();
+        {
+            let mut stmt = conn.prepare_cached(
+                "SELECT profile_id, model, until_usd, reasoning_effort FROM profile_routes ORDER BY profile_id, position",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    ProfileRouteStep {
+                        model: row.get(1)?,
+                        until_usd: row.get(2)?,
+                        reasoning_effort: row.get(3)?,
+                    },
+                ))
+            })?;
+            for row in rows {
+                let (pid, step) = row?;
+                routes_by_profile.entry(pid).or_default().push(step);
+            }
+        }
+        let mut user_counts: HashMap<String, u32> = HashMap::new();
+        {
+            let mut stmt = conn.prepare_cached(
+                "SELECT profile_id, COUNT(*) FROM users WHERE profile_id IS NOT NULL GROUP BY profile_id",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u32))
+            })?;
+            for row in rows {
+                let (pid, count) = row?;
+                user_counts.insert(pid, count);
+            }
+        }
+        let mut stmt = conn.prepare_cached(
             "SELECT id, name, description, budget_id, max_reasoning_effort, enabled, created_at FROM profiles ORDER BY created_at",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -713,9 +906,9 @@ impl Database {
         for row in rows {
             let (id, name, description, budget_id, max_reasoning_effort, enabled, created_at) =
                 row?;
-            let allowed_models = self.list_profile_models_in_conn(&conn, &id)?;
-            let routes = self.list_profile_routes_in_conn(&conn, &id)?;
-            let user_count = self.count_profile_users_in_conn(&conn, &id)?;
+            let allowed_models = models_by_profile.remove(&id).unwrap_or_default();
+            let routes = routes_by_profile.remove(&id).unwrap_or_default();
+            let user_count = user_counts.get(&id).copied().unwrap_or(0);
             out.push(ProfileRecord {
                 id,
                 name,
@@ -732,17 +925,17 @@ impl Database {
         Ok(out)
     }
 
-    pub fn update_profile(
-        &self,
-        profile_id: &str,
-        name: Option<&str>,
-        description: Option<Option<&str>>,
-        allowed_models: Option<&[String]>,
-        routes: Option<&[ProfileRouteStep]>,
-        budget_id: Option<Option<&str>>,
-        max_reasoning_effort: Option<Option<&str>>,
-        enabled: Option<bool>,
-    ) -> GatewayResult<ProfileRecord> {
+    pub fn update_profile(&self, params: UpdateProfileParams<'_>) -> GatewayResult<ProfileRecord> {
+        let UpdateProfileParams {
+            profile_id,
+            name,
+            description,
+            allowed_models,
+            routes,
+            budget_id,
+            max_reasoning_effort,
+            enabled,
+        } = params;
         if let Some(Some(bid)) = budget_id
             && self.get_budget(bid)?.is_none()
         {
@@ -843,13 +1036,10 @@ impl Database {
 
     /// Enabled profile for a user, if assigned.
     pub fn enabled_profile_for_user(&self, user_id: &str) -> GatewayResult<Option<ProfileRecord>> {
-        let conn = self.lock()?;
-        let profile_id: Option<String> = conn
-            .query_row(
-                "SELECT profile_id FROM users WHERE id = ?1",
-                params![user_id],
-                |row| row.get(0),
-            )
+        let conn = self.read_conn()?;
+        let mut stmt = conn.prepare_cached("SELECT profile_id FROM users WHERE id = ?1")?;
+        let profile_id: Option<String> = stmt
+            .query_row(params![user_id], |row| row.get(0))
             .optional()?
             .flatten();
         let Some(pid) = profile_id else {
@@ -864,30 +1054,21 @@ impl Database {
         conn: &Connection,
         profile_id: &str,
     ) -> GatewayResult<Option<ProfileRecord>> {
-        let Some((
-            id,
-            name,
-            description,
-            budget_id,
-            max_reasoning_effort,
-            enabled,
-            created_at,
-        )) = conn
-            .query_row(
-                "SELECT id, name, description, budget_id, max_reasoning_effort, enabled, created_at FROM profiles WHERE id = ?1",
-                params![profile_id],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, Option<String>>(2)?,
-                        row.get::<_, Option<String>>(3)?,
-                        row.get::<_, Option<String>>(4)?,
-                        row.get::<_, i32>(5)? != 0,
-                        row.get::<_, String>(6)?,
-                    ))
-                },
-            )
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, name, description, budget_id, max_reasoning_effort, enabled, created_at FROM profiles WHERE id = ?1",
+        )?;
+        let Some((id, name, description, budget_id, max_reasoning_effort, enabled, created_at)) =
+            stmt.query_row(params![profile_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, i32>(5)? != 0,
+                    row.get::<_, String>(6)?,
+                ))
+            })
             .optional()?
         else {
             return Ok(None);
@@ -914,32 +1095,93 @@ impl Database {
     /// `Ok(None)` means the user has no enabled route. Spend past the last cap
     /// is [`GatewayError::route_exhausted`].
     pub fn active_chat_route(&self, user_id: &str) -> GatewayResult<Option<ActiveChatRoute>> {
-        let Some(profile) = self.enabled_profile_for_user(user_id)? else {
-            return Ok(None);
+        let (routes, max_reasoning_effort, budget_id, spend, next_reset) = {
+            let conn = self.read_conn()?;
+            let mut u_stmt = conn.prepare_cached(
+                "SELECT profile_id, budget_id, spend, next_budget_reset_at FROM users WHERE id = ?1",
+            )?;
+            let Some((profile_id, budget_id, spend, next_reset)) = u_stmt
+                .query_row(params![user_id], |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, f64>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                    ))
+                })
+                .optional()?
+            else {
+                return Ok(None);
+            };
+            let Some(pid) = profile_id else {
+                return Ok(None);
+            };
+            let mut p_stmt = conn.prepare_cached(
+                "SELECT enabled, max_reasoning_effort FROM profiles WHERE id = ?1",
+            )?;
+            let Some((enabled, max_reasoning_effort)) = p_stmt
+                .query_row(params![pid], |row| {
+                    Ok((row.get::<_, i32>(0)? != 0, row.get::<_, Option<String>>(1)?))
+                })
+                .optional()?
+            else {
+                return Ok(None);
+            };
+            if !enabled {
+                return Ok(None);
+            }
+            let routes = self.list_profile_routes_in_conn(&conn, &pid)?;
+            if routes.is_empty() {
+                return Ok(None);
+            }
+            (routes, max_reasoning_effort, budget_id, spend, next_reset)
         };
-        if profile.routes.is_empty() {
-            return Ok(None);
-        }
-        let (_, _, spend) = self.prepare_user_budget(user_id)?;
-        let step = select_route_step(&profile.routes, spend)?;
+
+        let spend = if budget_id.is_some() {
+            let now_rfc = chrono::Utc::now().to_rfc3339();
+            let reset_due = next_reset
+                .as_deref()
+                .is_none_or(|reset_at| reset_at <= now_rfc.as_str());
+            if reset_due {
+                self.prepare_user_budget(user_id)?.2
+            } else {
+                spend
+            }
+        } else {
+            spend
+        };
+        let step = select_route_step(&routes, spend)?;
         Ok(Some(ActiveChatRoute {
             model: step.model.clone(),
             reasoning_effort: step.reasoning_effort.clone(),
-            max_reasoning_effort: profile.max_reasoning_effort,
+            max_reasoning_effort,
         }))
     }
 
     /// Exact route models for `GET /v1/models` when the user has a route.
     pub fn route_models_for_user(&self, user_id: &str) -> GatewayResult<Option<Vec<String>>> {
-        let Some(profile) = self.enabled_profile_for_user(user_id)? else {
+        let conn = self.read_conn()?;
+        let mut u_stmt = conn.prepare_cached("SELECT profile_id FROM users WHERE id = ?1")?;
+        let Some(pid) = u_stmt
+            .query_row(params![user_id], |row| row.get::<_, Option<String>>(0))
+            .optional()?
+            .flatten()
+        else {
             return Ok(None);
         };
-        if profile.routes.is_empty() {
+        let mut p_stmt = conn.prepare_cached("SELECT enabled FROM profiles WHERE id = ?1")?;
+        let enabled = p_stmt
+            .query_row(params![pid], |row| Ok(row.get::<_, i32>(0)? != 0))
+            .optional()?
+            .unwrap_or(false);
+        if !enabled {
             return Ok(None);
         }
-        Ok(Some(
-            profile.routes.into_iter().map(|step| step.model).collect(),
-        ))
+        let routes = self.list_profile_routes_in_conn(&conn, &pid)?;
+        if routes.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(routes.into_iter().map(|step| step.model).collect()))
     }
 
     fn list_profile_routes_in_conn(
@@ -947,7 +1189,7 @@ impl Database {
         conn: &Connection,
         profile_id: &str,
     ) -> GatewayResult<Vec<ProfileRouteStep>> {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT model, until_usd, reasoning_effort FROM profile_routes WHERE profile_id = ?1 ORDER BY position",
         )?;
         let rows = stmt.query_map(params![profile_id], |row| {
@@ -965,7 +1207,7 @@ impl Database {
         conn: &Connection,
         profile_id: &str,
     ) -> GatewayResult<Vec<String>> {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT model_pattern FROM profile_models WHERE profile_id = ?1 ORDER BY model_pattern",
         )?;
         let rows = stmt.query_map(params![profile_id], |row| row.get(0))?;
@@ -977,11 +1219,8 @@ impl Database {
         conn: &Connection,
         profile_id: &str,
     ) -> GatewayResult<u32> {
-        let count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM users WHERE profile_id = ?1",
-            params![profile_id],
-            |row| row.get(0),
-        )?;
+        let mut stmt = conn.prepare_cached("SELECT COUNT(*) FROM users WHERE profile_id = ?1")?;
+        let count: i64 = stmt.query_row(params![profile_id], |row| row.get(0))?;
         Ok(count as u32)
     }
 
@@ -1037,8 +1276,21 @@ impl Database {
     }
 
     pub fn list_api_keys(&self) -> GatewayResult<Vec<ApiKeyListItem>> {
-        let conn = self.lock()?;
-        let mut stmt = conn.prepare(
+        let conn = self.read_conn()?;
+        let mut models_by_key: HashMap<String, Vec<String>> = HashMap::new();
+        {
+            let mut m_stmt = conn.prepare_cached(
+                "SELECT key_id, model_pattern FROM api_key_models ORDER BY key_id, model_pattern",
+            )?;
+            let m_rows = m_stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in m_rows {
+                let (kid, pat) = row?;
+                models_by_key.entry(kid).or_default().push(pat);
+            }
+        }
+        let mut stmt = conn.prepare_cached(
             "SELECT id, key_prefix, name, user_id, active, expires_at, metadata_json, created_at FROM api_keys ORDER BY created_at",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -1057,7 +1309,7 @@ impl Database {
         for row in rows {
             let (id, key_prefix, name, user_id, active, expires_at, metadata_json, created_at) =
                 row?;
-            let models = self.list_key_models_in_conn(&conn, &id)?;
+            let models = models_by_key.remove(&id).unwrap_or_default();
             out.push(ApiKeyListItem {
                 id,
                 key_prefix,
@@ -1074,14 +1326,13 @@ impl Database {
     }
 
     pub fn lookup_api_key_by_hash(&self, hash: &[u8; 32]) -> GatewayResult<Option<ApiKeyRecord>> {
-        let conn = self.lock()?;
-        conn.query_row(
+        let conn = self.read_conn()?;
+        let mut stmt = conn.prepare_cached(
             "SELECT id, key_prefix, name, user_id, active, expires_at, metadata_json, created_at FROM api_keys WHERE key_hash = ?1",
-            params![hash.as_slice()],
-            map_api_key,
-        )
-        .optional()
-        .map_err(Into::into)
+        )?;
+        stmt.query_row(params![hash.as_slice()], map_api_key)
+            .optional()
+            .map_err(Into::into)
     }
 
     /// Look up a virtual key and its model allowlist while holding one connection lock.
@@ -1089,13 +1340,12 @@ impl Database {
         &self,
         hash: &[u8; 32],
     ) -> GatewayResult<Option<(ApiKeyRecord, Vec<String>)>> {
-        let conn = self.lock()?;
-        let Some(record) = conn
-            .query_row(
-                "SELECT id, key_prefix, name, user_id, active, expires_at, metadata_json, created_at FROM api_keys WHERE key_hash = ?1",
-                params![hash.as_slice()],
-                map_api_key,
-            )
+        let conn = self.read_conn()?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, key_prefix, name, user_id, active, expires_at, metadata_json, created_at FROM api_keys WHERE key_hash = ?1",
+        )?;
+        let Some(record) = stmt
+            .query_row(params![hash.as_slice()], map_api_key)
             .optional()?
         else {
             return Ok(None);
@@ -1105,7 +1355,7 @@ impl Database {
     }
 
     pub fn list_key_models(&self, key_id: &str) -> GatewayResult<Vec<String>> {
-        let conn = self.lock()?;
+        let conn = self.read_conn()?;
         self.list_key_models_in_conn(&conn, key_id)
     }
 
@@ -1114,7 +1364,7 @@ impl Database {
         conn: &Connection,
         key_id: &str,
     ) -> GatewayResult<Vec<String>> {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT model_pattern FROM api_key_models WHERE key_id = ?1 ORDER BY model_pattern",
         )?;
         let rows = stmt.query_map(params![key_id], |row| row.get(0))?;
@@ -1193,11 +1443,25 @@ impl Database {
             }
         }
         tx.commit()?;
-        drop(conn);
-        self.list_api_keys()?
-            .into_iter()
-            .find(|k| k.id == key_id)
-            .ok_or_else(|| GatewayError::not_found(format!("key {key_id} not found")))
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, key_prefix, name, user_id, active, expires_at, metadata_json, created_at FROM api_keys WHERE id = ?1",
+        )?;
+        let record = stmt
+            .query_row(params![key_id], map_api_key)
+            .optional()?
+            .ok_or_else(|| GatewayError::not_found(format!("key {key_id} not found")))?;
+        let allowed_models = self.list_key_models_in_conn(&conn, key_id)?;
+        Ok(ApiKeyListItem {
+            id: record.id,
+            key_prefix: record.key_prefix,
+            name: record.name,
+            user_id: record.user_id,
+            active: record.active != 0,
+            expires_at: record.expires_at,
+            metadata_json: record.metadata_json,
+            allowed_models,
+            created_at: record.created_at,
+        })
     }
 
     pub fn delete_api_key(&self, key_id: &str) -> GatewayResult<()> {
@@ -1210,34 +1474,73 @@ impl Database {
     }
 
     pub fn get_budget(&self, budget_id: &str) -> GatewayResult<Option<BudgetRecord>> {
-        let conn = self.lock()?;
-        conn.query_row(
+        let conn = self.read_conn()?;
+        let mut stmt = conn.prepare_cached(
             "SELECT id, max_budget, duration_sec, enforce, created_at FROM budgets WHERE id = ?1",
-            params![budget_id],
-            map_budget,
-        )
-        .optional()
-        .map_err(Into::into)
+        )?;
+        stmt.query_row(params![budget_id], map_budget)
+            .optional()
+            .map_err(Into::into)
     }
 
     /// Lazy budget reset + pre-request enforce check. Returns `(enforce, max_budget, current_spend)`.
     ///
-    /// The common path is a `SELECT` only. A write transaction runs when the
-    /// reset window is missing (first setup) or already past.
+    /// The common path is a `SELECT` only on the read pool. A write transaction runs
+    /// only when the reset window is missing (first setup) or already past.
     pub fn prepare_user_budget(&self, user_id: &str) -> GatewayResult<(bool, f64, f64)> {
-        let conn = self.lock()?;
-        let (budget_id, spend, next_reset) = conn
-            .query_row(
+        {
+            let conn = self.read_conn()?;
+            let mut u_stmt = conn.prepare_cached(
                 "SELECT budget_id, spend, next_budget_reset_at FROM users WHERE id = ?1",
-                params![user_id],
-                |row| {
+            )?;
+            let (budget_id, spend, next_reset) = u_stmt
+                .query_row(params![user_id], |row| {
                     Ok((
                         row.get::<_, Option<String>>(0)?,
                         row.get::<_, f64>(1)?,
                         row.get::<_, Option<String>>(2)?,
                     ))
-                },
-            )
+                })
+                .map_err(|_| GatewayError::not_found(format!("user {user_id} not found")))?;
+
+            let Some(budget_id) = budget_id else {
+                return Ok((false, f64::MAX, spend));
+            };
+
+            let mut b_stmt = conn.prepare_cached(
+                "SELECT max_budget, duration_sec, enforce FROM budgets WHERE id = ?1",
+            )?;
+            let (max_budget, _duration_sec, enforce) = b_stmt
+                .query_row(params![budget_id], |row| {
+                    Ok((
+                        row.get::<_, f64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i32>(2)? != 0,
+                    ))
+                })
+                .map_err(|_| GatewayError::not_found(format!("budget {budget_id} not found")))?;
+
+            let now_rfc = chrono::Utc::now().to_rfc3339();
+            let reset_due = next_reset
+                .as_deref()
+                .is_none_or(|reset_at| reset_at <= now_rfc.as_str());
+            if !reset_due {
+                return Ok((enforce, max_budget, spend));
+            }
+        }
+
+        let conn = self.lock()?;
+        let (budget_id, spend, next_reset) = conn
+            .prepare_cached(
+                "SELECT budget_id, spend, next_budget_reset_at FROM users WHERE id = ?1",
+            )?
+            .query_row(params![user_id], |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, f64>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })
             .map_err(|_| GatewayError::not_found(format!("user {user_id} not found")))?;
 
         let Some(budget_id) = budget_id else {
@@ -1245,17 +1548,14 @@ impl Database {
         };
 
         let (max_budget, duration_sec, enforce) = conn
-            .query_row(
-                "SELECT max_budget, duration_sec, enforce FROM budgets WHERE id = ?1",
-                params![budget_id],
-                |row| {
-                    Ok((
-                        row.get::<_, f64>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, i32>(2)? != 0,
-                    ))
-                },
-            )
+            .prepare_cached("SELECT max_budget, duration_sec, enforce FROM budgets WHERE id = ?1")?
+            .query_row(params![budget_id], |row| {
+                Ok((
+                    row.get::<_, f64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i32>(2)? != 0,
+                ))
+            })
             .map_err(|_| GatewayError::not_found(format!("budget {budget_id} not found")))?;
 
         let now = chrono::Utc::now();
@@ -1305,7 +1605,56 @@ impl Database {
         request_id: &str,
         estimate_usd: f64,
     ) -> GatewayResult<()> {
+        self.reserve_budget_with_held(user_id, request_id, estimate_usd)
+            .map(|_| ())
+    }
+
+    /// Hold `estimate_usd` against the user's budget and report whether a reservation row was inserted.
+    pub(crate) fn reserve_budget_with_held(
+        &self,
+        user_id: &str,
+        request_id: &str,
+        estimate_usd: f64,
+    ) -> GatewayResult<bool> {
         let estimate = finite_nonnegative(estimate_usd);
+        if estimate == 0.0 {
+            let conn = self.read_conn()?;
+            let (budget_id, spend, next_reset, reserved) = conn
+                .prepare_cached(
+                    "SELECT budget_id, spend, next_budget_reset_at, reserved_usd FROM users WHERE id = ?1",
+                )?
+                .query_row(params![user_id], |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, f64>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, f64>(3)?,
+                    ))
+                })
+                .map_err(|_| GatewayError::not_found(format!("user {user_id} not found")))?;
+            let Some(budget_id) = budget_id else {
+                return Ok(false);
+            };
+            let (max_budget, _duration_sec, enforce) = conn
+                .prepare_cached(
+                    "SELECT max_budget, duration_sec, enforce FROM budgets WHERE id = ?1",
+                )?
+                .query_row(params![budget_id], |row| {
+                    Ok((
+                        row.get::<_, f64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i32>(2)? != 0,
+                    ))
+                })
+                .map_err(|_| GatewayError::not_found(format!("budget {budget_id} not found")))?;
+            let now_rfc = chrono::Utc::now().to_rfc3339();
+            let reset_due = next_reset
+                .as_deref()
+                .is_none_or(|reset_at| reset_at <= now_rfc.as_str());
+            if !reset_due && reserved == 0.0 && (!enforce || spend < max_budget) {
+                return Ok(false);
+            }
+        }
         let conn = self.lock()?;
         let tx = conn.unchecked_transaction()?;
         let now = chrono::Utc::now();
@@ -1318,7 +1667,8 @@ impl Database {
                 "user {user_id} has exceeded budget (${projected:.4} + ${estimate:.4} > ${max_budget:.4})"
             )));
         }
-        if enforce && estimate > 0.0 {
+        let held = enforce && estimate > 0.0;
+        if held {
             tx.execute(
                 "INSERT INTO budget_reservations (request_id, user_id, amount, created_at) VALUES (?1, ?2, ?3, ?4)",
                 params![request_id, user_id, estimate, now.to_rfc3339()],
@@ -1329,7 +1679,7 @@ impl Database {
             )?;
         }
         tx.commit()?;
-        Ok(())
+        Ok(held)
     }
 
     /// Drop a hold. A missing row is a successful no-op.
@@ -1366,21 +1716,8 @@ impl Database {
     ///
     /// When a reservation exists for `request_id`, the hold is replaced by `cost_usd`.
     /// A second call for the same request id adds spend again only when the hold is already gone.
-    pub fn record_usage(
-        &self,
-        key_id: Option<&str>,
-        user_id: &str,
-        model: &str,
-        prompt_tokens: u32,
-        completion_tokens: u32,
-        cost_usd: f64,
-        request_id: &str,
-    ) -> GatewayResult<()> {
-        let cost_usd = finite_nonnegative(cost_usd);
-        let conn = self.lock()?;
-        let tx = conn.unchecked_transaction()?;
-        insert_usage_tx(
-            &tx,
+    pub fn record_usage(&self, params: RecordUsageParams<'_>) -> GatewayResult<()> {
+        let RecordUsageParams {
             key_id,
             user_id,
             model,
@@ -1388,6 +1725,21 @@ impl Database {
             completion_tokens,
             cost_usd,
             request_id,
+        } = params;
+        let cost_usd = finite_nonnegative(cost_usd);
+        let conn = self.lock()?;
+        let tx = conn.unchecked_transaction()?;
+        insert_usage_tx(
+            &tx,
+            RecordUsageParams {
+                key_id,
+                user_id,
+                model,
+                prompt_tokens,
+                completion_tokens,
+                cost_usd,
+                request_id,
+            },
         )?;
         let held = release_reservation(&tx, request_id)?;
         let spend_user = held
@@ -1408,7 +1760,7 @@ impl Database {
         key_id: Option<&str>,
         limit: u32,
     ) -> GatewayResult<Vec<UsageRecord>> {
-        let conn = self.lock()?;
+        let conn = self.read_conn()?;
         let limit = limit.clamp(1, 1000);
         let mut sql = String::from(
             "SELECT id, key_id, user_id, model, prompt_tokens, completion_tokens, cost_usd, request_id, created_at FROM usage_logs WHERE 1=1",
@@ -1427,7 +1779,7 @@ impl Database {
 
         let params_ref: Vec<&dyn rusqlite::types::ToSql> =
             param_values.iter().map(|p| p.as_ref()).collect();
-        let mut stmt = conn.prepare(&sql)?;
+        let mut stmt = conn.prepare_cached(&sql)?;
         let rows = stmt.query_map(params_ref.as_slice(), map_usage)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
@@ -1450,7 +1802,7 @@ impl Database {
         to: Option<&str>,
         group_by: UsageSummaryGroupBy,
     ) -> GatewayResult<UsageSummary> {
-        let conn = self.lock()?;
+        let conn = self.read_conn()?;
         let mut where_sql = String::from(" WHERE 1=1");
         let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
         if let Some(uid) = user_id {
@@ -1470,21 +1822,13 @@ impl Database {
             params.push(Box::new(to.to_string()));
         }
 
-        let totals_sql = format!(
-            "SELECT COUNT(*), COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0), COALESCE(SUM(cost_usd), 0.0) FROM usage_logs{where_sql}"
-        );
         let params_ref: Vec<&dyn rusqlite::types::ToSql> =
             params.iter().map(|p| p.as_ref()).collect();
-        let (requests, prompt_tokens, completion_tokens, cost_usd): (i64, i64, i64, f64) = conn
-            .query_row(&totals_sql, params_ref.as_slice(), |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-            })?;
-
         let group_col = group_by.group_sql();
         let groups_sql = format!(
             "SELECT {group_col}, COUNT(*), COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0), COALESCE(SUM(cost_usd), 0.0) FROM usage_logs{where_sql} GROUP BY {group_col} ORDER BY SUM(cost_usd) DESC"
         );
-        let mut stmt = conn.prepare(&groups_sql)?;
+        let mut stmt = conn.prepare_cached(&groups_sql)?;
         let rows = stmt.query_map(params_ref.as_slice(), |row| {
             Ok(UsageSummaryRow {
                 key: row.get(0)?,
@@ -1495,12 +1839,22 @@ impl Database {
             })
         })?;
         let groups = rows.collect::<Result<Vec<_>, _>>()?;
+        let mut requests = 0u64;
+        let mut prompt_tokens = 0u64;
+        let mut completion_tokens = 0u64;
+        let mut cost_usd = 0.0f64;
+        for g in &groups {
+            requests += g.requests;
+            prompt_tokens += g.prompt_tokens;
+            completion_tokens += g.completion_tokens;
+            cost_usd += g.cost_usd;
+        }
 
         Ok(UsageSummary {
             totals: UsageSummaryTotals {
-                requests: requests as u64,
-                prompt_tokens: prompt_tokens as u64,
-                completion_tokens: completion_tokens as u64,
+                requests,
+                prompt_tokens,
+                completion_tokens,
                 cost_usd,
             },
             groups,
@@ -1512,7 +1866,7 @@ impl Database {
         user_id: Option<&str>,
         limit: u32,
     ) -> GatewayResult<Vec<BudgetResetLogRecord>> {
-        let conn = self.lock()?;
+        let conn = self.read_conn()?;
         let limit = limit.clamp(1, 1000);
         let mut sql = String::from(
             "SELECT id, user_id, budget_id, previous_spend, reset_at FROM budget_reset_logs WHERE 1=1",
@@ -1527,7 +1881,7 @@ impl Database {
 
         let params_ref: Vec<&dyn rusqlite::types::ToSql> =
             param_values.iter().map(|p| p.as_ref()).collect();
-        let mut stmt = conn.prepare(&sql)?;
+        let mut stmt = conn.prepare_cached(&sql)?;
         let rows = stmt.query_map(params_ref.as_slice(), |row| {
             Ok(BudgetResetLogRecord {
                 id: row.get(0)?,
@@ -1583,15 +1937,14 @@ impl Database {
         &self,
         slug: &str,
     ) -> GatewayResult<Option<ProxyProviderStored>> {
-        let conn = self.lock()?;
-        conn.query_row(
+        let conn = self.read_conn()?;
+        let mut stmt = conn.prepare_cached(
             "SELECT slug, label, base_url, api_key_nonce, api_key_ciphertext, key_suffix, enabled, created_at, updated_at
              FROM proxy_providers WHERE slug = ?1",
-            params![slug],
-            map_proxy_row,
-        )
-        .optional()
-        .map_err(Into::into)
+        )?;
+        stmt.query_row(params![slug], map_proxy_row)
+            .optional()
+            .map_err(Into::into)
     }
 
     pub fn list_proxy_providers(&self) -> GatewayResult<Vec<ProxyProviderRecord>> {
@@ -1603,8 +1956,8 @@ impl Database {
     }
 
     pub fn list_proxy_provider_secrets(&self) -> GatewayResult<Vec<ProxyProviderStored>> {
-        let conn = self.lock()?;
-        let mut stmt = conn.prepare(
+        let conn = self.read_conn()?;
+        let mut stmt = conn.prepare_cached(
             "SELECT slug, label, base_url, api_key_nonce, api_key_ciphertext, key_suffix, enabled, created_at, updated_at
              FROM proxy_providers ORDER BY slug",
         )?;
@@ -1689,7 +2042,7 @@ fn expire_reservations(
     now: chrono::DateTime<chrono::Utc>,
 ) -> GatewayResult<()> {
     let cutoff = (now - chrono::Duration::minutes(RESERVATION_TTL_MINUTES)).to_rfc3339();
-    let mut stmt = tx.prepare(
+    let mut stmt = tx.prepare_cached(
         "SELECT request_id, user_id, amount FROM budget_reservations WHERE created_at <= ?1",
     )?;
     let rows = stmt
@@ -1703,14 +2056,12 @@ fn expire_reservations(
         .collect::<Result<Vec<_>, _>>()?;
     drop(stmt);
     for (request_id, user_id, amount) in rows {
-        tx.execute(
+        tx.prepare_cached(
             "UPDATE users SET reserved_usd = MAX(0.0, reserved_usd - ?1) WHERE id = ?2",
-            params![amount, user_id],
-        )?;
-        tx.execute(
-            "DELETE FROM budget_reservations WHERE request_id = ?1",
-            params![request_id],
-        )?;
+        )?
+        .execute(params![amount, user_id])?;
+        tx.prepare_cached("DELETE FROM budget_reservations WHERE request_id = ?1")?
+            .execute(params![request_id])?;
     }
     Ok(())
 }
@@ -1720,23 +2071,18 @@ fn release_reservation(
     request_id: &str,
 ) -> GatewayResult<Option<(String, f64)>> {
     let row = tx
-        .query_row(
-            "SELECT user_id, amount FROM budget_reservations WHERE request_id = ?1",
-            params![request_id],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?)),
-        )
+        .prepare_cached("SELECT user_id, amount FROM budget_reservations WHERE request_id = ?1")?
+        .query_row(params![request_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
+        })
         .optional()?;
     let Some((user_id, amount)) = row else {
         return Ok(None);
     };
-    tx.execute(
-        "DELETE FROM budget_reservations WHERE request_id = ?1",
-        params![request_id],
-    )?;
-    tx.execute(
-        "UPDATE users SET reserved_usd = MAX(0.0, reserved_usd - ?1) WHERE id = ?2",
-        params![amount, user_id],
-    )?;
+    tx.prepare_cached("DELETE FROM budget_reservations WHERE request_id = ?1")?
+        .execute(params![request_id])?;
+    tx.prepare_cached("UPDATE users SET reserved_usd = MAX(0.0, reserved_usd - ?1) WHERE id = ?2")?
+        .execute(params![amount, user_id])?;
     Ok(Some((user_id, amount)))
 }
 
@@ -1747,18 +2093,17 @@ fn budget_snapshot_for_reserve(
     now: chrono::DateTime<chrono::Utc>,
 ) -> GatewayResult<(bool, f64, f64, f64)> {
     let (budget_id, spend, next_reset, reserved) = tx
-        .query_row(
+        .prepare_cached(
             "SELECT budget_id, spend, next_budget_reset_at, reserved_usd FROM users WHERE id = ?1",
-            params![user_id],
-            |row| {
-                Ok((
-                    row.get::<_, Option<String>>(0)?,
-                    row.get::<_, f64>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                    row.get::<_, f64>(3)?,
-                ))
-            },
-        )
+        )?
+        .query_row(params![user_id], |row| {
+            Ok((
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, f64>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, f64>(3)?,
+            ))
+        })
         .map_err(|_| GatewayError::not_found(format!("user {user_id} not found")))?;
 
     let Some(budget_id) = budget_id else {
@@ -1766,17 +2111,14 @@ fn budget_snapshot_for_reserve(
     };
 
     let (max_budget, duration_sec, enforce) = tx
-        .query_row(
-            "SELECT max_budget, duration_sec, enforce FROM budgets WHERE id = ?1",
-            params![budget_id],
-            |row| {
-                Ok((
-                    row.get::<_, f64>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, i32>(2)? != 0,
-                ))
-            },
-        )
+        .prepare_cached("SELECT max_budget, duration_sec, enforce FROM budgets WHERE id = ?1")?
+        .query_row(params![budget_id], |row| {
+            Ok((
+                row.get::<_, f64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i32>(2)? != 0,
+            ))
+        })
         .map_err(|_| GatewayError::not_found(format!("budget {budget_id} not found")))?;
 
     let now_rfc = now.to_rfc3339();
@@ -1841,6 +2183,11 @@ fn run_migrations(conn: &Connection) -> GatewayResult<()> {
     }
     if version < 6 {
         conn.execute_batch(MIGRATION_V6)?;
+        version = 6;
+        conn.pragma_update(None, "user_version", version)?;
+    }
+    if version < 7 {
+        conn.execute_batch(MIGRATION_V7)?;
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
     Ok(())
@@ -1906,22 +2253,22 @@ fn compute_next_reset_tx(tx: &Transaction<'_>, budget_id: &str) -> GatewayResult
     Ok((chrono::Utc::now() + chrono::Duration::seconds(duration_sec)).to_rfc3339())
 }
 
-fn insert_usage_tx(
-    tx: &Transaction<'_>,
-    key_id: Option<&str>,
-    user_id: &str,
-    model: &str,
-    prompt_tokens: u32,
-    completion_tokens: u32,
-    cost_usd: f64,
-    request_id: &str,
-) -> GatewayResult<()> {
+fn insert_usage_tx(tx: &Transaction<'_>, usage: RecordUsageParams<'_>) -> GatewayResult<()> {
+    let RecordUsageParams {
+        key_id,
+        user_id,
+        model,
+        prompt_tokens,
+        completion_tokens,
+        cost_usd,
+        request_id,
+    } = usage;
     let id = Uuid::new_v4().to_string();
     let created_at = chrono::Utc::now().to_rfc3339();
-    tx.execute(
+    tx.prepare_cached(
         "INSERT INTO usage_logs (id, key_id, user_id, model, prompt_tokens, completion_tokens, cost_usd, request_id, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        params![id, key_id, user_id, model, prompt_tokens, completion_tokens, cost_usd, request_id, created_at],
-    )?;
+    )?
+    .execute(params![id, key_id, user_id, model, prompt_tokens, completion_tokens, cost_usd, request_id, created_at])?;
     Ok(())
 }
 
@@ -2162,19 +2509,27 @@ mod tests {
         let db = Database::open(dir.path().join("test.db")).unwrap();
         let budget = db.create_budget(10.0, 86_400, true).unwrap();
         let profile = db
-            .create_profile(
-                "budgeted",
-                None,
-                &["openai:*".into()],
-                &[],
-                Some(&budget.id),
-                None,
-                true,
-            )
+            .create_profile(CreateProfileParams {
+                name: "budgeted",
+                description: None,
+                allowed_models: &["openai:*".into()],
+                routes: &[],
+                budget_id: Some(&budget.id),
+                max_reasoning_effort: None,
+                enabled: true,
+            })
             .unwrap();
         db.create_user("user-1", None, Some(&profile.id)).unwrap();
-        db.record_usage(None, "user-1", "openai:gpt-4o-mini", 10, 5, 0.25, "req-1")
-            .unwrap();
+        db.record_usage(RecordUsageParams {
+            key_id: None,
+            user_id: "user-1",
+            model: "openai:gpt-4o-mini",
+            prompt_tokens: 10,
+            completion_tokens: 5,
+            cost_usd: 0.25,
+            request_id: "req-1",
+        })
+        .unwrap();
         let before = db.get_user("user-1").unwrap().unwrap();
         let (enforce, max_budget, spend) = db.prepare_user_budget("user-1").unwrap();
         assert!(enforce);
@@ -2196,19 +2551,27 @@ mod tests {
         let db = Database::open(dir.path().join("test.db")).unwrap();
         let budget = db.create_budget(10.0, 86_400, true).unwrap();
         let profile = db
-            .create_profile(
-                "budgeted",
-                None,
-                &["openai:*".into()],
-                &[],
-                Some(&budget.id),
-                None,
-                true,
-            )
+            .create_profile(CreateProfileParams {
+                name: "budgeted",
+                description: None,
+                allowed_models: &["openai:*".into()],
+                routes: &[],
+                budget_id: Some(&budget.id),
+                max_reasoning_effort: None,
+                enabled: true,
+            })
             .unwrap();
         db.create_user("user-1", None, Some(&profile.id)).unwrap();
-        db.record_usage(None, "user-1", "openai:gpt-4o-mini", 10, 5, 0.25, "req-1")
-            .unwrap();
+        db.record_usage(RecordUsageParams {
+            key_id: None,
+            user_id: "user-1",
+            model: "openai:gpt-4o-mini",
+            prompt_tokens: 10,
+            completion_tokens: 5,
+            cost_usd: 0.25,
+            request_id: "req-1",
+        })
+        .unwrap();
         {
             let conn = db.lock().unwrap();
             conn.execute(
@@ -2239,15 +2602,15 @@ mod tests {
         let db = Database::open(dir.path().join("test.db")).unwrap();
         let budget = db.create_budget(25.0, 86_400, true).unwrap();
         let profile = db
-            .create_profile(
-                "default",
-                Some("Default profile"),
-                &["openai:*".into(), "anthropic:*".into()],
-                &[],
-                Some(&budget.id),
-                Some("medium"),
-                true,
-            )
+            .create_profile(CreateProfileParams {
+                name: "default",
+                description: Some("Default profile"),
+                allowed_models: &["openai:*".into(), "anthropic:*".into()],
+                routes: &[],
+                budget_id: Some(&budget.id),
+                max_reasoning_effort: Some("medium"),
+                enabled: true,
+            })
             .unwrap();
         let user = db
             .create_user("user-1", Some("Alice"), Some(&profile.id))
@@ -2260,16 +2623,16 @@ mod tests {
         assert_eq!(inherited.max_reasoning_effort.as_deref(), Some("medium"));
 
         let budget2 = db.create_budget(50.0, 86_400, true).unwrap();
-        db.update_profile(
-            &profile.id,
-            None,
-            None,
-            None,
-            None,
-            Some(Some(budget2.id.as_str())),
-            None,
-            None,
-        )
+        db.update_profile(UpdateProfileParams {
+            profile_id: &profile.id,
+            name: None,
+            description: None,
+            allowed_models: None,
+            routes: None,
+            budget_id: Some(Some(budget2.id.as_str())),
+            max_reasoning_effort: None,
+            enabled: None,
+        })
         .unwrap();
         let after = db.get_user("user-1").unwrap().unwrap();
         assert_eq!(after.budget_id.as_deref(), Some(budget2.id.as_str()));
@@ -2287,23 +2650,31 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open(dir.path().join("test.db")).unwrap();
         let created = db
-            .create_profile("team", None, &["openai:*".into()], &[], None, None, true)
+            .create_profile(CreateProfileParams {
+                name: "team",
+                description: None,
+                allowed_models: &["openai:*".into()],
+                routes: &[],
+                budget_id: None,
+                max_reasoning_effort: None,
+                enabled: true,
+            })
             .unwrap();
         let listed = db.list_profiles().unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, created.id);
         assert_eq!(listed[0].user_count, 0);
 
-        db.update_profile(
-            &created.id,
-            Some("team-v2"),
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(false),
-        )
+        db.update_profile(UpdateProfileParams {
+            profile_id: &created.id,
+            name: Some("team-v2"),
+            description: None,
+            allowed_models: None,
+            routes: None,
+            budget_id: None,
+            max_reasoning_effort: None,
+            enabled: Some(false),
+        })
         .unwrap();
         let disabled = db.get_profile(&created.id).unwrap().unwrap();
         assert!(!disabled.enabled);
@@ -2318,15 +2689,15 @@ mod tests {
         let db = Database::open(dir.path().join("test.db")).unwrap();
         let budget = db.create_budget(max_budget, 86_400, true).unwrap();
         let profile = db
-            .create_profile(
-                "budgeted",
-                None,
-                &["openai:*".into()],
-                &[],
-                Some(&budget.id),
-                None,
-                true,
-            )
+            .create_profile(CreateProfileParams {
+                name: "budgeted",
+                description: None,
+                allowed_models: &["openai:*".into()],
+                routes: &[],
+                budget_id: Some(&budget.id),
+                max_reasoning_effort: None,
+                enabled: true,
+            })
             .unwrap();
         db.create_user("user-1", None, Some(&profile.id)).unwrap();
         (dir, db)
@@ -2345,8 +2716,16 @@ mod tests {
     fn settle_replaces_hold_with_actual_cost() {
         let (_dir, db) = budgeted_user(1.0);
         db.reserve_budget("user-1", "req-a", 0.20).unwrap();
-        db.record_usage(None, "user-1", "openai:gpt-4o-mini", 10, 5, 0.05, "req-a")
-            .unwrap();
+        db.record_usage(RecordUsageParams {
+            key_id: None,
+            user_id: "user-1",
+            model: "openai:gpt-4o-mini",
+            prompt_tokens: 10,
+            completion_tokens: 5,
+            cost_usd: 0.05,
+            request_id: "req-a",
+        })
+        .unwrap();
         let user = db.get_user("user-1").unwrap().unwrap();
         assert!((user.spend - 0.05).abs() < 1e-9);
         assert!(db.user_reserved_usd("user-1").unwrap().abs() < 1e-9);
@@ -2377,15 +2756,15 @@ mod tests {
     #[test]
     fn non_finite_cost_does_not_increase_spend() {
         let (_dir, db) = budgeted_user(1.0);
-        db.record_usage(
-            None,
-            "user-1",
-            "openai:gpt-4o-mini",
-            1,
-            1,
-            f64::NAN,
-            "req-nan",
-        )
+        db.record_usage(RecordUsageParams {
+            key_id: None,
+            user_id: "user-1",
+            model: "openai:gpt-4o-mini",
+            prompt_tokens: 1,
+            completion_tokens: 1,
+            cost_usd: f64::NAN,
+            request_id: "req-nan",
+        })
         .unwrap();
         let user = db.get_user("user-1").unwrap().unwrap();
         assert_eq!(user.spend, 0.0);
@@ -2438,31 +2817,31 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open(dir.path().join("test.db")).unwrap();
         let err = db
-            .create_profile(
-                "bad",
-                None,
-                &[],
-                &[route_step("openai:*", Some(1.0), None)],
-                None,
-                None,
-                true,
-            )
+            .create_profile(CreateProfileParams {
+                name: "bad",
+                description: None,
+                allowed_models: &[],
+                routes: &[route_step("openai:*", Some(1.0), None)],
+                budget_id: None,
+                max_reasoning_effort: None,
+                enabled: true,
+            })
             .unwrap_err();
         assert!(err.to_string().contains("exact provider:model"));
 
         let err = db
-            .create_profile(
-                "bad-order",
-                None,
-                &[],
-                &[
+            .create_profile(CreateProfileParams {
+                name: "bad-order",
+                description: None,
+                allowed_models: &[],
+                routes: &[
                     route_step("openai:gpt-4o", Some(2.0), None),
                     route_step("openai:gpt-4o-mini", Some(1.0), None),
                 ],
-                None,
-                None,
-                true,
-            )
+                budget_id: None,
+                max_reasoning_effort: None,
+                enabled: true,
+            })
             .unwrap_err();
         assert!(err.to_string().contains("must increase"));
     }
@@ -2472,18 +2851,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open(dir.path().join("test.db")).unwrap();
         let profile = db
-            .create_profile(
-                "sliding",
-                None,
-                &[],
-                &[
+            .create_profile(CreateProfileParams {
+                name: "sliding",
+                description: None,
+                allowed_models: &[],
+                routes: &[
                     route_step("openai:gpt-4o", Some(1.0), Some("HIGH")),
                     route_step("openai:gpt-4o-mini", None, Some("low")),
                 ],
-                None,
-                Some("medium"),
-                true,
-            )
+                budget_id: None,
+                max_reasoning_effort: Some("medium"),
+                enabled: true,
+            })
             .unwrap();
         assert_eq!(profile.routes[0].reasoning_effort.as_deref(), Some("high"));
         db.create_user("user-1", None, Some(&profile.id)).unwrap();
@@ -2497,8 +2876,16 @@ mod tests {
         assert_eq!(first.reasoning_effort.as_deref(), Some("high"));
         assert_eq!(first.max_reasoning_effort.as_deref(), Some("medium"));
 
-        db.record_usage(None, "user-1", "openai:gpt-4o", 1, 1, 1.0, "req-1")
-            .unwrap();
+        db.record_usage(RecordUsageParams {
+            key_id: None,
+            user_id: "user-1",
+            model: "openai:gpt-4o",
+            prompt_tokens: 1,
+            completion_tokens: 1,
+            cost_usd: 1.0,
+            request_id: "req-1",
+        })
+        .unwrap();
         let second = db.active_chat_route("user-1").unwrap().unwrap();
         assert_eq!(second.model, "openai:gpt-4o-mini");
     }

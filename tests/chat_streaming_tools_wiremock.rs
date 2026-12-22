@@ -9,7 +9,7 @@ use tokio::net::TcpListener;
 
 use async_trait::async_trait;
 use serde_json::json;
-use superglue::chat::{ChatOptions, stream_complete_with_tools};
+use superglue::chat::{ChatOptions, StreamCallbacks, stream_complete_with_tools};
 use superglue::guardrails::GuardrailRegistry;
 use superglue::hooks::HookRegistry;
 use superglue::http::{ClientConfig, HttpClient};
@@ -192,8 +192,7 @@ async fn stream_tool_round_then_text() {
         &GuardrailRegistry::new(),
         vec![ChatMessage::text("user", "go")],
         &opts,
-        |d| deltas.push(d),
-        |_| {},
+        StreamCallbacks::new(|d| deltas.push(d), |_| {}),
     )
     .await
     .unwrap();
@@ -259,8 +258,7 @@ async fn stream_refreshes_available_tools_after_a_tool_call() {
         &GuardrailRegistry::new(),
         vec![ChatMessage::text("user", "unlock tools")],
         &options,
-        |_| {},
-        |_| {},
+        StreamCallbacks::new(|_| {}, |_| {}),
     )
     .await
     .unwrap();
@@ -332,8 +330,7 @@ async fn stream_forwards_chat_reasoning_deltas() {
         &GuardrailRegistry::new(),
         vec![ChatMessage::text("user", "go")],
         &opts,
-        |d| content.push(d),
-        |d| reasoning.push(d),
+        StreamCallbacks::new(|d| content.push(d), |d| reasoning.push(d)),
     )
     .await
     .unwrap();
@@ -359,8 +356,7 @@ async fn provider_heartbeats_end_a_silent_tool_stream() {
             &GuardrailRegistry::new(),
             vec![ChatMessage::text("user", "go")],
             &opts,
-            |_| {},
-            |_| {},
+            StreamCallbacks::new(|_| {}, |_| {}),
         ),
     )
     .await;
@@ -374,9 +370,7 @@ async fn provider_heartbeats_end_a_silent_tool_stream() {
 /// A finished chunk plus heartbeats must complete. Do not wait for `[DONE]`.
 #[tokio::test]
 async fn provider_heartbeats_after_stop_finish_the_round() {
-    let payload = concat!(
-        "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"},\"finish_reason\":\"stop\"}]}\n\n"
-    );
+    let payload = "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"},\"finish_reason\":\"stop\"}]}\n\n";
     let address = spawn_sse_server(payload.as_bytes().to_vec(), true).await;
     let http = HttpClient::new(ClientConfig {
         stream_first_byte_timeout: Duration::from_secs(2),
@@ -398,8 +392,7 @@ async fn provider_heartbeats_after_stop_finish_the_round() {
             &GuardrailRegistry::new(),
             vec![ChatMessage::text("user", "go")],
             &opts,
-            |_| {},
-            |_| {},
+            StreamCallbacks::new(|_| {}, |_| {}),
         ),
     )
     .await;

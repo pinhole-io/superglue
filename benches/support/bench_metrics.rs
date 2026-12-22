@@ -71,10 +71,11 @@ fn tools_observed_in_messages(messages: &[ChatMessage]) -> HashSet<String> {
         }
 
         if msg.role == "tool" {
-            if let Some(name) = &msg.name {
-                if name != ROUTER_TOOL_NAME && name != "code" {
-                    names.insert(name.clone());
-                }
+            if let Some(name) = &msg.name
+                && name != ROUTER_TOOL_NAME
+                && name != "code"
+            {
+                names.insert(name.clone());
             }
             observe_code_result(&message_text(msg), &mut names);
         } else {

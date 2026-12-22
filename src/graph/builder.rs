@@ -294,7 +294,12 @@ impl GraphBuilder {
     /// This node writes the child output. Child keys stay in the child.
     #[must_use]
     pub fn subgraph(self, id: impl Into<String>, graph: Graph) -> Self {
-        self.push(id, Step::Subgraph { graph })
+        self.push(
+            id,
+            Step::Subgraph {
+                graph: Arc::new(graph),
+            },
+        )
     }
 
     /// Run `graph` once for each value in the array at `items`.
@@ -308,7 +313,7 @@ impl GraphBuilder {
             id,
             Step::Fanout {
                 items: items.into(),
-                graph,
+                graph: Arc::new(graph),
             },
         )
     }

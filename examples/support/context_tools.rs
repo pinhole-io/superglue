@@ -1,7 +1,7 @@
 //! Register the nine-tool GlueLLM-style set used by context optimization examples.
 
-#[path = "../../benches/support/benchmark_tools.rs"]
-mod benchmark_tools;
+#[path = "../../benches/support/benchmark_core.rs"]
+mod benchmark_core;
 
 use superglue::Client;
 
@@ -9,7 +9,7 @@ use superglue::Client;
 pub async fn register_context_optimization_tools(
     client: &Client,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    for tool in benchmark_tools::all_benchmark_tools() {
+    for tool in benchmark_core::all_benchmark_tools() {
         client.register_tool(tool).await?;
     }
     Ok(())

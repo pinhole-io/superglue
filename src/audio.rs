@@ -146,6 +146,21 @@ pub async fn transcribe_json(
     filename: &str,
     bytes: Vec<u8>,
 ) -> Result<String, TranscribeError> {
+    Ok(
+        transcribe_value(http, credentials, provider_name, filename, bytes)
+            .await?
+            .to_string(),
+    )
+}
+
+/// Transcribe audio and return a structured JSON value for language bindings.
+pub async fn transcribe_value(
+    http: &HttpClient,
+    credentials: &ProviderCredentials,
+    provider_name: &str,
+    filename: &str,
+    bytes: Vec<u8>,
+) -> Result<serde_json::Value, TranscribeError> {
     check_audio_filename(filename)?;
     let provider = transcription_provider_from_name(provider_name)?;
     let transcript = transcribe(http, credentials, provider, filename, bytes).await?;
@@ -160,13 +175,12 @@ pub async fn transcribe_json(
             })
         })
         .collect();
-    let value = serde_json::json!({
+    Ok(serde_json::json!({
         "provider": provider.as_str(),
         "model": default_transcription_model(provider).unwrap_or(""),
         "text": transcript.text,
         "words": words,
-    });
-    Ok(value.to_string())
+    }))
 }
 
 /// Transcribe audio bytes with word timestamps when the provider returns them.
@@ -206,15 +220,15 @@ pub async fn transcribe(
     };
 
     let value = http
-        .post_multipart_with_fields(
-            &url,
-            &[("Authorization", auth.as_str())],
-            &fields,
+        .post_multipart_with_fields(crate::http::MultipartUpload {
+            url: &url,
+            headers: &[("Authorization", auth.as_str())],
+            fields: &fields,
             filename,
-            bytes,
-            mime_from_filename(filename),
-            Some(rate_limit_key),
-        )
+            file_bytes: bytes.into(),
+            mime: mime_from_filename(filename),
+            rate_limit_key: Some(rate_limit_key),
+        })
         .await?;
     parse_verbose_transcript(value)
 }

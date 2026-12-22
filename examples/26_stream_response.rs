@@ -1,8 +1,9 @@
 //! Example 26: Stream text via the OpenAI Responses API.
 
-mod support;
+#[path = "support/client.rs"]
+mod client_env;
 
-use support::client_from_env;
+use client_env::client_from_env;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {

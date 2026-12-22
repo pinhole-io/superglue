@@ -38,12 +38,14 @@ async fn get_retries_then_succeeds() {
         .mount(&server)
         .await;
 
-    let mut cfg = ClientConfig::default();
-    cfg.retry = RetryPolicy {
-        max_retries: 3,
-        initial_interval_ms: 1,
-        max_interval_ms: 10,
-        multiplier: 2.0,
+    let cfg = ClientConfig {
+        retry: RetryPolicy {
+            max_retries: 3,
+            initial_interval_ms: 1,
+            max_interval_ms: 10,
+            multiplier: 2.0,
+        },
+        ..ClientConfig::default()
     };
     let client = HttpClient::new(cfg).unwrap();
     let body = client.get(&server.uri()).await.unwrap();
@@ -59,12 +61,14 @@ async fn get_exhausts_retries_on_persistent_503() {
         .mount(&server)
         .await;
 
-    let mut cfg = ClientConfig::default();
-    cfg.retry = RetryPolicy {
-        max_retries: 2,
-        initial_interval_ms: 1,
-        max_interval_ms: 5,
-        multiplier: 2.0,
+    let cfg = ClientConfig {
+        retry: RetryPolicy {
+            max_retries: 2,
+            initial_interval_ms: 1,
+            max_interval_ms: 5,
+            multiplier: 2.0,
+        },
+        ..ClientConfig::default()
     };
     let client = HttpClient::new(cfg).unwrap();
     let err = client.get(&server.uri()).await.unwrap_err();

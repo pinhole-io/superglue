@@ -34,7 +34,14 @@ impl VoiceProvider for OpenAiVoiceProvider {
 
     /// OpenAI takes caller audio as base64 PCM inside `input_audio_buffer.append`.
     fn encode_audio(&self, audio: Bytes) -> Message {
-        Message::Text(audio_append(&audio).to_string().into())
+        const PREFIX: &str = r#"{"type":"input_audio_buffer.append","audio":""#;
+        const SUFFIX: &str = r#""}"#;
+        let encoded_len = base64::encoded_len(audio.len(), true).unwrap_or(0);
+        let mut out = String::with_capacity(PREFIX.len() + encoded_len + SUFFIX.len());
+        out.push_str(PREFIX);
+        base64::engine::general_purpose::STANDARD.encode_string(&audio, &mut out);
+        out.push_str(SUFFIX);
+        Message::Text(out.into())
     }
 
     /// Cancel the response, then cut the assistant item to the audio already delivered,
@@ -51,13 +58,6 @@ impl VoiceProvider for OpenAiVoiceProvider {
         }
         events
     }
-}
-
-pub(crate) fn audio_append(audio: &[u8]) -> Value {
-    json!({
-        "type": "input_audio_buffer.append",
-        "audio": base64::engine::general_purpose::STANDARD.encode(audio)
-    })
 }
 
 pub(crate) fn session_update(config: &VoiceConfig) -> Value {

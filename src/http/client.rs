@@ -18,6 +18,24 @@ use crate::http::rate_limit::{DirectRateLimiter, direct_per_second};
 use crate::http::retry::RetryPolicy;
 use crate::providers::{RateLimitKey, RateLimitRegistry};
 
+/// One multipart upload: extra text fields plus a single file part.
+pub struct MultipartUpload<'a> {
+    /// Destination URL.
+    pub url: &'a str,
+    /// Request headers.
+    pub headers: &'a [(&'a str, &'a str)],
+    /// Extra text fields.
+    pub fields: &'a [(&'a str, &'a str)],
+    /// File name sent in the multipart part.
+    pub filename: &'a str,
+    /// File bytes.
+    pub file_bytes: Bytes,
+    /// MIME type of the file part.
+    pub mime: &'a str,
+    /// Optional per-key rate limit.
+    pub rate_limit_key: Option<RateLimitKey>,
+}
+
 /// Configuration for [`HttpClient`].
 #[derive(Debug, Clone)]
 pub struct ClientConfig {
@@ -114,7 +132,11 @@ impl HttpClient {
         let mut builder = Client::builder()
             .connect_timeout(config.connect_timeout)
             .user_agent(config.user_agent.clone())
-            .pool_max_idle_per_host(config.pool_max_idle_per_host);
+            .pool_max_idle_per_host(config.pool_max_idle_per_host)
+            .tcp_nodelay(true)
+            .tcp_keepalive(Duration::from_secs(60))
+            .http2_keep_alive_interval(Some(Duration::from_secs(30)))
+            .http2_keep_alive_while_idle(true);
         if !follow_redirects {
             builder = builder.redirect(reqwest::redirect::Policy::none());
         }
@@ -305,6 +327,34 @@ impl HttpClient {
         headers: &[(&str, &str)],
         rate_limit_key: Option<RateLimitKey>,
     ) -> Result<Value, Error> {
+        let encoded =
+            Bytes::from(serde_json::to_vec(body).map_err(|e| Error::InvalidJson(e.to_string()))?);
+        self.post_json_bytes_with_headers(url, encoded, headers, rate_limit_key)
+            .await
+    }
+
+    /// `POST` with pre-serialized JSON bytes and extra headers.
+    pub(crate) async fn post_json_bytes_with_headers(
+        &self,
+        url: &str,
+        body: Bytes,
+        headers: &[(&str, &str)],
+        rate_limit_key: Option<RateLimitKey>,
+    ) -> Result<Value, Error> {
+        let bytes = self
+            .post_json_bytes_raw_with_headers(url, body, headers, rate_limit_key)
+            .await?;
+        serde_json::from_slice(&bytes).map_err(|e| Error::InvalidJson(e.to_string()))
+    }
+
+    /// `POST` with pre-serialized JSON bytes and extra headers, returning the raw response body.
+    pub(crate) async fn post_json_bytes_raw_with_headers(
+        &self,
+        url: &str,
+        body: Bytes,
+        headers: &[(&str, &str)],
+        rate_limit_key: Option<RateLimitKey>,
+    ) -> Result<Bytes, Error> {
         let mut attempt: u32 = 0;
         loop {
             self.acquire_rate_limit(rate_limit_key).await;
@@ -312,9 +362,11 @@ impl HttpClient {
             for (k, v) in headers {
                 req = req.header(*k, *v);
             }
-            req = req.json(body);
-            match Self::send_json_body(req).await {
-                Ok(v) => return Ok(v),
+            req = req
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(body.clone());
+            match Self::send_json_raw_body(req).await {
+                Ok(bytes) => return Ok(bytes),
                 Err(e) => {
                     if e.is_retryable_post() && attempt < self.config.retry.max_retries {
                         let delay = retry_delay_ms(&self.config.retry, attempt, &e);
@@ -347,6 +399,20 @@ impl HttpClient {
         headers: &[(&str, &str)],
         rate_limit_key: Option<RateLimitKey>,
     ) -> Result<impl Stream<Item = Result<Bytes, Error>> + Send + use<>, Error> {
+        let encoded =
+            Bytes::from(serde_json::to_vec(body).map_err(|e| Error::InvalidJson(e.to_string()))?);
+        self.post_json_bytes_stream_with_headers(url, encoded, headers, rate_limit_key)
+            .await
+    }
+
+    /// `POST` with pre-serialized JSON bytes and extra headers, returning a raw byte stream.
+    pub(crate) async fn post_json_bytes_stream_with_headers(
+        &self,
+        url: &str,
+        body: Bytes,
+        headers: &[(&str, &str)],
+        rate_limit_key: Option<RateLimitKey>,
+    ) -> Result<impl Stream<Item = Result<Bytes, Error>> + Send + use<>, Error> {
         let mut attempt: u32 = 0;
         loop {
             self.acquire_rate_limit(rate_limit_key).await;
@@ -355,7 +421,9 @@ impl HttpClient {
             for (k, v) in headers {
                 req = req.header(*k, *v);
             }
-            req = req.json(body);
+            req = req
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(body.clone());
             let resp = tokio::time::timeout(self.config.stream_first_byte_timeout, req.send())
                 .await
                 .map_err(|_| Error::StreamTimeout {
@@ -397,21 +465,28 @@ impl HttpClient {
     /// `POST` multipart form with extra text fields plus one file part.
     pub async fn post_multipart_with_fields(
         &self,
-        url: &str,
-        headers: &[(&str, &str)],
-        fields: &[(&str, &str)],
-        filename: &str,
-        file_bytes: Vec<u8>,
-        mime: &str,
-        rate_limit_key: Option<RateLimitKey>,
+        upload: MultipartUpload<'_>,
     ) -> Result<Value, Error> {
+        let MultipartUpload {
+            url,
+            headers,
+            fields,
+            filename,
+            file_bytes,
+            mime,
+            rate_limit_key,
+        } = upload;
+        let file_len = file_bytes.len() as u64;
         let mut attempt: u32 = 0;
         loop {
             self.acquire_rate_limit(rate_limit_key).await;
-            let part = reqwest::multipart::Part::bytes(file_bytes.clone())
-                .file_name(filename.to_string())
-                .mime_str(mime)
-                .map_err(|e| Error::InvalidJson(e.to_string()))?;
+            let part = reqwest::multipart::Part::stream_with_length(
+                reqwest::Body::from(file_bytes.clone()),
+                file_len,
+            )
+            .file_name(filename.to_string())
+            .mime_str(mime)
+            .map_err(|e| Error::InvalidJson(e.to_string()))?;
             let mut form = reqwest::multipart::Form::new();
             for (name, value) in fields {
                 form = form.text((*name).to_string(), (*value).to_string());
@@ -454,13 +529,18 @@ impl HttpClient {
         file_bytes: Vec<u8>,
         rate_limit_key: Option<RateLimitKey>,
     ) -> Result<Value, Error> {
+        let file_bytes = Bytes::from(file_bytes);
+        let file_len = file_bytes.len() as u64;
         let mut attempt: u32 = 0;
         loop {
             self.acquire_rate_limit(rate_limit_key).await;
-            let part = reqwest::multipart::Part::bytes(file_bytes.clone())
-                .file_name(filename.to_string())
-                .mime_str("application/octet-stream")
-                .map_err(|e| Error::InvalidJson(e.to_string()))?;
+            let part = reqwest::multipart::Part::stream_with_length(
+                reqwest::Body::from(file_bytes.clone()),
+                file_len,
+            )
+            .file_name(filename.to_string())
+            .mime_str("application/octet-stream")
+            .map_err(|e| Error::InvalidJson(e.to_string()))?;
             let form = reqwest::multipart::Form::new()
                 .text("purpose", purpose.to_string())
                 .part("file", part);
@@ -491,7 +571,7 @@ impl HttpClient {
         }
     }
 
-    async fn send_json_body(req: RequestBuilder) -> Result<Value, Error> {
+    async fn send_json_raw_body(req: RequestBuilder) -> Result<Bytes, Error> {
         let resp = req.send().await?;
         let status = resp.status();
         let retry_after = parse_retry_after(resp.headers());
@@ -499,6 +579,11 @@ impl HttpClient {
         if !status.is_success() {
             return Err(Error::unsuccessful(status, &bytes, retry_after));
         }
+        Ok(bytes)
+    }
+
+    async fn send_json_body(req: RequestBuilder) -> Result<Value, Error> {
+        let bytes = Self::send_json_raw_body(req).await?;
         serde_json::from_slice(&bytes).map_err(|e| Error::InvalidJson(e.to_string()))
     }
 }

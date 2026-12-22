@@ -851,7 +851,7 @@ async fn code_mode_nested_pretool_abort_cannot_be_caught_by_js() {
 
 #[tokio::test]
 async fn stream_complete_with_tools_code_mode_does_not_early_dispatch_router() {
-    use superglue::chat::stream_complete_with_tools;
+    use superglue::chat::{StreamCallbacks, stream_complete_with_tools};
 
     let server = MockServer::start().await;
     let n = Arc::new(AtomicU32::new(0));
@@ -948,8 +948,7 @@ async fn stream_complete_with_tools_code_mode_does_not_early_dispatch_router() {
         &GuardrailRegistry::new(),
         vec![ChatMessage::text("user", "Weather in Paris?")],
         &opts,
-        |delta| streamed.push_str(&delta),
-        |_| {},
+        StreamCallbacks::new(|delta: String| streamed.push_str(&delta), |_| {}),
     )
     .await
     .unwrap();
@@ -966,6 +965,8 @@ async fn stream_complete_with_tools_code_mode_does_not_early_dispatch_router() {
 
 #[tokio::test]
 async fn responses_unary_and_streaming_support_code_and_dynamic_modes() {
+    use superglue::chat::StreamCallbacks;
+
     let server = MockServer::start().await;
     let resp_n = Arc::new(AtomicU32::new(0));
     let resp_n2 = Arc::clone(&resp_n);
@@ -1102,8 +1103,7 @@ async fn responses_unary_and_streaming_support_code_and_dynamic_modes() {
         &GuardrailRegistry::new(),
         vec![ChatMessage::text("user", "Weather in Paris?")],
         &code_opts,
-        |d| streamed.push_str(&d),
-        |_| {},
+        StreamCallbacks::new(|d: String| streamed.push_str(&d), |_| {}),
     )
     .await
     .unwrap();

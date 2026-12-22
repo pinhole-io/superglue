@@ -47,6 +47,8 @@ pub struct Graph {
     index: HashMap<String, usize>,
     /// Nodes selected by a `when` or `otherwise` route.
     incoming: HashSet<String>,
+    /// Reverse adjacency list for routed edges: `sources[target_place]` lists source places.
+    sources: Vec<Vec<usize>>,
 }
 
 #[derive(Clone)]

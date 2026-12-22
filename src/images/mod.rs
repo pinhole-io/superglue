@@ -218,6 +218,35 @@ pub fn parts_text_for_summary(parts: &[ContentPart]) -> String {
     chunks.join("\n")
 }
 
+/// Byte length of [`parts_text_for_summary`] without allocating intermediate strings.
+#[must_use]
+pub fn parts_text_summary_len(parts: &[ContentPart]) -> usize {
+    let mut total = 0usize;
+    let mut count = 0usize;
+    for part in parts {
+        let len = match part {
+            ContentPart::Text { text } => {
+                if text.trim().is_empty() {
+                    continue;
+                }
+                text.len()
+            }
+            ContentPart::ImageRef { filename, .. } => filename
+                .as_ref()
+                .map_or("[image]".len(), |name| 1 + name.len()),
+            ContentPart::ImageUrl { .. } => "[image]".len(),
+            ContentPart::File { file } => match &file.filename {
+                Some(name) => 1 + name.len(),
+                None => continue,
+            },
+            ContentPart::InputAudio { .. } => "[audio]".len(),
+        };
+        total += len;
+        count += 1;
+    }
+    total + count.saturating_sub(1)
+}
+
 /// Scan the most recent contiguous `tool` messages for `vision.image_hash` and append a
 /// multimodal user message with resolved [`ContentPart::ImageUrl`] parts.
 ///

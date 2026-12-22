@@ -43,8 +43,10 @@ async fn post_retries_429() {
         .mount(&server)
         .await;
 
-    let mut cfg = ClientConfig::default();
-    cfg.retry = fast_retry(2);
+    let cfg = ClientConfig {
+        retry: fast_retry(2),
+        ..ClientConfig::default()
+    };
     let http = HttpClient::new(cfg).unwrap();
     let result = http
         .post_json_with_headers(&server.uri(), &json!({}), &[], None)
@@ -71,8 +73,10 @@ async fn post_retries_502() {
         .mount(&server)
         .await;
 
-    let mut cfg = ClientConfig::default();
-    cfg.retry = fast_retry(2);
+    let cfg = ClientConfig {
+        retry: fast_retry(2),
+        ..ClientConfig::default()
+    };
     let http = HttpClient::new(cfg).unwrap();
     assert!(
         http.post_json_with_headers(&server.uri(), &json!({}), &[], None)
@@ -100,8 +104,10 @@ async fn post_retries_503() {
         .mount(&server)
         .await;
 
-    let mut cfg = ClientConfig::default();
-    cfg.retry = fast_retry(3);
+    let cfg = ClientConfig {
+        retry: fast_retry(3),
+        ..ClientConfig::default()
+    };
     let http = HttpClient::new(cfg).unwrap();
     assert!(
         http.post_json_with_headers(&server.uri(), &json!({}), &[], None)
@@ -129,8 +135,10 @@ async fn post_retries_504() {
         .mount(&server)
         .await;
 
-    let mut cfg = ClientConfig::default();
-    cfg.retry = fast_retry(2);
+    let cfg = ClientConfig {
+        retry: fast_retry(2),
+        ..ClientConfig::default()
+    };
     let http = HttpClient::new(cfg).unwrap();
     assert!(
         http.post_json_with_headers(&server.uri(), &json!({}), &[], None)
@@ -158,8 +166,10 @@ async fn post_does_not_retry_400() {
         .mount(&server)
         .await;
 
-    let mut cfg = ClientConfig::default();
-    cfg.retry = fast_retry(3);
+    let cfg = ClientConfig {
+        retry: fast_retry(3),
+        ..ClientConfig::default()
+    };
     let http = HttpClient::new(cfg).unwrap();
     let err = http
         .post_json_with_headers(&server.uri(), &json!({}), &[], None)
@@ -184,8 +194,10 @@ async fn post_does_not_retry_401() {
         .mount(&server)
         .await;
 
-    let mut cfg = ClientConfig::default();
-    cfg.retry = fast_retry(3);
+    let cfg = ClientConfig {
+        retry: fast_retry(3),
+        ..ClientConfig::default()
+    };
     let http = HttpClient::new(cfg).unwrap();
     http.post_json_with_headers(&server.uri(), &json!({}), &[], None)
         .await
@@ -207,8 +219,10 @@ async fn post_does_not_retry_403() {
         .mount(&server)
         .await;
 
-    let mut cfg = ClientConfig::default();
-    cfg.retry = fast_retry(3);
+    let cfg = ClientConfig {
+        retry: fast_retry(3),
+        ..ClientConfig::default()
+    };
     let http = HttpClient::new(cfg).unwrap();
     http.post_json_with_headers(&server.uri(), &json!({}), &[], None)
         .await
@@ -232,8 +246,10 @@ async fn post_does_not_retry_500() {
         .mount(&server)
         .await;
 
-    let mut cfg = ClientConfig::default();
-    cfg.retry = fast_retry(3);
+    let cfg = ClientConfig {
+        retry: fast_retry(3),
+        ..ClientConfig::default()
+    };
     let http = HttpClient::new(cfg).unwrap();
     http.post_json_with_headers(&server.uri(), &json!({}), &[], None)
         .await
@@ -259,8 +275,10 @@ async fn post_exhausts_retries_on_persistent_429() {
         .mount(&server)
         .await;
 
-    let mut cfg = ClientConfig::default();
-    cfg.retry = fast_retry(3);
+    let cfg = ClientConfig {
+        retry: fast_retry(3),
+        ..ClientConfig::default()
+    };
     let http = HttpClient::new(cfg).unwrap();
     let err = http
         .post_json_with_headers(&server.uri(), &json!({}), &[], None)
@@ -289,8 +307,10 @@ async fn post_exhausts_retries_on_persistent_503() {
         .mount(&server)
         .await;
 
-    let mut cfg = ClientConfig::default();
-    cfg.retry = fast_retry(2);
+    let cfg = ClientConfig {
+        retry: fast_retry(2),
+        ..ClientConfig::default()
+    };
     let http = HttpClient::new(cfg).unwrap();
     http.post_json_with_headers(&server.uri(), &json!({}), &[], None)
         .await

@@ -18,6 +18,7 @@ rust-version = "1.100"
 
 [profile.release]
 lto = true
+codegen-units = 1
 strip = true
 
 [package]
@@ -37,7 +38,7 @@ prometheus = ["dep:metrics-exporter-prometheus"]
 otlp = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp", "dep:tracing-opentelemetry"]
 mcp = ["dep:rmcp", "dep:http", "dep:chrono"]
 # Enables the axum HTTP LLM gateway server in `src/gateway/`.
-gateway = ["dep:axum", "dep:tower", "dep:tower-http", "dep:rusqlite", "dep:chrono", "dep:subtle", "dep:tokio-stream", "dep:rust-embed", "dep:chacha20poly1305", "dep:aws-lc-rs", "dep:rustls", "dep:tokio-rustls", "dep:rustls-pki-types"]
+gateway = ["dep:axum", "dep:tower", "dep:tower-http", "dep:rusqlite", "dep:chrono", "dep:subtle", "dep:tokio-stream", "dep:rust-embed", "dep:chacha20poly1305", "dep:aws-lc-rs", "dep:rustls", "dep:tokio-rustls", "dep:rustls-pki-types", "dep:mimalloc"]
 # Enables optional LLM traffic capture (gzip spool + S3 upload) on the gateway.
 capture = ["gateway", "dep:aws-config", "dep:aws-sdk-s3", "dep:aws-smithy-async", "dep:flate2"]
 # Enables the programmatic JavaScript tool mode.
@@ -52,6 +53,7 @@ protoc-bin-vendored = "3"
 tonic-prost-build = "0.14"
 
 [dependencies]
+aho-corasick = "1"
 async-trait = "0.1"
 boa_engine = { version = "0.21", optional = true }
 prost = "0.14"
@@ -59,15 +61,20 @@ bytes = "1"
 clap = { version = "4", features = ["derive", "env"] }
 futures-util = "0.3"
 governor = "0.10"
+memchr = "2"
 reqwest = { version = "0.13", default-features = false, features = [
     "json",
     "rustls",
     "stream",
     "multipart",
     "query",
+    "http2",
+    "gzip",
+    "brotli",
+    "zstd",
 ] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 thiserror = "2"
 tokio = { version = "1", features = ["io-util", "io-std", "macros", "rt-multi-thread", "sync", "time", "net"] }
 tokio-util = "0.7"
@@ -76,6 +83,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"]
 tracing-opentelemetry = { version = "0.33", optional = true }
 metrics = "0.24"
 metrics-exporter-prometheus = { version = "0.18", optional = true }
+mimalloc = { version = "0.1", optional = true }
 secrecy = { version = "0.10", features = ["serde"] }
 zeroize = "1"
 tonic = { version = "0.14", features = ["tls-aws-lc"], optional = true }
@@ -165,5 +173,14 @@ required-features = ["code"]
 name = "context_optimization"
 harness = false
 required-features = ["code"]
+
+[[bench]]
+name = "hot_paths"
+harness = false
+
+[[bench]]
+name = "gateway_hot_paths"
+harness = false
+required-features = ["gateway"]
 
 [lints]

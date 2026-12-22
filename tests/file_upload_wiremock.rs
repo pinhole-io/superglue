@@ -23,7 +23,7 @@ async fn openai_upload_returns_file_id() {
     let http = HttpClient::new(ClientConfig::default()).unwrap();
     let mut creds = ProviderCredentials::new();
     creds.insert_key(superglue::providers::ProviderId::OpenAi, "sk-test");
-    creds.insert_base_url(superglue::providers::ProviderId::OpenAi, &server.uri());
+    creds.insert_base_url(superglue::providers::ProviderId::OpenAi, server.uri());
 
     let uploaded = upload_file(
         &http,
@@ -58,7 +58,7 @@ async fn anthropic_inline_document_in_request() {
 
     let mut creds = ProviderCredentials::new();
     creds.insert_key(superglue::providers::ProviderId::Anthropic, "sk-ant");
-    creds.insert_base_url(superglue::providers::ProviderId::Anthropic, &server.uri());
+    creds.insert_base_url(superglue::providers::ProviderId::Anthropic, server.uri());
 
     let http = HttpClient::new(ClientConfig::default()).unwrap();
     let opts = ChatOptions {

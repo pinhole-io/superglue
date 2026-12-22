@@ -22,7 +22,7 @@ use crate::gateway::GatewayState;
 use crate::gateway::auth::{Auth, resolve_user_id};
 use crate::gateway::budget::estimate_hold_usd;
 use crate::gateway::error::GatewayError;
-use crate::gateway::proxy::{preflight_async, record_usage_async};
+use crate::gateway::proxy::{preflight_async, record_usage_async, serialized_json_len};
 
 #[derive(Debug, Deserialize)]
 pub struct GatewayDecisionBody {
@@ -44,14 +44,8 @@ pub async fn evaluate(
     let qualified = format!("openai:{}", model_ref.model);
     let user_id = resolve_user_id(&auth, body.user.as_deref())?;
     let request_id = Uuid::new_v4().to_string();
-    let prompt_chars = serde_json::to_string(&body.input)
-        .map(|text| text.len())
-        .unwrap_or(0)
-        .saturating_add(
-            serde_json::to_string(&body.questions)
-                .map(|text| text.len())
-                .unwrap_or(0),
-        );
+    let prompt_chars =
+        serialized_json_len(&body.input).saturating_add(serialized_json_len(&body.questions));
     let estimate = estimate_hold_usd(&qualified, prompt_chars, None);
     let mut hold = preflight_async(
         &state.db,

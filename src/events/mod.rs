@@ -2,13 +2,12 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::proto;
 use async_trait::async_trait;
 use tokio::sync::RwLock;
-use tracing::warn;
-
-use crate::proto;
 
 /// Kind of process event emitted during completion / tool execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,6 +94,7 @@ pub trait StatusSubscriber: Send + Sync {
 
 struct StatusEmitterInner {
     subscribers: RwLock<Vec<Arc<dyn StatusSubscriber>>>,
+    has_subscribers: AtomicBool,
 }
 
 /// Fan-out dispatcher for [`ProcessEvent`] subscribers.
@@ -121,15 +121,20 @@ impl StatusEmitter {
         Self {
             inner: Arc::new(StatusEmitterInner {
                 subscribers: RwLock::new(Vec::new()),
+                has_subscribers: AtomicBool::new(false),
             }),
         }
     }
 
     pub async fn subscribe(&self, subscriber: Arc<dyn StatusSubscriber>) {
         self.inner.subscribers.write().await.push(subscriber);
+        self.inner.has_subscribers.store(true, Ordering::Release);
     }
 
     pub async fn emit(&self, event: ProcessEvent) {
+        if !self.inner.has_subscribers.load(Ordering::Acquire) {
+            return;
+        }
         let subs = self.inner.subscribers.read().await.clone();
         for sub in subs {
             sub.on_event(event.clone()).await;
@@ -186,11 +191,6 @@ pub async fn emit_safe(emitter: Option<&Arc<StatusEmitter>>, event: ProcessEvent
     if let Some(em) = emitter {
         em.emit(event).await;
     }
-}
-
-#[allow(dead_code)]
-fn log_subscriber_error(err: &str) {
-    warn!(error = %err, "status subscriber error");
 }
 
 #[cfg(test)]

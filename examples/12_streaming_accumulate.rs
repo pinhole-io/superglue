@@ -1,10 +1,16 @@
 //! Example 12: Streaming with post-processing on accumulated content.
 
-mod support;
+#[path = "support/api_key.rs"]
+mod api_key;
+#[path = "support/base_url.rs"]
+mod base_url_support;
+#[path = "support/model.rs"]
+mod model_support;
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use support::{model, require_api_key};
+use api_key::require_api_key;
+use model_support::model;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -13,7 +19,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = superglue::Client::builder()
         .api_key(require_api_key())
         .model(model())
-        .base_url(support::base_url())
+        .base_url(base_url_support::base_url())
         .system_prompt(
             "You are a concise assistant. Always include at least one number in your responses.",
         )

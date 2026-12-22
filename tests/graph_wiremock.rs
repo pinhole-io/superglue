@@ -42,10 +42,12 @@ async fn agent_graph_writes_the_second_node() {
         .mount(&server)
         .await;
 
-    let mut http_config = ClientConfig::default();
-    http_config.retry = RetryPolicy {
-        max_retries: 0,
-        ..RetryPolicy::default()
+    let http_config = ClientConfig {
+        retry: RetryPolicy {
+            max_retries: 0,
+            ..RetryPolicy::default()
+        },
+        ..ClientConfig::default()
     };
     let options = ChatOptions {
         api_key: secrecy::SecretString::from("sk-test".to_string()),

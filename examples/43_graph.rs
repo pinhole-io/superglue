@@ -3,14 +3,21 @@
 //! Set `OPENAI_API_KEY`. The graph writes a short draft, then polishes it.
 //! Set `TYPESAFE_API_KEY` to judge the draft before the polish step.
 
-mod support;
+#[path = "support/api_key.rs"]
+mod api_key;
+#[path = "support/base_url.rs"]
+mod base_url_support;
+#[path = "support/model.rs"]
+mod model_support;
 
+use api_key::require_api_key;
+use base_url_support::base_url;
+use model_support::model;
 use serde_json::json;
 use superglue::agents::AgentSpec;
 use superglue::graph::Graph;
 use superglue::judge::{JudgeBuilder, OnError};
 use superglue::providers::ProviderId;
-use support::{base_url, model, require_api_key};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {

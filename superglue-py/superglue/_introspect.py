@@ -22,9 +22,40 @@ import asyncio
 import concurrent.futures
 import inspect
 import re
+import threading
 import types
 import typing
 from typing import Any, Callable, Literal, get_args, get_origin, get_type_hints
+
+
+_PRIMITIVE_SCHEMA_TYPES = {
+    str: "string",
+    int: "integer",
+    float: "number",
+    bool: "boolean",
+    list: "array",
+    dict: "object",
+}
+
+_ARGS_HEADER_RE = re.compile(r"^\s*Args\s*:\s*$", re.IGNORECASE)
+_PARAM_LINE_RE = re.compile(r"^\s{4}(\w+)\s*(?:\([^)]*\))?\s*:\s*(.*)")
+_CONTINUATION_RE = re.compile(r"^\s{8,}(.*)")
+_SECTION_HEADER_RE = re.compile(r"^\s*\w[\w\s]*:\s*$")
+
+_COROUTINE_EXECUTOR_LOCK = threading.Lock()
+_COROUTINE_EXECUTOR: concurrent.futures.ThreadPoolExecutor | None = None
+
+
+def _coroutine_executor() -> concurrent.futures.ThreadPoolExecutor:
+    global _COROUTINE_EXECUTOR
+    if _COROUTINE_EXECUTOR is None:
+        with _COROUTINE_EXECUTOR_LOCK:
+            if _COROUTINE_EXECUTOR is None:
+                _COROUTINE_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=4,
+                    thread_name_prefix="superglue-async-tool",
+                )
+    return _COROUTINE_EXECUTOR
 
 
 # ---------------------------------------------------------------------------
@@ -73,16 +104,9 @@ def _annotation_to_schema(annotation: Any) -> dict:
         return _annotation_to_schema(args[0])
 
     # Bare types
-    _MAP = {
-        str: "string",
-        int: "integer",
-        float: "number",
-        bool: "boolean",
-        list: "array",
-        dict: "object",
-    }
-    if annotation in _MAP:
-        return {"type": _MAP[annotation]}
+    mapped = _PRIMITIVE_SCHEMA_TYPES.get(annotation)
+    if mapped is not None:
+        return {"type": mapped}
 
     return {}
 
@@ -104,27 +128,22 @@ def _parse_docstring(fn: Callable) -> tuple[str, dict[str, str]]:
     param_descs: dict[str, str] = {}
     current_param: str | None = None
 
-    args_header = re.compile(r"^\s*Args\s*:\s*$", re.IGNORECASE)
-    param_line = re.compile(r"^\s{4}(\w+)\s*(?:\([^)]*\))?\s*:\s*(.*)")
-    continuation = re.compile(r"^\s{8,}(.*)")
-    section_header = re.compile(r"^\s*\w[\w\s]*:\s*$")
-
     for line in lines:
-        if args_header.match(line):
+        if _ARGS_HEADER_RE.match(line):
             in_args = True
             continue
         if in_args:
-            if section_header.match(line) and not param_line.match(line):
+            if _SECTION_HEADER_RE.match(line) and not _PARAM_LINE_RE.match(line):
                 # Another section started
                 in_args = False
                 current_param = None
                 continue
-            m = param_line.match(line)
+            m = _PARAM_LINE_RE.match(line)
             if m:
                 current_param = m.group(1)
                 param_descs[current_param] = m.group(2).strip()
                 continue
-            m2 = continuation.match(line)
+            m2 = _CONTINUATION_RE.match(line)
             if m2 and current_param:
                 param_descs[current_param] = (
                     param_descs[current_param] + " " + m2.group(1).strip()
@@ -262,8 +281,7 @@ def _run_coroutine_blocking(*, factory: Callable[[], Any]) -> Any:
     def _in_thread() -> Any:
         return asyncio.run(factory())
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(_in_thread).result()
+    return _coroutine_executor().submit(_in_thread).result()
 
 
 def wrap_for_rust(fn: Callable) -> Callable:

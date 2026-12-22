@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::num::NonZeroU32;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use crate::http::{DirectRateLimiter, direct_per_second};
 
@@ -32,14 +32,14 @@ struct RegistryInner {
 /// Process-wide per-API-key QPS buckets.
 #[derive(Debug, Clone)]
 pub struct RateLimitRegistry {
-    inner: Arc<Mutex<RegistryInner>>,
+    inner: Arc<RwLock<RegistryInner>>,
 }
 
 impl RateLimitRegistry {
     #[must_use]
     pub fn new(default_qps: NonZeroU32) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(RegistryInner {
+            inner: Arc::new(RwLock::new(RegistryInner {
                 limiters: HashMap::new(),
                 default_qps,
                 default_qps_by_provider: HashMap::new(),
@@ -49,12 +49,12 @@ impl RateLimitRegistry {
     }
 
     pub fn set_default_qps_for_provider(&self, provider: ProviderId, qps: NonZeroU32) {
-        let mut inner = self.inner.lock().expect("rate limit registry lock");
+        let mut inner = self.inner.write().expect("rate limit registry lock");
         inner.default_qps_by_provider.insert(provider, qps);
     }
 
     pub fn set_qps_for_key_id(&self, key_id: ApiKeyId, qps: NonZeroU32) {
-        let mut inner = self.inner.lock().expect("rate limit registry lock");
+        let mut inner = self.inner.write().expect("rate limit registry lock");
         inner.qps_by_key_id.insert(key_id, qps);
     }
 
@@ -79,13 +79,19 @@ impl RateLimitRegistry {
     /// Resolve the QPS that [`acquire`] will use for `key`.
     #[must_use]
     pub fn qps_for(&self, key: RateLimitKey) -> NonZeroU32 {
-        let inner = self.inner.lock().expect("rate limit registry lock");
+        let inner = self.inner.read().expect("rate limit registry lock");
         resolve_qps(&inner, &key)
     }
 
     pub async fn acquire(&self, key: RateLimitKey) {
-        let limiter = {
-            let mut inner = self.inner.lock().expect("rate limit registry lock");
+        let cached = {
+            let inner = self.inner.read().expect("rate limit registry lock");
+            inner.limiters.get(&key).cloned()
+        };
+        let limiter = if let Some(lim) = cached {
+            lim
+        } else {
+            let mut inner = self.inner.write().expect("rate limit registry lock");
             if let Some(lim) = inner.limiters.get(&key) {
                 Arc::clone(lim)
             } else {
@@ -135,7 +141,7 @@ mod tests {
         };
         registry.acquire(k1).await;
         registry.acquire(k2).await;
-        let inner = registry.inner.lock().unwrap();
+        let inner = registry.inner.read().unwrap();
         assert_eq!(inner.limiters.len(), 2);
     }
 
@@ -149,7 +155,7 @@ mod tests {
         };
         registry.acquire(k).await;
         registry.acquire(k).await;
-        let inner = registry.inner.lock().unwrap();
+        let inner = registry.inner.read().unwrap();
         assert_eq!(inner.limiters.len(), 1);
     }
 

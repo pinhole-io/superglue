@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use superglue::agents::AgentSpec;
 use superglue::chat::ChatOptions;
@@ -16,10 +16,10 @@ use superglue::tools::ToolRegistry;
 use tokio::sync::watch;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-static HANDLES: OnceLock<Mutex<HashMap<u64, KHandle>>> = OnceLock::new();
+static HANDLES: OnceLock<RwLock<HashMap<u64, KHandle>>> = OnceLock::new();
 
-fn table() -> &'static Mutex<HashMap<u64, KHandle>> {
-    HANDLES.get_or_init(|| Mutex::new(HashMap::new()))
+fn table() -> &'static RwLock<HashMap<u64, KHandle>> {
+    HANDLES.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
 pub struct ClientState {
@@ -57,13 +57,13 @@ pub enum KHandle {
 
 pub fn alloc(h: KHandle) -> u64 {
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let mut t = table().lock().expect("handles");
+    let mut t = table().write().expect("handles");
     t.insert(id, h);
     id
 }
 
 pub fn get_client(id: u64) -> Result<Arc<ClientState>, String> {
-    let t = table().lock().expect("handles");
+    let t = table().read().expect("handles");
     match t.get(&id) {
         Some(KHandle::Client(s)) => Ok(Arc::clone(s)),
         _ => Err(format!("invalid client handle: {id}")),
@@ -71,7 +71,7 @@ pub fn get_client(id: u64) -> Result<Arc<ClientState>, String> {
 }
 
 pub fn get_convo(id: u64) -> Result<ConversationState, String> {
-    let t = table().lock().expect("handles");
+    let t = table().read().expect("handles");
     match t.get(&id) {
         Some(KHandle::Conversation(s)) => Ok(ConversationState {
             state: Arc::clone(&s.state),
@@ -82,7 +82,7 @@ pub fn get_convo(id: u64) -> Result<ConversationState, String> {
 }
 
 pub fn get_engine(id: u64) -> Result<Arc<EngineState>, String> {
-    let t = table().lock().expect("handles");
+    let t = table().read().expect("handles");
     match t.get(&id) {
         Some(KHandle::Engine(s)) => Ok(Arc::clone(s)),
         _ => Err(format!("invalid engine handle: {id}")),
@@ -90,7 +90,7 @@ pub fn get_engine(id: u64) -> Result<Arc<EngineState>, String> {
 }
 
 pub fn get_status_emitter(id: u64) -> Result<Arc<StatusEmitter>, String> {
-    let t = table().lock().expect("handles");
+    let t = table().read().expect("handles");
     match t.get(&id) {
         Some(KHandle::StatusEmitter(s)) => Ok(Arc::clone(s)),
         _ => Err(format!("invalid status emitter handle: {id}")),
@@ -98,7 +98,7 @@ pub fn get_status_emitter(id: u64) -> Result<Arc<StatusEmitter>, String> {
 }
 
 pub fn get_voice(id: u64) -> Result<VoiceSession, String> {
-    let t = table().lock().expect("handles");
+    let t = table().read().expect("handles");
     match t.get(&id) {
         Some(KHandle::Voice(s)) => Ok(s.clone()),
         _ => Err(format!("invalid voice session handle: {id}")),
@@ -108,6 +108,6 @@ pub fn get_voice(id: u64) -> Result<VoiceSession, String> {
 /// Remove a handle. Engine / client can also drop registered callback GlobalRefs
 /// by dropping the underlying `Arc<ClientState>` (tools hold refs until registry drops).
 pub fn remove(id: u64) -> bool {
-    let mut t = table().lock().expect("handles");
+    let mut t = table().write().expect("handles");
     t.remove(&id).is_some()
 }

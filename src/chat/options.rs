@@ -23,11 +23,14 @@ pub(crate) async fn refresh_available_tools(
     active_set: &mut ActiveToolSet,
     mode: ToolMode,
 ) -> bool {
-    let available_specs = registry.list_specs().await;
-    if available_specs == *known_specs {
+    let Some(available_specs) = registry
+        .specs_if_changed(known_specs, &mut active_set.registry_revision)
+        .await
+    else {
         return false;
-    }
+    };
 
+    let rev = active_set.registry_revision;
     let was_routed = active_set.routed;
     let keep_router = active_set.has_router();
     let prior_allowlist = if was_routed {
@@ -37,6 +40,7 @@ pub(crate) async fn refresh_available_tools(
     };
     *known_specs = available_specs.clone();
     *active_set = ActiveToolSet::new(available_specs, mode);
+    active_set.registry_revision = rev;
     if let Some(allowlist) = prior_allowlist {
         active_set.restore_routed_names(&allowlist, keep_router);
     }
@@ -235,13 +239,16 @@ pub(crate) fn log_prefix_guard(
     tool_specs: Option<&[crate::tools::ToolSpec]>,
     last_hash: &mut Option<u64>,
 ) {
+    let Some(logger) = &options.context_event_logger else {
+        return;
+    };
     let names: Vec<&str> = tool_specs
         .unwrap_or(&[])
         .iter()
         .map(|s| s.name.as_str())
         .collect();
     let hash = prompt_prefix_hash(options, &names);
-    if let (Some(logger), Some(prev)) = (&options.context_event_logger, *last_hash)
+    if let Some(prev) = *last_hash
         && prev != hash
     {
         logger.log(format!(
@@ -602,6 +609,28 @@ pub fn conversation_messages_for_client(
     injected_prefix: usize,
     injected_suffix: usize,
 ) -> Vec<ChatMessage> {
+    let (start, end) = conversation_slice_bounds(messages, injected_prefix, injected_suffix);
+    messages[start..end].to_vec()
+}
+
+pub(crate) fn into_conversation_messages_for_client(
+    mut messages: Vec<ChatMessage>,
+    injected_prefix: usize,
+    injected_suffix: usize,
+) -> Vec<ChatMessage> {
+    let (start, end) = conversation_slice_bounds(&messages, injected_prefix, injected_suffix);
+    messages.truncate(end);
+    if start > 0 {
+        messages.drain(..start);
+    }
+    messages
+}
+
+fn conversation_slice_bounds(
+    messages: &[ChatMessage],
+    injected_prefix: usize,
+    injected_suffix: usize,
+) -> (usize, usize) {
     let mut start = 0;
     while start < injected_prefix && start < messages.len() && messages[start].role == "system" {
         start += 1;
@@ -612,7 +641,7 @@ pub fn conversation_messages_for_client(
         end -= 1;
         stripped += 1;
     }
-    messages[start..end].to_vec()
+    (start, end)
 }
 
 pub(crate) fn terminal_assistant_for_history(

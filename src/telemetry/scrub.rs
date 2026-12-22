@@ -19,7 +19,8 @@
 
 use std::collections::hash_map::DefaultHasher;
 use std::fmt;
-use std::hash::{Hash, Hasher};
+use std::hash::Hasher;
+use std::str::FromStr;
 
 use tracing::field::{Field, Visit};
 use tracing_subscriber::field::RecordFields;
@@ -60,14 +61,28 @@ pub enum ScrubMode {
     Allow,
 }
 
-impl ScrubMode {
+/// Unknown scrub mode string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownScrubMode(pub String);
+
+impl fmt::Display for UnknownScrubMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "unknown scrub mode '{}'", self.0)
+    }
+}
+
+impl std::error::Error for UnknownScrubMode {}
+
+impl FromStr for ScrubMode {
+    type Err = UnknownScrubMode;
+
     /// Parse from a string (`"redact"`, `"hash"`, `"allow"`).
-    pub fn from_str(s: &str) -> Option<Self> {
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.to_ascii_lowercase().as_str() {
-            "redact" => Some(Self::Redact),
-            "hash" => Some(Self::Hash),
-            "allow" => Some(Self::Allow),
-            _ => None,
+            "redact" => Ok(Self::Redact),
+            "hash" => Ok(Self::Hash),
+            "allow" => Ok(Self::Allow),
+            _ => Err(UnknownScrubMode(s.to_string())),
         }
     }
 }
@@ -109,18 +124,29 @@ impl<'writer> FormatFields<'writer> for ScrubFields {
 // Internal visitor
 // ---------------------------------------------------------------------------
 
+struct HashWriter(DefaultHasher);
+
+impl fmt::Write for HashWriter {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.0.write(s.as_bytes());
+        Ok(())
+    }
+}
+
+fn hash_debug_value(value: &dyn fmt::Debug) -> u32 {
+    let mut writer = HashWriter(DefaultHasher::new());
+    let _ = fmt::write(&mut writer, format_args!("{value:?}"));
+    writer.0.finish() as u32
+}
+
+#[cfg(test)]
 fn scrub_value(name: &str, value: &dyn fmt::Debug, mode: ScrubMode) -> String {
     if !SENSITIVE_FIELDS.contains(&name) {
         return format!("{value:?}");
     }
     match mode {
         ScrubMode::Redact => "[REDACTED]".to_string(),
-        ScrubMode::Hash => {
-            let mut h = DefaultHasher::new();
-            format!("{value:?}").hash(&mut h);
-            // Truncate to lower 32 bits → 8 hex digits for a compact representation.
-            format!("[HASH:{:08x}]", h.finish() as u32)
-        }
+        ScrubMode::Hash => format!("[HASH:{:08x}]", hash_debug_value(value)),
         ScrubMode::Allow => format!("{value:?}"),
     }
 }
@@ -156,8 +182,17 @@ impl<'a, 'w> ScrubVisitor<'a, 'w> {
     fn write_field(&mut self, name: &str, value: &dyn fmt::Debug) {
         self.write_separator();
         if self.result.is_ok() {
-            let rendered = scrub_value(name, value, self.mode);
-            self.result = write!(self.writer, "{name}={rendered}");
+            if !SENSITIVE_FIELDS.contains(&name) {
+                self.result = write!(self.writer, "{name}={value:?}");
+                return;
+            }
+            self.result = match self.mode {
+                ScrubMode::Redact => write!(self.writer, "{name}=[REDACTED]"),
+                ScrubMode::Hash => {
+                    write!(self.writer, "{name}=[HASH:{:08x}]", hash_debug_value(value))
+                }
+                ScrubMode::Allow => write!(self.writer, "{name}={value:?}"),
+            };
         }
     }
 }
@@ -198,12 +233,7 @@ impl<'writer> FormatFields<'writer> for ScrubJsonFields {
         current: &'writer mut tracing_subscriber::fmt::FormattedFields<Self>,
         fields: &tracing::span::Record<'_>,
     ) -> fmt::Result {
-        let mut values: std::collections::BTreeMap<String, serde_json::Value> =
-            if current.is_empty() {
-                std::collections::BTreeMap::new()
-            } else {
-                serde_json::from_str(&current.fields).unwrap_or_default()
-            };
+        let mut values = std::collections::BTreeMap::<String, serde_json::Value>::new();
         {
             let mut visitor = ScrubJsonVisitor {
                 values: &mut values,
@@ -211,7 +241,45 @@ impl<'writer> FormatFields<'writer> for ScrubJsonFields {
             };
             fields.record(&mut visitor);
         }
-        current.fields = serde_json::to_string(&values).map_err(|_| fmt::Error)?;
+        if values.is_empty() {
+            return Ok(());
+        }
+        let additions = serde_json::to_string(&values).map_err(|_| fmt::Error)?;
+        if current.is_empty() {
+            current.fields = additions;
+            return Ok(());
+        }
+        if current.fields == "{}" {
+            current.fields = additions;
+            return Ok(());
+        }
+        if let Some(prefix) = current.fields.strip_suffix('}')
+            && let Some(body) = additions.strip_prefix('{')
+        {
+            let mut merged = String::with_capacity(prefix.len() + 1 + body.len());
+            merged.push_str(prefix);
+            merged.push(',');
+            merged.push_str(body);
+            current.fields = merged;
+            return Ok(());
+        }
+        let mut existing: std::collections::BTreeMap<String, serde_json::Value> =
+            serde_json::from_str(&current.fields).unwrap_or_default();
+        existing.extend(values);
+        current.fields = serde_json::to_string(&existing).map_err(|_| fmt::Error)?;
+        Ok(())
+    }
+}
+
+struct JsonHashWriter(DefaultHasher);
+
+impl std::io::Write for JsonHashWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.write(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
 }
@@ -223,9 +291,9 @@ fn scrub_json_value(name: &str, value: serde_json::Value, mode: ScrubMode) -> se
     match mode {
         ScrubMode::Redact => serde_json::Value::String("[REDACTED]".into()),
         ScrubMode::Hash => {
-            let mut h = DefaultHasher::new();
-            value.to_string().hash(&mut h);
-            serde_json::Value::String(format!("[HASH:{:08x}]", h.finish() as u32))
+            let mut hw = JsonHashWriter(DefaultHasher::new());
+            let _ = serde_json::to_writer(&mut hw, &value);
+            serde_json::Value::String(format!("[HASH:{:08x}]", hw.0.finish() as u32))
         }
         ScrubMode::Allow => value,
     }
@@ -239,13 +307,16 @@ struct ScrubJsonVisitor<'a> {
 impl Visit for ScrubJsonVisitor<'_> {
     fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
         let name = field.name();
-        let rendered = scrub_value(name, value, self.mode);
-        // Debug strings often include quotes; store as a plain JSON string without
-        // the Debug wrapping when the scrubber already returned a display string.
-        let json_value = if SENSITIVE_FIELDS.contains(&name) {
-            serde_json::Value::String(rendered)
-        } else {
+        let json_value = if !SENSITIVE_FIELDS.contains(&name) {
             serde_json::Value::String(format!("{value:?}"))
+        } else {
+            match self.mode {
+                ScrubMode::Redact => serde_json::Value::String("[REDACTED]".to_string()),
+                ScrubMode::Hash => {
+                    serde_json::Value::String(format!("[HASH:{:08x}]", hash_debug_value(value)))
+                }
+                ScrubMode::Allow => serde_json::Value::String(format!("{value:?}")),
+            }
         };
         self.values.insert(name.to_string(), json_value);
     }
@@ -300,6 +371,41 @@ impl Visit for ScrubJsonVisitor<'_> {
             field.name().to_string(),
             serde_json::Value::String(value.to_string()),
         );
+    }
+}
+
+impl<'a, 'w> Visit for ScrubVisitor<'a, 'w> {
+    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        self.write_field(field.name(), value);
+    }
+
+    fn record_str(&mut self, field: &Field, value: &str) {
+        // Route through write_field so ScrubMode applies uniformly.
+        self.write_field(field.name(), &value);
+    }
+
+    fn record_i64(&mut self, field: &Field, value: i64) {
+        self.write_field(field.name(), &value);
+    }
+
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        self.write_field(field.name(), &value);
+    }
+
+    fn record_bool(&mut self, field: &Field, value: bool) {
+        self.write_field(field.name(), &value);
+    }
+
+    fn record_f64(&mut self, field: &Field, value: f64) {
+        self.write_field(field.name(), &value);
+    }
+
+    fn record_error(&mut self, field: &Field, value: &(dyn std::error::Error + 'static)) {
+        self.write_separator();
+        if self.result.is_ok() {
+            // Errors are not scrubbed — they are operational signals without payload data.
+            self.result = write!(self.writer, "{}={value}", field.name());
+        }
     }
 }
 
@@ -394,11 +500,11 @@ mod tests {
 
     #[test]
     fn scrub_mode_from_str_parses_all_variants() {
-        assert_eq!(ScrubMode::from_str("redact"), Some(ScrubMode::Redact));
-        assert_eq!(ScrubMode::from_str("REDACT"), Some(ScrubMode::Redact));
-        assert_eq!(ScrubMode::from_str("hash"), Some(ScrubMode::Hash));
-        assert_eq!(ScrubMode::from_str("allow"), Some(ScrubMode::Allow));
-        assert_eq!(ScrubMode::from_str("unknown"), None);
+        assert_eq!("redact".parse(), Ok(ScrubMode::Redact));
+        assert_eq!("REDACT".parse(), Ok(ScrubMode::Redact));
+        assert_eq!("hash".parse(), Ok(ScrubMode::Hash));
+        assert_eq!("allow".parse(), Ok(ScrubMode::Allow));
+        assert!("unknown".parse::<ScrubMode>().is_err());
     }
 
     #[test]
@@ -445,40 +551,5 @@ mod tests {
         assert_eq!(json, "{}");
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert!(parsed.is_object());
-    }
-}
-
-impl<'a, 'w> Visit for ScrubVisitor<'a, 'w> {
-    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
-        self.write_field(field.name(), value);
-    }
-
-    fn record_str(&mut self, field: &Field, value: &str) {
-        // Route through write_field so ScrubMode applies uniformly.
-        self.write_field(field.name(), &value);
-    }
-
-    fn record_i64(&mut self, field: &Field, value: i64) {
-        self.write_field(field.name(), &value);
-    }
-
-    fn record_u64(&mut self, field: &Field, value: u64) {
-        self.write_field(field.name(), &value);
-    }
-
-    fn record_bool(&mut self, field: &Field, value: bool) {
-        self.write_field(field.name(), &value);
-    }
-
-    fn record_f64(&mut self, field: &Field, value: f64) {
-        self.write_field(field.name(), &value);
-    }
-
-    fn record_error(&mut self, field: &Field, value: &(dyn std::error::Error + 'static)) {
-        self.write_separator();
-        if self.result.is_ok() {
-            // Errors are not scrubbed — they are operational signals without payload data.
-            self.result = write!(self.writer, "{}={value}", field.name());
-        }
     }
 }

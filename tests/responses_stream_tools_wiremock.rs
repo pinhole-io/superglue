@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use async_trait::async_trait;
 use serde_json::json;
+use superglue::chat::{StreamCallbacks, StreamToolHandlers};
 use superglue::events::{CollectingSubscriber, ProcessEventKind, StatusEmitter, StatusSubscriber};
 use superglue::guardrails::GuardrailRegistry;
 use superglue::hooks::HookRegistry;
@@ -204,8 +205,7 @@ async fn responses_stream_tool_then_text() {
         &GuardrailRegistry::new(),
         vec![ChatMessage::text("user", "go")],
         &opts,
-        |d| deltas.push(d),
-        |r| reasoning.push(r),
+        StreamCallbacks::new(|d| deltas.push(d), |r| reasoning.push(r)),
     )
     .await
     .unwrap();
@@ -275,8 +275,7 @@ async fn responses_stream_tool_round_uses_call_id_from_completed_output() {
         &GuardrailRegistry::new(),
         vec![ChatMessage::text("user", "go")],
         &opts,
-        |_| {},
-        |_| {},
+        StreamCallbacks::new(|_| {}, |_| {}),
     )
     .await
     .unwrap();
@@ -334,8 +333,7 @@ async fn responses_stream_output_item_done_only_text() {
         &GuardrailRegistry::new(),
         vec![ChatMessage::text("user", "hi")],
         &opts,
-        |d| deltas.push(d),
-        |_r| {},
+        StreamCallbacks::new(|d| deltas.push(d), |_r| {}),
     )
     .await
     .unwrap();
@@ -374,8 +372,7 @@ async fn responses_stream_content_part_done_only_text() {
         &GuardrailRegistry::new(),
         vec![ChatMessage::text("user", "hi")],
         &opts,
-        |d| deltas.push(d),
-        |_r| {},
+        StreamCallbacks::new(|d| deltas.push(d), |_r| {}),
     )
     .await
     .unwrap();
@@ -441,8 +438,7 @@ async fn responses_stream_response_failed_returns_error() {
         &GuardrailRegistry::new(),
         vec![ChatMessage::text("user", "hi")],
         &opts,
-        |_d| {},
-        |_r| {},
+        StreamCallbacks::new(|_d| {}, |_r| {}),
     )
     .await
     .unwrap_err();
@@ -511,9 +507,10 @@ async fn responses_stream_boundary_injects_message_and_resets_chain() {
         &GuardrailRegistry::new(),
         vec![ChatMessage::text("user", "go")],
         &opts,
-        |_d| {},
-        |_r| {},
-        Some(boundary),
+        StreamToolHandlers {
+            callbacks: StreamCallbacks::new(|_d| {}, |_r| {}),
+            round_boundary: Some(boundary),
+        },
     )
     .await
     .unwrap();

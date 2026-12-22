@@ -11,15 +11,18 @@ mod options;
 mod provider;
 pub mod reasoning;
 mod stream;
-pub(crate) mod stream_tools;
+#[doc(hidden)]
+pub mod stream_tools;
 mod tool_loop;
 pub(crate) mod transition;
 
 pub(crate) use loop_guard::{SharedToolLoopGuard, new_tool_loop_guard};
 
+#[doc(hidden)]
+pub use context_ops::condense_tool_round as condense_chat_tool_round;
 pub(crate) use context_ops::{
-    condense_tool_round, estimate_context_chars, maybe_summarize_messages, resolve_tool_route,
-    user_context_for_route,
+    SummarizeMessagesCall, condense_tool_round, estimate_context_chars, maybe_summarize_messages,
+    resolve_tool_route, user_context_for_route,
 };
 
 pub use complete::*;
@@ -27,7 +30,11 @@ pub use conversation::Conversation;
 pub use error::*;
 pub use options::*;
 #[cfg(feature = "gateway")]
+pub(crate) use provider::{post_json_bytes_raw_cancellable, proxy_chat_post_bytes};
+#[cfg(feature = "gateway")]
 pub use provider::{proxy_chat_post, proxy_chat_stream};
+#[doc(hidden)]
+pub use stream::parse_fast_chat_delta;
 pub use stream::*;
 pub use tool_loop::*;
 pub use transition::{TransitionKind, TransitionLog, TransitionNote};
@@ -38,10 +45,13 @@ pub(crate) use error::{resolve_chat_provider, should_retry_stalled_stream_round}
 pub(crate) use options::has_system_prompt;
 pub(crate) use options::refresh_available_tools;
 pub(crate) use options::{
-    effective_system_prompt, injected_system_prefix_count, log_prefix_guard,
-    messages_with_volatile_suffix, notify_llm_payload, prepend_system_messages,
+    effective_system_prompt, injected_system_prefix_count, into_conversation_messages_for_client,
+    log_prefix_guard, messages_with_volatile_suffix, notify_llm_payload, prepend_system_messages,
 };
-pub(crate) use provider::{observation_hook_ctx, post_json_cancellable, provider_chat_post};
+pub(crate) use provider::ProviderChatCall;
+pub(crate) use provider::{
+    observation_hook_ctx, post_json_bytes_cancellable, provider_chat_post_normalized,
+};
 
 #[cfg(test)]
 mod truncate_tests {
@@ -140,8 +150,10 @@ mod truncate_tests {
             ..ClientConfig::default()
         })
         .expect("http");
-        let mut options = super::ChatOptions::default();
-        options.provider_credentials = Some(Arc::new(creds));
+        let options = super::ChatOptions {
+            provider_credentials: Some(Arc::new(creds)),
+            ..super::ChatOptions::default()
+        };
         assert!(!super::output_block_should_regen(&http, &options, "hello world", "policy").await);
     }
 
@@ -181,8 +193,10 @@ mod truncate_tests {
             ..ClientConfig::default()
         })
         .expect("http");
-        let mut options = super::ChatOptions::default();
-        options.provider_credentials = Some(Arc::new(creds));
+        let options = super::ChatOptions {
+            provider_credentials: Some(Arc::new(creds)),
+            ..super::ChatOptions::default()
+        };
         assert!(super::output_block_should_regen(&http, &options, "hello world", "policy").await);
     }
 
@@ -599,6 +613,8 @@ mod dispatch_freshness_tests {
         use crate::providers::ProviderCredentials;
         use crate::tools::ToolRegistry;
 
+        use super::StreamCallbacks;
+
         let server = MockServer::start().await;
         let sse = concat!(
             "data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello from gateway\"},\"finish_reason\":null}]}\n\n",
@@ -635,8 +651,7 @@ mod dispatch_freshness_tests {
             &guardrails,
             vec![ChatMessage::text("user", "hi")],
             &options,
-            |delta| chunks.push_str(&delta),
-            |_| {},
+            StreamCallbacks::new(|delta: String| chunks.push_str(&delta), |_| {}),
         )
         .await
         .expect("gateway anthropic stream");

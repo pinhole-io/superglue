@@ -197,16 +197,16 @@ pub async fn execute_code_with_invoker(
     let rt_handle = tokio::runtime::Handle::current();
 
     tokio::task::spawn_blocking(move || {
-        let result = run_js_blocking(
-            &source,
-            &allowed_names,
-            &limits_for_thread,
+        let result = run_js_blocking(JsBlockingCall {
+            source: &source,
+            allowed_names: &allowed_names,
+            limits: &limits_for_thread,
             req_tx,
-            stop_worker_for_thread,
-            cancel_notify_for_thread,
-            log_buffer_for_thread,
+            stop_worker: stop_worker_for_thread,
+            cancel_notify: cancel_notify_for_thread,
+            log_buffer: log_buffer_for_thread,
             rt_handle,
-        );
+        });
         let _ = done_tx.send(result);
     });
 
@@ -585,17 +585,28 @@ impl JobExecutor for CodeJobExecutor {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_js_blocking(
-    source: &str,
-    allowed_names: &[String],
-    limits: &CodeLimits,
+struct JsBlockingCall<'a> {
+    source: &'a str,
+    allowed_names: &'a [String],
+    limits: &'a CodeLimits,
     req_tx: mpsc::UnboundedSender<InvokeReq>,
     stop_worker: Arc<AtomicBool>,
     cancel_notify: Arc<Notify>,
     log_buffer: Arc<StdMutex<LogBuffer>>,
     rt_handle: tokio::runtime::Handle,
-) -> Result<Value, String> {
+}
+
+fn run_js_blocking(call: JsBlockingCall<'_>) -> Result<Value, String> {
+    let JsBlockingCall {
+        source,
+        allowed_names,
+        limits,
+        req_tx,
+        stop_worker,
+        cancel_notify,
+        log_buffer,
+        rt_handle,
+    } = call;
     let executor = Rc::new(CodeJobExecutor::new(
         Arc::clone(&stop_worker),
         Arc::clone(&cancel_notify),

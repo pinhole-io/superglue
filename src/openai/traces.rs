@@ -3,11 +3,10 @@
 //! OpenAI-compatible requests replay the native fields and omit `provider_blocks`.
 //! Anthropic replays its own content blocks. Responses replays raw `reasoning` items.
 
-use std::collections::BTreeMap;
-
+use serde::Serialize;
 use serde_json::{Map, Value, json};
 
-use super::{ChatMessage, DeltaMessage, text_from_reasoning_value};
+use super::{ChatMessage, DeltaMessage, MessageContent, ToolCall, text_from_reasoning_value};
 
 const OPENAI_REASONING: &str = "openai_reasoning";
 
@@ -44,6 +43,20 @@ impl ReasoningTrace {
         }
     }
 
+    /// Fold borrowed plain-text reasoning delta fields into the trace.
+    pub(crate) fn observe_text_fields(
+        &mut self,
+        reasoning_content: Option<&str>,
+        reasoning: Option<&str>,
+    ) {
+        if let Some(text) = reasoning_content {
+            append_piece(&mut self.reasoning_content, text);
+        }
+        if let Some(text) = reasoning {
+            append_piece(&mut self.reasoning, text);
+        }
+    }
+
     /// Take the reasoning fields from a completed chat message object.
     pub fn observe_message(&mut self, message: &Value) {
         if let Some(text) = message.get("reasoning_content").and_then(Value::as_str) {
@@ -64,6 +77,34 @@ impl ReasoningTrace {
         }
         if let Some(details) = message.get("reasoning_details").and_then(Value::as_array) {
             self.details = details.clone();
+        }
+    }
+
+    /// Take typed reasoning fields from a completed chat message without building a full DOM.
+    pub(crate) fn observe_message_fields(
+        &mut self,
+        reasoning_content: Option<String>,
+        reasoning: Option<Value>,
+        reasoning_details: Option<Vec<Value>>,
+    ) {
+        if let Some(text) = reasoning_content {
+            self.reasoning_content = text;
+        }
+        if let Some(value) = reasoning {
+            match value {
+                Value::String(text) => {
+                    self.reasoning = text;
+                    self.reasoning_object = None;
+                }
+                Value::Object(_) => {
+                    self.reasoning_object = Some(value);
+                    self.reasoning.clear();
+                }
+                _ => {}
+            }
+        }
+        if let Some(details) = reasoning_details {
+            self.details = details;
         }
     }
 
@@ -106,52 +147,88 @@ pub fn provider_blocks_from_chat_json(json: &Value) -> Option<Vec<Value>> {
     trace.to_provider_blocks()
 }
 
-/// Chat messages for an OpenAI-compatible request.
-///
-/// `provider_blocks` stays off the wire. Native reasoning fields are copied on.
-#[must_use]
-pub fn openai_wire_messages(messages: &[ChatMessage]) -> Vec<Value> {
-    messages.iter().map(openai_wire_message).collect()
+/// Borrowed OpenAI-compatible wire view of a [`ChatMessage`] without cloning.
+#[derive(Serialize)]
+pub(crate) struct OpenAiWireMessage<'a> {
+    role: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content: Option<&'a MessageContent>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_calls: Option<&'a Vec<ToolCall>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_call_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    refusal: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_content: Option<&'a Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning: Option<&'a Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_details: Option<&'a Value>,
 }
 
-fn openai_wire_message(message: &ChatMessage) -> Value {
-    let blocks = message.provider_blocks.clone();
-    let mut wire = message.clone();
-    wire.provider_blocks = None;
-    let mut value = serde_json::to_value(&wire).expect("ChatMessage serializes");
-    if let Some(blocks) = blocks.as_deref() {
-        lift_openai_reasoning(&mut value, blocks);
-    }
-    value
-}
-
-fn lift_openai_reasoning(value: &mut Value, blocks: &[Value]) {
-    let Some(obj) = value.as_object_mut() else {
-        return;
-    };
-    for block in blocks {
-        if block.get("type").and_then(Value::as_str) != Some(OPENAI_REASONING) {
-            continue;
-        }
-        copy_reasoning_field(obj, block, "reasoning_content");
-        copy_reasoning_field(obj, block, "reasoning");
-        copy_reasoning_field(obj, block, "reasoning_details");
-    }
-}
-
-fn copy_reasoning_field(obj: &mut Map<String, Value>, block: &Value, key: &str) {
-    let Some(field) = block.get(key) else {
-        return;
-    };
+fn non_empty_reasoning_field<'a>(block: &'a Value, key: &str) -> Option<&'a Value> {
+    let field = block.get(key)?;
     let empty = match field {
         Value::String(text) => text.is_empty(),
         Value::Array(items) => items.is_empty(),
         Value::Null => true,
         _ => false,
     };
-    if !empty {
-        obj.insert(key.to_string(), field.clone());
-    }
+    (!empty).then_some(field)
+}
+
+#[must_use]
+pub(crate) fn openai_wire_messages_ref(messages: &[ChatMessage]) -> Vec<OpenAiWireMessage<'_>> {
+    messages
+        .iter()
+        .map(|message| {
+            let mut reasoning_content = None;
+            let mut reasoning = None;
+            let mut reasoning_details = None;
+            if let Some(blocks) = message.provider_blocks.as_deref() {
+                for block in blocks {
+                    if block.get("type").and_then(Value::as_str) != Some(OPENAI_REASONING) {
+                        continue;
+                    }
+                    if let Some(v) = non_empty_reasoning_field(block, "reasoning_content") {
+                        reasoning_content = Some(v);
+                    }
+                    if let Some(v) = non_empty_reasoning_field(block, "reasoning") {
+                        reasoning = Some(v);
+                    }
+                    if let Some(v) = non_empty_reasoning_field(block, "reasoning_details") {
+                        reasoning_details = Some(v);
+                    }
+                }
+            }
+            OpenAiWireMessage {
+                role: &message.role,
+                content: message.content.as_ref(),
+                tool_calls: message.tool_calls.as_ref(),
+                tool_call_id: message.tool_call_id.as_deref(),
+                name: message.name.as_deref(),
+                refusal: message.refusal.as_deref(),
+                reasoning_content,
+                reasoning,
+                reasoning_details,
+            }
+        })
+        .collect()
+}
+
+/// Chat messages for an OpenAI-compatible request.
+///
+/// `provider_blocks` stays off the wire. Native reasoning fields are copied on.
+#[must_use]
+#[cfg(test)]
+pub fn openai_wire_messages(messages: &[ChatMessage]) -> Vec<Value> {
+    openai_wire_messages_ref(messages)
+        .iter()
+        .map(|wire| serde_json::to_value(wire).expect("OpenAiWireMessage serializes"))
+        .collect()
 }
 
 /// Anthropic content blocks. OpenAI and Responses traces are left out.
@@ -220,49 +297,41 @@ fn merge_detail_fields(existing: &mut Value, incoming: &Value) {
         *existing = incoming.clone();
         return;
     };
-    if !existing.is_object() {
+    let Some(existing_obj) = existing.as_object_mut() else {
         *existing = incoming.clone();
         return;
-    }
-    let mut text_updates = BTreeMap::new();
+    };
     for (key, value) in incoming_obj {
         if (key == "text" || key == "summary")
             && let Some(piece) = value.as_str()
         {
-            text_updates.insert(key.clone(), piece.to_string());
+            merge_text_field_map(existing_obj, key, piece);
             continue;
         }
-        if !value.is_null()
-            && let Some(obj) = existing.as_object_mut()
-        {
-            obj.insert(key.clone(), value.clone());
+        if !value.is_null() {
+            if let Some(slot) = existing_obj.get_mut(key) {
+                *slot = value.clone();
+            } else {
+                existing_obj.insert(key.clone(), value.clone());
+            }
         }
-    }
-    for (key, piece) in text_updates {
-        merge_text_field(existing, &key, &piece);
     }
 }
 
-fn merge_text_field(existing: &mut Value, key: &str, incoming: &str) {
+fn merge_text_field_map(obj: &mut Map<String, Value>, key: &str, incoming: &str) {
     if incoming.is_empty() {
         return;
     }
-    let Some(obj) = existing.as_object_mut() else {
+    if let Some(Value::String(prev)) = obj.get_mut(key) {
+        if incoming.starts_with(prev.as_str()) {
+            prev.clear();
+            prev.push_str(incoming);
+        } else {
+            prev.push_str(incoming);
+        }
         return;
-    };
-    match obj.get(key).and_then(Value::as_str) {
-        Some(prev) if incoming.starts_with(prev) => {
-            obj.insert(key.to_string(), Value::String(incoming.to_string()));
-        }
-        Some(prev) => {
-            let mut joined = prev.to_string();
-            joined.push_str(incoming);
-            obj.insert(key.to_string(), Value::String(joined));
-        }
-        None => {
-            obj.insert(key.to_string(), Value::String(incoming.to_string()));
-        }
     }
+    obj.insert(key.to_string(), Value::String(incoming.to_string()));
 }
 
 #[cfg(test)]

@@ -25,10 +25,13 @@ pub(crate) fn lookup<'a>(value: &'a Value, path: &str) -> Result<&'a Value, Grap
 }
 
 /// Insert a string as text. Insert every other JSON value as compact JSON.
-pub(crate) fn render_value(value: &Value) -> String {
+fn write_value(out: &mut String, value: &Value) {
     match value {
-        Value::String(text) => text.clone(),
-        other => other.to_string(),
+        Value::String(text) => out.push_str(text),
+        other => {
+            use std::fmt::Write;
+            let _ = write!(out, "{other}");
+        }
     }
 }
 
@@ -36,33 +39,44 @@ pub(crate) fn render_value(value: &Value) -> String {
 ///
 /// `{{` and `}}` are literal braces. A missing path fails the fill.
 pub(crate) fn render_template(template: &str, state: &Value) -> Result<String, GraphError> {
-    let chars: Vec<char> = template.chars().collect();
-    let mut out = String::new();
-    let mut index = 0;
-    while index < chars.len() {
-        if chars[index] == '{' && chars.get(index + 1) == Some(&'{') {
-            out.push('{');
-            index += 2;
-            continue;
+    let bytes = template.as_bytes();
+    let Some(first) = memchr::memchr2(b'{', b'}', bytes) else {
+        return Ok(template.to_string());
+    };
+    let mut out = String::with_capacity(template.len());
+    out.push_str(&template[..first]);
+    let mut index = first;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'{' if bytes.get(index + 1) == Some(&b'{') => {
+                out.push('{');
+                index += 2;
+            }
+            b'}' if bytes.get(index + 1) == Some(&b'}') => {
+                out.push('}');
+                index += 2;
+            }
+            b'{' => {
+                let rest = &bytes[index + 1..];
+                let Some(end) = memchr::memchr(b'}', rest) else {
+                    return Err(GraphError::BadTemplate);
+                };
+                let path = &template[index + 1..index + 1 + end];
+                let value = lookup(state, path.trim())?;
+                write_value(&mut out, value);
+                index += end + 2;
+            }
+            b'}' => {
+                out.push('}');
+                index += 1;
+            }
+            _ => {
+                let next = memchr::memchr2(b'{', b'}', &bytes[index..])
+                    .map_or(bytes.len(), |offset| index + offset);
+                out.push_str(&template[index..next]);
+                index = next;
+            }
         }
-        if chars[index] == '}' && chars.get(index + 1) == Some(&'}') {
-            out.push('}');
-            index += 2;
-            continue;
-        }
-        if chars[index] == '{' {
-            let rest = &chars[index + 1..];
-            let Some(end) = rest.iter().position(|ch| *ch == '}') else {
-                return Err(GraphError::BadTemplate);
-            };
-            let path: String = rest[..end].iter().collect();
-            let value = lookup(state, path.trim())?;
-            out.push_str(&render_value(value));
-            index += end + 2;
-            continue;
-        }
-        out.push(chars[index]);
-        index += 1;
     }
     Ok(out)
 }

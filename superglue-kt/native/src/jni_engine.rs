@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use jni::JNIEnv;
-use jni::objects::{JClass, JObject, JString, JValue};
+use jni::objects::{JClass, JObject, JString};
 use jni::sys::{jboolean, jlong, jstring};
 use serde_json::Value;
 use superglue::agents::AgentEngine as SgAgentEngine;
@@ -22,7 +22,7 @@ use crate::handle::get_engine;
 use crate::handle::remove;
 use crate::jni_base::{
     completion_outcome_json, effective_http, ensure_jvm, jstr_from_str, jthrow, opt_i64, runtime,
-    stream_outcome_json,
+    spawn_token_stream, stream_outcome_json,
 };
 
 use super::jni_client::jstring_to_rust;
@@ -128,9 +128,9 @@ pub unsafe extern "system" fn Java_com_superglue_kt_SuperglueNativeJni_agentEngi
         }
     };
     let stage_s = jstring_to_rust(&mut env, &stage).unwrap_or_default();
-    let hook_st = match HookStage::from_str(&stage_s) {
-        Some(s) => s,
-        None => {
+    let hook_st = match stage_s.parse::<HookStage>() {
+        Ok(s) => s,
+        Err(_) => {
             jthrow(&mut env, "invalid hook stage");
             return;
         }
@@ -142,9 +142,9 @@ pub unsafe extern "system" fn Java_com_superglue_kt_SuperglueNativeJni_agentEngi
         name_s
     };
     let es = jstring_to_rust(&mut env, &error_strategy).unwrap_or_default();
-    let strategy = match HookErrorStrategy::from_str(if es.is_empty() { "skip" } else { &es }) {
-        Some(s) => s,
-        None => {
+    let strategy = match (if es.is_empty() { "skip" } else { &es }).parse::<HookErrorStrategy>() {
+        Ok(s) => s,
+        Err(_) => {
             jthrow(&mut env, "invalid error_strategy");
             return;
         }
@@ -326,23 +326,10 @@ pub unsafe extern "system" fn Java_com_superglue_kt_SuperglueNativeJni_agentEngi
     let hooks = Arc::clone(&eng.hooks);
     let gds = Arc::clone(&eng.guardrails);
     let spec = eng.spec.clone();
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let jvm2 = jvm.clone();
     let g2 = g_cb.clone();
-    let consumer = std::thread::spawn(move || {
-        if let Ok(mut env) = jvm2.attach_current_thread() {
-            while let Some(delta) = rx.blocking_recv() {
-                if let Ok(jdelta) = env.new_string(&delta) {
-                    let _ = env.call_method(
-                        &g2,
-                        "onToken",
-                        "(Ljava/lang/String;)V",
-                        &[JValue::Object(&jdelta)],
-                    );
-                }
-            }
-        }
-    });
+    let consumer = spawn_token_stream(jvm2, g2, rx);
     let on_delta = move |delta: String| {
         let _ = tx.send(delta);
     };
@@ -350,7 +337,7 @@ pub unsafe extern "system" fn Java_com_superglue_kt_SuperglueNativeJni_agentEngi
         .with_hooks(hooks)
         .with_guardrails(gds);
     let stream_result = runtime().block_on(engine.stream(&http, user_message, &opts, on_delta));
-    let _ = consumer.join();
+    consumer.join();
     let outcome = match stream_result {
         Ok(o) => o,
         Err(e) => {

@@ -2,12 +2,13 @@
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use async_trait::async_trait;
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::Value;
 
 use super::{AuditError, AuditStore, record_from_transitions, record_to_transitions};
 use crate::proto;
@@ -60,6 +61,28 @@ impl JsonlRunStore {
             }
         }
     }
+    fn assign_seqs(&self, transitions: &mut [proto::WorkflowTransition]) {
+        let mut guard = self
+            .seqs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for transition in transitions {
+            let kind = proto::WorkflowTransitionKind::try_from(transition.kind)
+                .unwrap_or(proto::WorkflowTransitionKind::RunStarted);
+            transition.seq = match kind {
+                proto::WorkflowTransitionKind::RunFinished
+                | proto::WorkflowTransitionKind::RunFailed => {
+                    guard.remove(&transition.request_id).unwrap_or(0)
+                }
+                _ => {
+                    let seq = guard.entry(transition.request_id.clone()).or_insert(0);
+                    let current = *seq;
+                    *seq = current.saturating_add(1);
+                    current
+                }
+            };
+        }
+    }
 }
 
 #[async_trait]
@@ -69,8 +92,26 @@ impl AuditStore for JsonlRunStore {
         let kind = proto::WorkflowTransitionKind::try_from(transition.kind)
             .unwrap_or(proto::WorkflowTransitionKind::RunStarted);
         transition.seq = self.next_seq(&transition.request_id, kind);
-        let line = transition_to_json(&transition);
-        blocking(move || append_lines(&path, std::slice::from_ref(&line))).await
+        blocking(move || append_transitions(&path, std::slice::from_ref(&transition))).await
+    }
+
+    async fn append_batch(
+        &self,
+        mut transitions: Vec<proto::WorkflowTransition>,
+    ) -> Result<(), AuditError> {
+        let Some(first) = transitions.first() else {
+            return Ok(());
+        };
+        let request_id = first.request_id.clone();
+        let path = path_for(&self.dir, &request_id)?;
+        if transitions.iter().any(|t| t.request_id != request_id) {
+            for transition in transitions {
+                self.append(transition).await?;
+            }
+            return Ok(());
+        }
+        self.assign_seqs(&mut transitions);
+        blocking(move || append_transitions(&path, &transitions)).await
     }
 
     /// Write the record as steps when no step file exists yet.
@@ -78,15 +119,12 @@ impl AuditStore for JsonlRunStore {
     /// A run recorded through a transition log already has its file.
     async fn insert(&self, record: proto::RunRecord) -> Result<(), AuditError> {
         let path = path_for(&self.dir, &record.request_id)?;
-        let lines: Vec<String> = record_to_transitions(&record)
-            .iter()
-            .map(transition_to_json)
-            .collect();
+        let transitions = record_to_transitions(&record);
         blocking(move || {
             if path.exists() {
                 return Ok(());
             }
-            append_lines(&path, &lines)
+            append_transitions(&path, &transitions)
         })
         .await
     }
@@ -154,27 +192,41 @@ fn read_transitions(path: &Path) -> Result<Vec<proto::WorkflowTransition>, Audit
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error.into()),
     };
-    let mut lines = Vec::new();
-    for line in BufReader::new(file).lines() {
-        let line = line?;
-        if !line.trim().is_empty() {
-            lines.push(line);
+    let mut reader = BufReader::new(file);
+    let mut transitions = Vec::new();
+    let mut prev: Option<String> = None;
+    let mut buf = String::new();
+    loop {
+        buf.clear();
+        let read = reader.read_line(&mut buf)?;
+        if read == 0 {
+            break;
+        }
+        if buf.trim().is_empty() {
+            continue;
+        }
+        if let Some(line) = prev.replace(std::mem::take(&mut buf)) {
+            transitions.push(transition_from_json(&line)?);
         }
     }
-    let mut transitions = Vec::with_capacity(lines.len());
-    for (index, line) in lines.iter().enumerate() {
-        match transition_from_json(line) {
+    if let Some(last) = prev {
+        match transition_from_json(&last) {
             Ok(transition) => transitions.push(transition),
-            Err(error) if index + 1 == lines.len() => {
+            Err(error) => {
                 tracing::warn!("skipping truncated audit line: {error}");
             }
-            Err(error) => return Err(error),
         }
     }
     Ok(transitions)
 }
 
-fn append_lines(path: &Path, lines: &[String]) -> Result<(), AuditError> {
+fn append_transitions(
+    path: &Path,
+    transitions: &[proto::WorkflowTransition],
+) -> Result<(), AuditError> {
+    if transitions.is_empty() {
+        return Ok(());
+    }
     let mut options = OpenOptions::new();
     options.create(true).append(true);
     #[cfg(unix)]
@@ -182,10 +234,15 @@ fn append_lines(path: &Path, lines: &[String]) -> Result<(), AuditError> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(path)?;
-    for line in lines {
-        writeln!(file, "{line}")?;
+    let file = options.open(path)?;
+    let mut writer = BufWriter::new(file);
+    for transition in transitions {
+        serde_json::to_writer(&mut writer, &TransitionSer::from_proto(transition))?;
+        writer.write_all(b"\n")?;
     }
+    let file = writer
+        .into_inner()
+        .map_err(|err| AuditError::Io(err.into_error()))?;
     file.sync_all()?;
     Ok(())
 }
@@ -202,19 +259,92 @@ fn validate_request_id(request_id: &str) -> Result<(), AuditError> {
     }
 }
 
-fn transition_to_json(transition: &proto::WorkflowTransition) -> String {
-    json!({
-        "request_id": transition.request_id,
-        "seq": transition.seq,
-        "kind": kind_name(transition.kind),
-        "timestamp_ms": transition.timestamp_ms,
-        "message": transition.message.as_ref().map(message_to_json),
-        "outcome": transition.outcome.as_ref().map(outcome_to_json),
-        "error_type": transition.error_type,
-        "previous_response_id": transition.previous_response_id,
-        "options_json": transition.options_json,
-    })
-    .to_string()
+#[derive(Serialize)]
+struct TransitionSer<'a> {
+    request_id: &'a str,
+    seq: u32,
+    kind: &'static str,
+    timestamp_ms: i64,
+    message: Option<MessageSer<'a>>,
+    outcome: Option<OutcomeSer<'a>>,
+    error_type: &'a Option<String>,
+    previous_response_id: &'a Option<String>,
+    options_json: &'a Option<String>,
+}
+
+impl<'a> TransitionSer<'a> {
+    fn from_proto(transition: &'a proto::WorkflowTransition) -> Self {
+        Self {
+            request_id: &transition.request_id,
+            seq: transition.seq,
+            kind: kind_name(transition.kind),
+            timestamp_ms: transition.timestamp_ms,
+            message: transition.message.as_ref().map(MessageSer::from_proto),
+            outcome: transition.outcome.as_ref().map(OutcomeSer::from_proto),
+            error_type: &transition.error_type,
+            previous_response_id: &transition.previous_response_id,
+            options_json: &transition.options_json,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct ToolCallSer<'a> {
+    id: &'a str,
+    kind: &'a str,
+    name: Option<&'a str>,
+    arguments: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct MessageSer<'a> {
+    role: &'a str,
+    content: &'a Option<String>,
+    tool_calls: Vec<ToolCallSer<'a>>,
+    tool_call_id: &'a Option<String>,
+    name: &'a Option<String>,
+    refusal: &'a Option<String>,
+    provider_blocks_json: &'a Option<String>,
+}
+
+impl<'a> MessageSer<'a> {
+    fn from_proto(message: &'a proto::ChatMessage) -> Self {
+        Self {
+            role: &message.role,
+            content: &message.content,
+            tool_calls: message
+                .tool_calls
+                .iter()
+                .map(|call| ToolCallSer {
+                    id: &call.id,
+                    kind: &call.kind,
+                    name: call.function.as_ref().map(|f| f.name.as_str()),
+                    arguments: call.function.as_ref().map(|f| f.arguments.as_str()),
+                })
+                .collect(),
+            tool_call_id: &message.tool_call_id,
+            name: &message.name,
+            refusal: &message.refusal,
+            provider_blocks_json: &message.provider_blocks_json,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct OutcomeSer<'a> {
+    content: &'a Option<String>,
+    rounds: u32,
+    finish_reason: &'a Option<String>,
+}
+
+impl<'a> OutcomeSer<'a> {
+    fn from_proto(outcome: &'a proto::CompletionOutcome) -> Self {
+        Self {
+            content: &outcome.content,
+            rounds: outcome.rounds,
+            finish_reason: &outcome.finish_reason,
+        }
+    }
 }
 
 fn transition_from_json(line: &str) -> Result<proto::WorkflowTransition, AuditError> {
@@ -269,25 +399,6 @@ fn kind_from_name(name: &str) -> i32 {
     kind as i32
 }
 
-fn message_to_json(message: &proto::ChatMessage) -> Value {
-    json!({
-        "role": message.role,
-        "content": message.content,
-        "tool_calls": message.tool_calls.iter().map(|call| {
-            json!({
-                "id": call.id,
-                "kind": call.kind,
-                "name": call.function.as_ref().map(|function| function.name.clone()),
-                "arguments": call.function.as_ref().map(|function| function.arguments.clone()),
-            })
-        }).collect::<Vec<_>>(),
-        "tool_call_id": message.tool_call_id,
-        "name": message.name,
-        "refusal": message.refusal,
-        "provider_blocks_json": message.provider_blocks_json,
-    })
-}
-
 fn message_from_json(value: &Value) -> Option<proto::ChatMessage> {
     if value.is_null() {
         return None;
@@ -318,14 +429,6 @@ fn message_from_json(value: &Value) -> Option<proto::ChatMessage> {
         name: optional_string(value, "name"),
         refusal: optional_string(value, "refusal"),
         provider_blocks_json: optional_string(value, "provider_blocks_json"),
-    })
-}
-
-fn outcome_to_json(outcome: &proto::CompletionOutcome) -> Value {
-    json!({
-        "content": outcome.content,
-        "rounds": outcome.rounds,
-        "finish_reason": outcome.finish_reason,
     })
 }
 

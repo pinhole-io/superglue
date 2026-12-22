@@ -5,6 +5,9 @@
 //! the ciphertext with `SGK2`. Legacy v1 blobs (raw SHA-256, no AAD) remain
 //! readable for existing databases. Callers must not log plaintext or keys.
 
+use std::collections::HashMap;
+use std::sync::{OnceLock, RwLock};
+
 use aws_lc_rs::hkdf::{HKDF_SHA256, KeyType, Salt};
 use chacha20poly1305::aead::{Aead, AeadCore, KeyInit, OsRng, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
@@ -144,7 +147,18 @@ pub fn key_suffix(secret: &str) -> String {
     }
 }
 
+static V2_KEY_CACHE: OnceLock<RwLock<HashMap<[u8; 32], [u8; 32]>>> = OnceLock::new();
+const MAX_V2_KEY_CACHE: usize = 64;
+
 fn derive_v2_key(master_key: &str) -> GatewayResult<[u8; 32]> {
+    let master_hash: [u8; 32] = Sha256::digest(master_key.as_bytes()).into();
+    let cache = V2_KEY_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Ok(guard) = cache.read()
+        && let Some(cached) = guard.get(&master_hash)
+    {
+        return Ok(*cached);
+    }
+
     let salt = Salt::new(HKDF_SHA256, V2_HKDF_SALT);
     let prk = salt.extract(master_key.as_bytes());
     let okm = prk
@@ -153,6 +167,13 @@ fn derive_v2_key(master_key: &str) -> GatewayResult<[u8; 32]> {
     let mut key = [0u8; 32];
     okm.fill(&mut key)
         .map_err(|_| GatewayError::Internal("failed to expand proxy encryption key".into()))?;
+
+    if let Ok(mut guard) = cache.write() {
+        if guard.len() >= MAX_V2_KEY_CACHE {
+            guard.clear();
+        }
+        guard.insert(master_hash, key);
+    }
     Ok(key)
 }
 

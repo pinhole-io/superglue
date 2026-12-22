@@ -49,8 +49,8 @@ use std::time::Duration;
 use superglue::agents::{AgentEngine, AgentSpec};
 use superglue::batch::{BatchConfig, BatchRequest, ErrorStrategy, batch_complete};
 use superglue::chat::{
-    ChatOptions, CompletionOutcome, StreamOutcome, complete_with_tools, stream_complete,
-    stream_complete_with_tools,
+    ChatOptions, CompletionOutcome, StreamCallbacks, StreamOutcome, complete_with_tools,
+    stream_complete, stream_complete_with_tools,
 };
 use superglue::client::{
     BindingBootstrapConfig, ClientBuildError, bootstrap_from_parts, provider_id_from_str,
@@ -60,9 +60,8 @@ use superglue::fallback::ModelFallbackChain;
 use superglue::files::{self, FilePurpose};
 use superglue::graph::{Graph, GraphSpec};
 use superglue::guardrails::{
-    BlocklistAction, BlocklistGuardrail, GuardrailConfig, GuardrailError, GuardrailHandler,
-    GuardrailOutcome, GuardrailRegistry, GuardrailStage, LengthStrategy, MaxLengthGuardrail,
-    PiiRedactGuardrail,
+    BlocklistAction, BlocklistGuardrail, GuardrailConfig, GuardrailHandler, GuardrailOutcome,
+    GuardrailRegistry, GuardrailStage, LengthStrategy, MaxLengthGuardrail, PiiRedactGuardrail,
 };
 use superglue::hooks::{
     HookConfig, HookContext, HookError, HookErrorStrategy, HookHandler, HookRegistry, HookStage,
@@ -113,7 +112,7 @@ impl Tool for PythonDictTool {
                 let result = cb
                     .call1(py, (args_py,))
                     .map_err(|e| ToolInvokeError::handler(format!("python call: {e}"), None))?;
-                json_bridge::py_to_json(py, result.bind(py).clone())
+                json_bridge::py_to_json(result.bind(py).clone())
                     .map_err(|e| ToolInvokeError::handler(format!("result to json: {e}"), None))
             })
         })
@@ -153,12 +152,12 @@ struct PythonGuardrail {
 #[async_trait]
 impl GuardrailHandler for PythonGuardrail {
     async fn check(&self, stage: GuardrailStage, content: &str) -> GuardrailOutcome {
-        let applies = match (&self.stage_filter, &stage) {
-            (PyGuardrailStageFilter::Both, _) => true,
-            (PyGuardrailStageFilter::Input, GuardrailStage::Input) => true,
-            (PyGuardrailStageFilter::Output, GuardrailStage::Output) => true,
-            _ => false,
-        };
+        let applies = matches!(
+            (&self.stage_filter, &stage),
+            (PyGuardrailStageFilter::Both, _)
+                | (PyGuardrailStageFilter::Input, GuardrailStage::Input)
+                | (PyGuardrailStageFilter::Output, GuardrailStage::Output)
+        );
         if !applies {
             return GuardrailOutcome::Allow(content.to_string());
         }
@@ -220,16 +219,14 @@ impl HookHandler for PythonHook {
 
         tokio::task::spawn_blocking(move || {
             Python::attach(|py| {
-                let json_mod = py
-                    .import("json")
-                    .map_err(|e| HookError::new(&name, format!("import json: {e}")))?;
-
-                // Build metadata dict
-                let meta_str = serde_json::to_string(&ctx.metadata)
-                    .map_err(|e| HookError::new(&name, e.to_string()))?;
-                let meta_dict = json_mod
-                    .call_method1("loads", (meta_str.as_str(),))
-                    .map_err(|e| HookError::new(&name, format!("json.loads metadata: {e}")))?;
+                let meta_dict = pyo3::types::PyDict::new(py);
+                for (k, v) in &ctx.metadata {
+                    let py_v = json_bridge::json_to_py(py, v)
+                        .map_err(|e| HookError::new(&name, format!("metadata to python: {e}")))?;
+                    meta_dict
+                        .set_item(k, py_v)
+                        .map_err(|e| HookError::new(&name, e.to_string()))?;
+                }
 
                 // Build the stage name string
                 let stage_str = match ctx.stage {
@@ -289,10 +286,8 @@ impl HookHandler for PythonHook {
 /// Return the caller's `Arc<HttpClient>` unchanged, or build a derived one with
 /// overridden timeouts when either `timeout_secs` / `connect_timeout_secs` is set.
 fn py_to_chat_messages(obj: &Bound<'_, PyAny>) -> PyResult<Vec<ChatMessage>> {
-    let py = obj.py();
-    let json = py.import("json")?;
-    let dumped: String = json.call_method1("dumps", (obj,))?.extract()?;
-    serde_json::from_str(&dumped).map_err(|e| {
+    let value = json_bridge::py_to_json(obj.clone())?;
+    serde_json::from_value(value).map_err(|e| {
         PyValueError::new_err(format!(
             "messages must be a sequence of JSON-serializable OpenAI-style message dicts: {e}"
         ))
@@ -300,10 +295,7 @@ fn py_to_chat_messages(obj: &Bound<'_, PyAny>) -> PyResult<Vec<ChatMessage>> {
 }
 
 fn chat_messages_to_py_any(py: Python<'_>, msgs: &[ChatMessage]) -> PyResult<Py<PyAny>> {
-    let s = serde_json::to_string(msgs).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-    let json = py.import("json")?;
-    let obj = json.call_method1("loads", (s.as_str(),))?;
-    Ok(obj.unbind().into_any())
+    Ok(json_bridge::to_py(py, msgs)?.unbind())
 }
 
 fn completion_outcome_to_py(
@@ -566,7 +558,7 @@ impl StatusSubscriber for PythonStatusSubscriber {
     }
 }
 
-#[pyclass(name = "_RustStatusEmitter")]
+#[pyclass(name = "_RustStatusEmitter", from_py_object)]
 #[derive(Clone)]
 struct PyStatusEmitter {
     inner: Arc<StatusEmitter>,
@@ -586,7 +578,9 @@ impl PyStatusEmitter {
             callback: Arc::new(callback.clone_ref(py)),
         });
         let inner = Arc::clone(&self.inner);
-        runtime().block_on(inner.subscribe(subscriber as Arc<dyn StatusSubscriber>));
+        py.detach(move || {
+            runtime().block_on(inner.subscribe(subscriber as Arc<dyn StatusSubscriber>))
+        });
         Ok(())
     }
 }
@@ -597,6 +591,104 @@ fn py_str_dict(dict: &Bound<'_, PyDict>) -> PyResult<HashMap<String, String>> {
         out.insert(k.extract()?, v.extract()?);
     }
     Ok(out)
+}
+
+const CLIENT_KWARGS: &[&str] = &[
+    "model",
+    "base_url",
+    "system_prompt",
+    "max_tool_rounds",
+    "max_retries",
+    "retry_initial_delay_ms",
+    "retry_max_delay_ms",
+    "retry_multiplier",
+    "requests_per_second",
+    "timeout_secs",
+    "connect_timeout_secs",
+    "max_output_retries",
+    "pool_max_idle_per_host",
+    "pool_idle_timeout_secs",
+    "reasoning_effort",
+    "status_emitter",
+    "model_fallback_models",
+    "api_keys",
+    "requests_per_second_for",
+    "max_upload_bytes",
+    "tool_mode",
+    "tool_route_model",
+    "condense_tool_messages",
+    "aaak_tool_condensing",
+    "summarize_context_enabled",
+    "summarize_context_threshold",
+    "summarize_context_keep_recent",
+    "aaak_compression_enabled",
+    "aaak_compression_model",
+];
+
+const AGENT_SPEC_KWARGS: &[&str] = &[
+    "goals",
+    "constraints",
+    "model",
+    "max_tool_rounds",
+    "max_output_retries",
+    "system_prompt",
+    "reasoning_effort",
+];
+
+const AGENT_ENGINE_KWARGS: &[&str] = &[
+    "base_url",
+    "model",
+    "max_retries",
+    "retry_initial_delay_ms",
+    "retry_max_delay_ms",
+    "retry_multiplier",
+    "requests_per_second",
+    "timeout_secs",
+    "connect_timeout_secs",
+    "pool_max_idle_per_host",
+    "pool_idle_timeout_secs",
+    "reasoning_effort",
+    "status_emitter",
+];
+
+fn reject_unknown_kwargs(options: Option<&Bound<'_, PyDict>>, allowed: &[&str]) -> PyResult<()> {
+    let Some(options) = options else {
+        return Ok(());
+    };
+    for key in options.keys() {
+        let key: String = key.extract()?;
+        if !allowed.iter().any(|allowed_key| *allowed_key == key) {
+            return Err(PyValueError::new_err(format!(
+                "unexpected keyword argument {key:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn kwargs_get<'py, T>(options: Option<&Bound<'py, PyDict>>, key: &str) -> PyResult<Option<T>>
+where
+    T: for<'a> FromPyObject<'a, 'py>,
+{
+    let Some(options) = options else {
+        return Ok(None);
+    };
+    match options.get_item(key)? {
+        Some(value) if !value.is_none() => match value.extract::<T>() {
+            Ok(parsed) => Ok(Some(parsed)),
+            Err(_) => Err(PyValueError::new_err(format!(
+                "invalid value for keyword argument {key:?}"
+            ))),
+        },
+        _ => Ok(None),
+    }
+}
+
+fn kwargs_or<'py, T>(options: Option<&Bound<'py, PyDict>>, key: &str, default: T) -> PyResult<T>
+where
+    T: for<'a> FromPyObject<'a, 'py>,
+{
+    Ok(kwargs_get(options, key)?.unwrap_or(default))
 }
 
 fn provider_credentials_from_api_keys(
@@ -708,90 +800,55 @@ fn graph_client(client: &PyClient) -> superglue::Client {
     )
 }
 
-fn graph_from_py(
-    py: Python<'_>,
-    spec: &Bound<'_, PyAny>,
-    input: &Bound<'_, PyAny>,
-) -> PyResult<(Graph, Value)> {
-    let json_mod = py.import("json")?;
-    let spec_json: String = json_mod.call_method1("dumps", (spec,))?.extract()?;
-    let input_json: String = json_mod.call_method1("dumps", (input,))?.extract()?;
+fn graph_from_py(spec: &Bound<'_, PyAny>, input: &Bound<'_, PyAny>) -> PyResult<(Graph, Value)> {
+    let spec_val = json_bridge::py_to_json(spec.clone())?;
+    let input = json_bridge::py_to_json(input.clone())?;
     let spec =
-        GraphSpec::from_json(&spec_json).map_err(|err| PyValueError::new_err(err.to_string()))?;
+        GraphSpec::from_value(spec_val).map_err(|err| PyValueError::new_err(err.to_string()))?;
     let graph = Graph::from_spec(spec).map_err(|err| PyValueError::new_err(err.to_string()))?;
-    let input = serde_json::from_str(&input_json)
-        .map_err(|_| PyValueError::new_err("graph input is invalid"))?;
     Ok((graph, input))
 }
 
 #[pymethods]
 impl PyClient {
     #[new]
-    #[pyo3(signature = (
-        api_key,
-        model = "gpt-5.4-nano-2026-03-17-mini",
-        base_url = "https://api.openai.com",
-        system_prompt = None,
-        max_tool_rounds = 16,
-        max_retries = 3u32,
-        retry_initial_delay_ms = 1000u64,
-        retry_max_delay_ms = 6000u64,
-        retry_multiplier = 3.0f64,
-        requests_per_second = None,
-        timeout_secs = 60u64,
-        connect_timeout_secs = 30u64,
-        max_output_retries = 3u32,
-        pool_max_idle_per_host = 50usize,
-        pool_idle_timeout_secs = None,
-        reasoning_effort = None,
-        status_emitter = None,
-        model_fallback_models = None,
-        api_keys = None,
-        requests_per_second_for = None,
-        max_upload_bytes = None,
-        tool_mode = "standard",
-        tool_route_model = None,
-        condense_tool_messages = false,
-        aaak_tool_condensing = false,
-        summarize_context_enabled = false,
-        summarize_context_threshold = 20usize,
-        summarize_context_keep_recent = 12usize,
-        aaak_compression_enabled = false,
-        aaak_compression_model = None,
-    ))]
-    #[allow(clippy::too_many_arguments)]
-    fn new(
-        api_key: String,
-        model: &str,
-        base_url: &str,
-        system_prompt: Option<String>,
-        max_tool_rounds: u32,
-        max_retries: u32,
-        retry_initial_delay_ms: u64,
-        retry_max_delay_ms: u64,
-        retry_multiplier: f64,
-        requests_per_second: Option<u32>,
-        timeout_secs: u64,
-        connect_timeout_secs: u64,
-        max_output_retries: u32,
-        pool_max_idle_per_host: usize,
-        pool_idle_timeout_secs: Option<u64>,
-        reasoning_effort: Option<String>,
-        status_emitter: Option<PyStatusEmitter>,
-        model_fallback_models: Option<Vec<String>>,
-        api_keys: Option<Bound<'_, PyDict>>,
-        requests_per_second_for: Option<Bound<'_, PyDict>>,
-        max_upload_bytes: Option<usize>,
-        tool_mode: &str,
-        tool_route_model: Option<String>,
-        condense_tool_messages: bool,
-        aaak_tool_condensing: bool,
-        summarize_context_enabled: bool,
-        summarize_context_threshold: usize,
-        summarize_context_keep_recent: usize,
-        aaak_compression_enabled: bool,
-        aaak_compression_model: Option<String>,
-    ) -> PyResult<Self> {
+    #[pyo3(signature = (api_key, **kwargs))]
+    fn new(api_key: String, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
+        reject_unknown_kwargs(kwargs, CLIENT_KWARGS)?;
+        let model: String = kwargs_or(kwargs, "model", "gpt-5.4-nano-2026-03-17-mini".to_string())?;
+        let base_url: String = kwargs_or(kwargs, "base_url", "https://api.openai.com".to_string())?;
+        let system_prompt: Option<String> = kwargs_get(kwargs, "system_prompt")?;
+        let max_tool_rounds: u32 = kwargs_or(kwargs, "max_tool_rounds", 16)?;
+        let max_retries: u32 = kwargs_or(kwargs, "max_retries", 3)?;
+        let retry_initial_delay_ms: u64 = kwargs_or(kwargs, "retry_initial_delay_ms", 1000)?;
+        let retry_max_delay_ms: u64 = kwargs_or(kwargs, "retry_max_delay_ms", 6000)?;
+        let retry_multiplier: f64 = kwargs_or(kwargs, "retry_multiplier", 3.0)?;
+        let requests_per_second: Option<u32> = kwargs_get(kwargs, "requests_per_second")?;
+        let timeout_secs: u64 = kwargs_or(kwargs, "timeout_secs", 60)?;
+        let connect_timeout_secs: u64 = kwargs_or(kwargs, "connect_timeout_secs", 30)?;
+        let max_output_retries: u32 = kwargs_or(kwargs, "max_output_retries", 3)?;
+        let pool_max_idle_per_host: usize = kwargs_or(kwargs, "pool_max_idle_per_host", 50)?;
+        let pool_idle_timeout_secs: Option<u64> = kwargs_get(kwargs, "pool_idle_timeout_secs")?;
+        let reasoning_effort: Option<String> = kwargs_get(kwargs, "reasoning_effort")?;
+        let status_emitter: Option<PyStatusEmitter> = kwargs_get(kwargs, "status_emitter")?;
+        let model_fallback_models: Option<Vec<String>> =
+            kwargs_get(kwargs, "model_fallback_models")?;
+        let api_keys: Option<Bound<'_, PyDict>> = kwargs_get(kwargs, "api_keys")?;
+        let requests_per_second_for: Option<Bound<'_, PyDict>> =
+            kwargs_get(kwargs, "requests_per_second_for")?;
+        let max_upload_bytes: Option<usize> = kwargs_get(kwargs, "max_upload_bytes")?;
+        let tool_mode: String = kwargs_or(kwargs, "tool_mode", "standard".to_string())?;
+        let tool_route_model: Option<String> = kwargs_get(kwargs, "tool_route_model")?;
+        let condense_tool_messages: bool = kwargs_or(kwargs, "condense_tool_messages", false)?;
+        let aaak_tool_condensing: bool = kwargs_or(kwargs, "aaak_tool_condensing", false)?;
+        let summarize_context_enabled: bool =
+            kwargs_or(kwargs, "summarize_context_enabled", false)?;
+        let summarize_context_threshold: usize =
+            kwargs_or(kwargs, "summarize_context_threshold", 20)?;
+        let summarize_context_keep_recent: usize =
+            kwargs_or(kwargs, "summarize_context_keep_recent", 12)?;
+        let aaak_compression_enabled: bool = kwargs_or(kwargs, "aaak_compression_enabled", false)?;
+        let aaak_compression_model: Option<String> = kwargs_get(kwargs, "aaak_compression_model")?;
         let api_keys_map = api_keys
             .map(|d| py_str_dict(&d))
             .transpose()?
@@ -827,8 +884,8 @@ impl PyClient {
 
         let bootstrap = bootstrap_from_parts(BindingBootstrapConfig {
             api_key,
-            base_url: base_url.to_string(),
-            model: model.to_string(),
+            base_url,
+            model,
             system_prompt,
             max_tool_rounds,
             max_retries,
@@ -851,7 +908,7 @@ impl PyClient {
         .map_err(|e: ClientBuildError| PyRuntimeError::new_err(e.to_string()))?;
 
         let mut options = bootstrap.options;
-        options.tool_mode = superglue::tools::ToolMode::parse(tool_mode);
+        options.tool_mode = superglue::tools::ToolMode::parse(&tool_mode);
         options.tool_route_model = tool_route_model;
         options.condense_tool_messages = condense_tool_messages;
         options.aaak_tool_condensing = aaak_tool_condensing;
@@ -883,6 +940,7 @@ impl PyClient {
     #[pyo3(signature = (path, purpose = "user_data", provider = None))]
     fn upload_file(
         &self,
+        py: Python<'_>,
         path: String,
         purpose: &str,
         provider: Option<String>,
@@ -894,15 +952,19 @@ impl PyClient {
             .or_else(|| Some(superglue::providers::parse_model_ref(&self.options.model).provider))
             .expect("model provider");
         let creds = superglue::chat::credentials_for(&self.options);
-        let uploaded = runtime()
-            .block_on(files::upload_file(
-                &self.http,
-                &creds,
-                provider_id,
-                std::path::Path::new(&path),
-                purpose,
-                self.max_upload_bytes,
-            ))
+        let http = Arc::clone(&self.http);
+        let max_upload_bytes = self.max_upload_bytes;
+        let uploaded = py
+            .detach(move || {
+                runtime().block_on(files::upload_file(
+                    &http,
+                    &creds,
+                    provider_id,
+                    std::path::Path::new(&path),
+                    purpose,
+                    max_upload_bytes,
+                ))
+            })
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
         Ok(PyUploadedFile {
             provider: uploaded.provider.to_string(),
@@ -923,10 +985,7 @@ impl PyClient {
         text: Option<String>,
     ) -> PyResult<Py<PyAny>> {
         let msg = files::message_with_file_bytes(text.as_deref(), &filename, file_bytes);
-        let s = serde_json::to_string(&msg).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        let json = py.import("json")?;
-        let obj = json.call_method1("loads", (s.as_str(),))?;
-        Ok(obj.unbind().into_any())
+        Ok(json_bridge::to_py(py, &msg)?.unbind())
     }
 
     /// Register a tool callable.
@@ -946,11 +1005,7 @@ impl PyClient {
         r#fn: Py<PyAny>,
         static_tool: bool,
     ) -> PyResult<()> {
-        // Convert Python dict → JSON string → serde_json::Value
-        let json_mod = py.import("json")?;
-        let params_json: String = json_mod.call_method1("dumps", (parameters,))?.extract()?;
-        let parameters_schema: Value =
-            serde_json::from_str(&params_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let parameters_schema = json_bridge::py_to_json(parameters)?;
 
         let spec = ToolSpec {
             name,
@@ -960,8 +1015,8 @@ impl PyClient {
         };
         let callback = Arc::new(r#fn.clone_ref(py));
         let tool = Arc::new(PythonDictTool { spec, callback }) as Arc<dyn Tool>;
-        runtime()
-            .block_on(self.registry.register(tool))
+        let registry = Arc::clone(&self.registry);
+        py.detach(move || runtime().block_on(registry.register(tool)))
             .map_err(tool_error_to_py)
     }
 
@@ -985,13 +1040,13 @@ impl PyClient {
         name: &str,
         error_strategy: &str,
     ) -> PyResult<()> {
-        let hook_stage = HookStage::from_str(stage).ok_or_else(|| {
+        let hook_stage = stage.parse::<HookStage>().map_err(|_| {
             PyValueError::new_err(format!(
                 "invalid stage {stage:?}; expected one of: pre_completion, post_completion, \
                  pre_tool, post_tool, on_retry, pre_batch_item, post_batch_item"
             ))
         })?;
-        let strategy = HookErrorStrategy::from_str(error_strategy).ok_or_else(|| {
+        let strategy = error_strategy.parse::<HookErrorStrategy>().map_err(|_| {
             PyValueError::new_err(format!(
                 "invalid error_strategy {error_strategy:?}; expected 'skip' or 'abort'"
             ))
@@ -1008,7 +1063,7 @@ impl PyClient {
         };
 
         let hooks = Arc::clone(&self.hooks);
-        runtime().block_on(hooks.add(hook_stage, config));
+        py.detach(move || runtime().block_on(hooks.add(hook_stage, config)));
         Ok(())
     }
 
@@ -1056,26 +1111,32 @@ impl PyClient {
         let cb = Arc::new(handler.clone_ref(py));
         let guardrails = Arc::clone(&self.guardrails);
         let name_s = name.to_string();
-        runtime().block_on(async {
-            for s in &stages {
-                let filter = match s {
-                    GuardrailStage::Input => PyGuardrailStageFilter::Input,
-                    GuardrailStage::Output => PyGuardrailStageFilter::Output,
-                };
-                let g = Arc::new(PythonGuardrail {
-                    callback: Arc::clone(&cb),
-                    stage_filter: filter,
-                    name: name_s.clone(),
-                }) as Arc<dyn GuardrailHandler>;
-                let config = GuardrailConfig {
-                    name: name_s.clone(),
-                    handler: g,
-                };
-                match s {
-                    GuardrailStage::Input => guardrails.add_input(config).await,
-                    GuardrailStage::Output => guardrails.add_output(config).await,
+        py.detach(move || {
+            runtime().block_on(async {
+                for s in &stages {
+                    let filter = if stages.len() == 2 {
+                        PyGuardrailStageFilter::Both
+                    } else {
+                        match s {
+                            GuardrailStage::Input => PyGuardrailStageFilter::Input,
+                            GuardrailStage::Output => PyGuardrailStageFilter::Output,
+                        }
+                    };
+                    let g = Arc::new(PythonGuardrail {
+                        callback: Arc::clone(&cb),
+                        stage_filter: filter,
+                        name: name_s.clone(),
+                    }) as Arc<dyn GuardrailHandler>;
+                    let config = GuardrailConfig {
+                        name: name_s.clone(),
+                        handler: g,
+                    };
+                    match s {
+                        GuardrailStage::Input => guardrails.add_input(config).await,
+                        GuardrailStage::Output => guardrails.add_output(config).await,
+                    }
                 }
-            }
+            });
         });
         Ok(())
     }
@@ -1090,6 +1151,7 @@ impl PyClient {
     #[pyo3(signature = (patterns, action="block", stage="both", name="blocklist"))]
     fn add_blocklist_guardrail(
         &self,
+        py: Python<'_>,
         patterns: Vec<String>,
         action: &str,
         stage: &str,
@@ -1104,10 +1166,6 @@ impl PyClient {
                 )));
             }
         };
-        let patterns_ref: Vec<&str> = patterns.iter().map(|s| s.as_str()).collect();
-        let mut handler = BlocklistGuardrail::new(&patterns_ref, bl_action)
-            .map_err(|e| PyValueError::new_err(format!("invalid regex: {e}")))?;
-
         let stages = match stage {
             "input" => vec![GuardrailStage::Input],
             "output" => vec![GuardrailStage::Output],
@@ -1118,34 +1176,33 @@ impl PyClient {
                 )));
             }
         };
-        handler = handler.for_stages(stages.clone());
+        let patterns_ref: Vec<&str> = patterns.iter().map(|s| s.as_str()).collect();
+        let handler = BlocklistGuardrail::new(&patterns_ref, bl_action)
+            .map_err(|e| PyValueError::new_err(format!("invalid regex: {e}")))?
+            .for_stages(stages.clone());
+        let shared_handler: Arc<dyn GuardrailHandler> = Arc::new(handler);
 
-        let config = GuardrailConfig {
-            name: name.to_string(),
-            handler: Arc::new(handler),
-        };
         let guardrails = Arc::clone(&self.guardrails);
-        runtime().block_on(async {
-            if stages.contains(&GuardrailStage::Input) {
-                guardrails
-                    .add_input(GuardrailConfig {
-                        name: name.to_string(),
-                        handler: Arc::new(
-                            BlocklistGuardrail::new(&patterns_ref, bl_action.clone())
-                                .unwrap()
-                                .for_stages(vec![GuardrailStage::Input]),
-                        ),
-                    })
-                    .await;
-            }
-            if stages.contains(&GuardrailStage::Output) {
-                guardrails
-                    .add_output(GuardrailConfig {
-                        name: name.to_string(),
-                        handler: config.handler,
-                    })
-                    .await;
-            }
+        let name_s = name.to_string();
+        py.detach(move || {
+            runtime().block_on(async {
+                if stages.contains(&GuardrailStage::Input) {
+                    guardrails
+                        .add_input(GuardrailConfig {
+                            name: name_s.clone(),
+                            handler: Arc::clone(&shared_handler),
+                        })
+                        .await;
+                }
+                if stages.contains(&GuardrailStage::Output) {
+                    guardrails
+                        .add_output(GuardrailConfig {
+                            name: name_s,
+                            handler: shared_handler,
+                        })
+                        .await;
+                }
+            });
         });
         Ok(())
     }
@@ -1160,6 +1217,7 @@ impl PyClient {
     #[pyo3(signature = (max_input=None, max_output=None, strategy="block", name="max_length"))]
     fn add_max_length_guardrail(
         &self,
+        py: Python<'_>,
         max_input: Option<usize>,
         max_output: Option<usize>,
         strategy: &str,
@@ -1178,23 +1236,25 @@ impl PyClient {
         let handler: Arc<dyn GuardrailHandler> =
             Arc::new(MaxLengthGuardrail::new(max_input, max_output, len_strategy));
         let name_s = name.to_string();
-        runtime().block_on(async {
-            if max_input.is_some() {
-                guardrails
-                    .add_input(GuardrailConfig {
-                        name: name_s.clone(),
-                        handler: Arc::clone(&handler),
-                    })
-                    .await;
-            }
-            if max_output.is_some() {
-                guardrails
-                    .add_output(GuardrailConfig {
-                        name: name_s,
-                        handler: Arc::clone(&handler),
-                    })
-                    .await;
-            }
+        py.detach(move || {
+            runtime().block_on(async {
+                if max_input.is_some() {
+                    guardrails
+                        .add_input(GuardrailConfig {
+                            name: name_s.clone(),
+                            handler: Arc::clone(&handler),
+                        })
+                        .await;
+                }
+                if max_output.is_some() {
+                    guardrails
+                        .add_output(GuardrailConfig {
+                            name: name_s,
+                            handler: Arc::clone(&handler),
+                        })
+                        .await;
+                }
+            });
         });
         Ok(())
     }
@@ -1205,7 +1265,7 @@ impl PyClient {
     ///   stage (str): ``"input"``, ``"output"``, or ``"both"`` (default).
     ///   name (str): Human-readable name (default "pii_redact").
     #[pyo3(signature = (stage="both", name="pii_redact"))]
-    fn add_pii_guardrail(&self, stage: &str, name: &str) -> PyResult<()> {
+    fn add_pii_guardrail(&self, py: Python<'_>, stage: &str, name: &str) -> PyResult<()> {
         let stages: Vec<GuardrailStage> = match stage {
             "input" => vec![GuardrailStage::Input],
             "output" => vec![GuardrailStage::Output],
@@ -1218,27 +1278,27 @@ impl PyClient {
         };
         let guardrails = Arc::clone(&self.guardrails);
         let name_s = name.to_string();
-        runtime().block_on(async {
-            if stages.contains(&GuardrailStage::Input) {
-                guardrails
-                    .add_input(GuardrailConfig {
-                        name: name_s.clone(),
-                        handler: Arc::new(
-                            PiiRedactGuardrail::new().for_stages(vec![GuardrailStage::Input]),
-                        ),
-                    })
-                    .await;
-            }
-            if stages.contains(&GuardrailStage::Output) {
-                guardrails
-                    .add_output(GuardrailConfig {
-                        name: name_s,
-                        handler: Arc::new(
-                            PiiRedactGuardrail::new().for_stages(vec![GuardrailStage::Output]),
-                        ),
-                    })
-                    .await;
-            }
+        let shared_handler: Arc<dyn GuardrailHandler> =
+            Arc::new(PiiRedactGuardrail::new().for_stages(stages.clone()));
+        py.detach(move || {
+            runtime().block_on(async {
+                if stages.contains(&GuardrailStage::Input) {
+                    guardrails
+                        .add_input(GuardrailConfig {
+                            name: name_s.clone(),
+                            handler: Arc::clone(&shared_handler),
+                        })
+                        .await;
+                }
+                if stages.contains(&GuardrailStage::Output) {
+                    guardrails
+                        .add_output(GuardrailConfig {
+                            name: name_s,
+                            handler: shared_handler,
+                        })
+                        .await;
+                }
+            });
         });
         Ok(())
     }
@@ -1279,25 +1339,18 @@ impl PyClient {
         questions: Bound<'_, PyAny>,
         model: Option<String>,
     ) -> PyResult<Py<PyAny>> {
-        let json_mod = py.import("json")?;
-        let state_json: String = json_mod.call_method1("dumps", (state,))?.extract()?;
-        let questions_json: String = json_mod.call_method1("dumps", (questions,))?.extract()?;
-        let state_value: Value =
-            serde_json::from_str(&state_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
-        let questions_value: Value = serde_json::from_str(&questions_json)
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let state_value = json_bridge::py_to_json(state)?;
+        let questions_value = json_bridge::py_to_json(questions)?;
         let request = superglue::systemone::request_from_parts(state_value, questions_value, model)
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
         let creds = superglue::chat::credentials_for(&self.options);
-        let response = runtime()
-            .block_on(superglue::systemone::system_one(
-                &self.http, &creds, request,
-            ))
+        let http = Arc::clone(&self.http);
+        let response = py
+            .detach(move || {
+                runtime().block_on(superglue::systemone::system_one(&http, &creds, request))
+            })
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        let encoded =
-            serde_json::to_string(&response).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        let obj = json_mod.call_method1("loads", (encoded.as_str(),))?;
-        Ok(obj.unbind().into_any())
+        Ok(json_bridge::to_py(py, &response)?.unbind())
     }
 
     /// Evaluate `input` with the OpenAI Decisions API.
@@ -1314,23 +1367,18 @@ impl PyClient {
         questions: Bound<'_, PyAny>,
         model: Option<String>,
     ) -> PyResult<Py<PyAny>> {
-        let json_mod = py.import("json")?;
-        let input_json: String = json_mod.call_method1("dumps", (input,))?.extract()?;
-        let questions_json: String = json_mod.call_method1("dumps", (questions,))?.extract()?;
-        let input_value: Value =
-            serde_json::from_str(&input_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
-        let questions_value: Value = serde_json::from_str(&questions_json)
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let input_value = json_bridge::py_to_json(input)?;
+        let questions_value = json_bridge::py_to_json(questions)?;
         let request = superglue::decisions::request_from_parts(input_value, questions_value, model)
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
         let creds = superglue::chat::credentials_for(&self.options);
-        let response = runtime()
-            .block_on(superglue::decisions::decisions(&self.http, &creds, request))
+        let http = Arc::clone(&self.http);
+        let response = py
+            .detach(move || {
+                runtime().block_on(superglue::decisions::decisions(&http, &creds, request))
+            })
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        let encoded =
-            serde_json::to_string(&response).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        let obj = json_mod.call_method1("loads", (encoded.as_str(),))?;
-        Ok(obj.unbind().into_any())
+        Ok(json_bridge::to_py(py, &response)?.unbind())
     }
 
     /// Run a judge config and return the mapped verdict.
@@ -1347,37 +1395,34 @@ impl PyClient {
         state: Bound<'_, PyAny>,
         items: Option<Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
-        let json_mod = py.import("json")?;
-        let config_json: String = json_mod.call_method1("dumps", (config,))?.extract()?;
-        let config = superglue::judge::JudgeConfig::from_json(&config_json)
+        let config_value = json_bridge::py_to_json(config)?;
+        let config = superglue::judge::JudgeConfig::from_value(config_value)
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
-        let state_json: String = json_mod.call_method1("dumps", (state,))?.extract()?;
-        let state_value: Value = serde_json::from_str(&state_json)
-            .map_err(|_| PyValueError::new_err("judge state is invalid"))?;
+        let state_value = json_bridge::py_to_json(state)?;
         let state: superglue::systemone::State = serde_json::from_value(state_value)
             .map_err(|_| PyValueError::new_err("judge state is invalid"))?;
         let items = match items {
             Some(items) => {
-                let items_json: String = json_mod.call_method1("dumps", (items,))?.extract()?;
-                serde_json::from_str::<Vec<superglue::judge::JudgeItem>>(&items_json)
+                let items_value = json_bridge::py_to_json(items)?;
+                serde_json::from_value::<Vec<superglue::judge::JudgeItem>>(items_value)
                     .map_err(|_| PyValueError::new_err("judge items are invalid"))?
             }
             None => Vec::new(),
         };
         let creds = superglue::chat::credentials_for(&self.options);
-        let verdict = runtime()
-            .block_on(superglue::judge::run(
-                &self.http,
-                &creds,
-                &config,
-                superglue::judge::JudgeInput { state, items },
-                superglue::judge::JudgeOverrides::default(),
-            ))
+        let http = Arc::clone(&self.http);
+        let verdict = py
+            .detach(move || {
+                runtime().block_on(superglue::judge::run(
+                    &http,
+                    &creds,
+                    &config,
+                    superglue::judge::JudgeInput { state, items },
+                    superglue::judge::JudgeOverrides::default(),
+                ))
+            })
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        let encoded =
-            serde_json::to_string(&verdict).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        let obj = json_mod.call_method1("loads", (encoded.as_str(),))?;
-        Ok(obj.unbind().into_any())
+        Ok(json_bridge::to_py(py, &verdict)?.unbind())
     }
 
     /// Run a graph spec against a JSON object.
@@ -1394,16 +1439,12 @@ impl PyClient {
         spec: Bound<'_, PyAny>,
         input: Bound<'_, PyAny>,
     ) -> PyResult<Py<PyAny>> {
-        let json_mod = py.import("json")?;
-        let (graph, input) = graph_from_py(py, &spec, &input)?;
+        let (graph, input) = graph_from_py(&spec, &input)?;
         let client = graph_client(self);
-        let value = runtime()
-            .block_on(client.run_graph(&graph, input))
+        let value = py
+            .detach(move || runtime().block_on(client.run_graph(&graph, input)))
             .map_err(|err| PyRuntimeError::new_err(err.to_string()))?;
-        let encoded = serde_json::to_string(&value)
-            .map_err(|err| PyRuntimeError::new_err(err.to_string()))?;
-        let obj = json_mod.call_method1("loads", (encoded.as_str(),))?;
-        Ok(obj.unbind().into_any())
+        Ok(json_bridge::json_to_py(py, &value)?.unbind())
     }
 
     /// Run a graph and return ``{"value", "mermaid"}``.
@@ -1416,20 +1457,16 @@ impl PyClient {
         spec: Bound<'_, PyAny>,
         input: Bound<'_, PyAny>,
     ) -> PyResult<Py<PyAny>> {
-        let json_mod = py.import("json")?;
-        let (graph, input) = graph_from_py(py, &spec, &input)?;
+        let (graph, input) = graph_from_py(&spec, &input)?;
         let client = graph_client(self);
-        let run = runtime()
-            .block_on(client.run_graph_traced(&graph, input))
+        let run = py
+            .detach(move || runtime().block_on(client.run_graph_traced(&graph, input)))
             .map_err(|err| PyRuntimeError::new_err(err.to_string()))?;
         let payload = serde_json::json!({
             "value": run.value(),
             "mermaid": run.mermaid(),
         });
-        let encoded = serde_json::to_string(&payload)
-            .map_err(|err| PyRuntimeError::new_err(err.to_string()))?;
-        let obj = json_mod.call_method1("loads", (encoded.as_str(),))?;
-        Ok(obj.unbind().into_any())
+        Ok(json_bridge::json_to_py(py, &payload)?.unbind())
     }
 
     /// Transcribe audio bytes. The key comes from the provider environment variable.
@@ -1453,14 +1490,15 @@ impl PyClient {
             .extract()
             .map_err(|_| PyValueError::new_err("audio bytes are invalid"))?;
         let creds = superglue::providers::ProviderCredentials::from_env();
-        let encoded = runtime()
-            .block_on(superglue::audio::transcribe_json(
-                &self.http, &creds, provider, &filename, bytes,
-            ))
+        let http = Arc::clone(&self.http);
+        let value = py
+            .detach(move || {
+                runtime().block_on(superglue::audio::transcribe_value(
+                    &http, &creds, provider, &filename, bytes,
+                ))
+            })
             .map_err(|err| PyRuntimeError::new_err(err.to_string()))?;
-        let json_mod = py.import("json")?;
-        let obj = json_mod.call_method1("loads", (encoded.as_str(),))?;
-        Ok(obj.unbind().into_any())
+        Ok(json_bridge::json_to_py(py, &value)?.unbind())
     }
 
     /// Complete one turn and return a JSON object that matches `schema`.
@@ -1472,7 +1510,6 @@ impl PyClient {
     #[pyo3(signature = (user_message, schema, timeout_secs=None, connect_timeout_secs=None, request_id=None, reasoning_effort=None))]
     fn complete_object(
         &self,
-        py: Python<'_>,
         user_message: String,
         schema: Bound<'_, PyAny>,
         timeout_secs: Option<u64>,
@@ -1480,9 +1517,9 @@ impl PyClient {
         request_id: Option<String>,
         reasoning_effort: Option<String>,
     ) -> PyResult<Py<PyAny>> {
-        let json_mod = py.import("json")?;
-        let schema_json: String = json_mod.call_method1("dumps", (schema,))?.extract()?;
-        let format: superglue::openai::JsonSchemaFormat = serde_json::from_str(&schema_json)
+        let py = schema.py();
+        let schema_value = json_bridge::py_to_json(schema)?;
+        let format: superglue::openai::JsonSchemaFormat = serde_json::from_value(schema_value)
             .map_err(|_| PyValueError::new_err("object schema is invalid"))?;
         let http = effective_http(&self.http, timeout_secs, connect_timeout_secs)?;
         let registry = Arc::clone(&self.registry);
@@ -1495,48 +1532,22 @@ impl PyClient {
             reasoning_effort,
         );
 
-        #[cfg(not(Py_GIL_DISABLED))]
-        let value = {
-            // SAFETY: SaveThread/RestoreThread are called symmetrically. Tool
-            // callbacks re-acquire the GIL inside spawn_blocking.
-            unsafe {
-                let tstate = pyo3::ffi::PyEval_SaveThread();
-                let result = runtime()
-                    .block_on(superglue::structured::complete_object(
-                        &http,
-                        &registry,
-                        &hooks,
-                        &guardrails,
-                        &user_message,
-                        &format,
-                        &options,
-                    ))
-                    .map(|object| object.value)
-                    .map_err(|e| e.to_string());
-                pyo3::ffi::PyEval_RestoreThread(tstate);
-                result
-            }
-            .map_err(PyRuntimeError::new_err)?
-        };
-
-        #[cfg(Py_GIL_DISABLED)]
-        let value = runtime()
-            .block_on(superglue::structured::complete_object(
-                &http,
-                &registry,
-                &hooks,
-                &guardrails,
-                &user_message,
-                &format,
-                &options,
-            ))
+        let value = py
+            .detach(move || {
+                runtime().block_on(superglue::structured::complete_object(
+                    &http,
+                    &registry,
+                    &hooks,
+                    &guardrails,
+                    &user_message,
+                    &format,
+                    &options,
+                ))
+            })
             .map(|object| object.value)
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
 
-        let encoded =
-            serde_json::to_string(&value).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        let obj = json_mod.call_method1("loads", (encoded.as_str(),))?;
-        Ok(obj.unbind().into_any())
+        Ok(json_bridge::json_to_py(py, &value)?.unbind())
     }
 
     /// Register a TypeSafe System One guardrail. Fail-closed on upstream errors.
@@ -1563,33 +1574,35 @@ impl PyClient {
                 )));
             }
         };
-        let json_mod = py.import("json")?;
-        let policy_json: String = json_mod.call_method1("dumps", (policy,))?.extract()?;
+        let policy_value = json_bridge::py_to_json(policy)?;
         let policy: superglue::systemone::TypeSafeGuardrailPolicy =
-            serde_json::from_str(&policy_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
+            serde_json::from_value(policy_value)
+                .map_err(|e| PyValueError::new_err(e.to_string()))?;
         let creds = superglue::chat::credentials_for(&self.options);
         let handler: Arc<dyn GuardrailHandler> = Arc::new(
             superglue::systemone::TypeSafeGuardrail::new(Arc::clone(&self.http), creds, policy),
         );
         let guardrails = Arc::clone(&self.guardrails);
         let name_s = name.to_string();
-        runtime().block_on(async {
-            if stages.contains(&GuardrailStage::Input) {
-                guardrails
-                    .add_input(GuardrailConfig {
-                        name: name_s.clone(),
-                        handler: Arc::clone(&handler),
-                    })
-                    .await;
-            }
-            if stages.contains(&GuardrailStage::Output) {
-                guardrails
-                    .add_output(GuardrailConfig {
-                        name: name_s,
-                        handler,
-                    })
-                    .await;
-            }
+        py.detach(move || {
+            runtime().block_on(async {
+                if stages.contains(&GuardrailStage::Input) {
+                    guardrails
+                        .add_input(GuardrailConfig {
+                            name: name_s.clone(),
+                            handler: Arc::clone(&handler),
+                        })
+                        .await;
+                }
+                if stages.contains(&GuardrailStage::Output) {
+                    guardrails
+                        .add_output(GuardrailConfig {
+                            name: name_s,
+                            handler,
+                        })
+                        .await;
+                }
+            });
         });
         Ok(())
     }
@@ -1816,11 +1829,6 @@ impl PyClient {
         connect_timeout_secs: Option<u64>,
         request_id: Option<String>,
     ) -> PyResult<PyStreamOutcome> {
-        eprintln!(
-            "[stream] called — Py_GIL_DISABLED={}",
-            cfg!(Py_GIL_DISABLED)
-        );
-
         let messages = vec![ChatMessage::text("user", user_message)];
         let http = effective_http(&self.http, timeout_secs, connect_timeout_secs)?;
         let mut options = self.options.clone();
@@ -1829,38 +1837,28 @@ impl PyClient {
         let hooks = Arc::clone(&self.hooks);
         let guardrails = Arc::clone(&self.guardrails);
         let registry = Arc::clone(&self.registry);
-        let has_tools = !runtime().block_on(registry.list_specs()).is_empty();
 
         // Deltas arrive from an async Tokio task but Python::attach must be
-        // called from a real OS thread (not Tokio's async polling context) to
-        // avoid a segfault. We route deltas through a channel to a
-        // spawn_blocking thread — exactly how tool callbacks work.
+        // called from a real OS thread (not Tokio's async polling context).
+        // We route deltas through a channel to a spawn_blocking thread and
+        // drain available tokens per GIL acquisition.
         let run_stream = move || {
             let cb = Arc::clone(&callback);
             async move {
-                eprintln!("[stream binding] async task started");
+                let has_tools = !registry.is_empty().await;
                 let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
 
-                // Consumer: receives deltas on a blocking thread and calls Python.
                 let consumer = tokio::task::spawn_blocking(move || {
-                    eprintln!("[stream binding] consumer thread started");
-                    let mut n = 0usize;
-                    while let Some(delta) = rx.blocking_recv() {
-                        n += 1;
-                        eprintln!(
-                            "[stream binding] consumer calling Python callback #{n}: {:?}",
-                            delta
-                        );
+                    while let Some(first) = rx.blocking_recv() {
                         Python::attach(|py| {
-                            let _ = cb.call1(py, (delta,));
+                            let _ = cb.call1(py, (first,));
+                            while let Ok(next) = rx.try_recv() {
+                                let _ = cb.call1(py, (next,));
+                            }
                         });
                     }
-                    eprintln!("[stream binding] consumer thread done ({n} callbacks)");
                 });
 
-                // Producer: runs the SSE stream and sends each delta to the channel.
-                // When stream_complete returns, `on_delta` (and tx) are dropped,
-                // which closes the channel and lets the consumer finish.
                 let on_delta = move |delta: String| {
                     let _ = tx.send(delta);
                 };
@@ -1872,8 +1870,7 @@ impl PyClient {
                         &guardrails,
                         messages,
                         &options,
-                        on_delta,
-                        |_| {},
+                        StreamCallbacks::new(on_delta, |_| {}),
                     )
                     .await
                     .map(|o| StreamOutcome {
@@ -1886,34 +1883,14 @@ impl PyClient {
                     stream_complete(&http, &hooks, &guardrails, messages, &options, on_delta).await
                 };
 
-                // Wait for all queued callbacks to finish before returning.
                 let _ = consumer.await;
                 stream_result
             }
         };
 
-        #[cfg(not(Py_GIL_DISABLED))]
-        let outcome = {
-            eprintln!("[stream] taking GIL branch (SaveThread/RestoreThread)");
-            // SAFETY: GIL is released before blocking; Python::attach inside
-            // spawn_blocking re-acquires it safely on a dedicated OS thread.
-            unsafe {
-                let tstate = pyo3::ffi::PyEval_SaveThread();
-                eprintln!("[stream] GIL saved (tstate={:p})", tstate);
-                let result = runtime().block_on(run_stream()).map_err(|e| e.to_string());
-                pyo3::ffi::PyEval_RestoreThread(tstate);
-                result
-            }
-            .map_err(PyRuntimeError::new_err)?
-        };
-
-        #[cfg(Py_GIL_DISABLED)]
-        let outcome = {
-            eprintln!("[stream] taking GIL-free branch (Py_GIL_DISABLED)");
-            runtime()
-                .block_on(run_stream())
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?
-        };
+        let outcome = py
+            .detach(move || runtime().block_on(run_stream()))
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
 
         Ok(stream_outcome_to_py(py, outcome))
     }
@@ -1940,15 +1917,17 @@ impl PyClient {
             reasoning_effort,
         );
 
-        let outcome = runtime()
-            .block_on(complete_response_with_tools(
-                &http,
-                &registry,
-                &hooks,
-                &guardrails,
-                user_message,
-                &options,
-            ))
+        let outcome = py
+            .detach(move || {
+                runtime().block_on(complete_response_with_tools(
+                    &http,
+                    &registry,
+                    &hooks,
+                    &guardrails,
+                    user_message,
+                    &options,
+                ))
+            })
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
 
         Ok(response_outcome_to_py(py, outcome))
@@ -1978,9 +1957,12 @@ impl PyClient {
             async move {
                 let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
                 let consumer = tokio::task::spawn_blocking(move || {
-                    while let Some(delta) = rx.blocking_recv() {
+                    while let Some(first) = rx.blocking_recv() {
                         Python::attach(|py| {
-                            let _ = cb.call1(py, (delta,));
+                            let _ = cb.call1(py, (first,));
+                            while let Ok(next) = rx.try_recv() {
+                                let _ = cb.call1(py, (next,));
+                            }
                         });
                     }
                 });
@@ -2001,8 +1983,8 @@ impl PyClient {
             }
         };
 
-        let outcome = runtime()
-            .block_on(run_stream())
+        let outcome = py
+            .detach(move || runtime().block_on(run_stream()))
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
 
         Ok(response_stream_outcome_to_py(py, outcome))
@@ -2012,22 +1994,27 @@ impl PyClient {
     #[pyo3(signature = (command, args=None, env=None, prefix=None))]
     fn connect_mcp_stdio(
         &self,
+        py: Python<'_>,
         command: String,
         args: Option<Vec<String>>,
         env: Option<HashMap<String, String>>,
         prefix: Option<String>,
     ) -> PyResult<()> {
         let registry = Arc::clone(&self.registry);
-        let session = runtime()
-            .block_on(McpSession::connect_stdio(McpStdioConfig {
-                command,
-                args: args.unwrap_or_default(),
-                env,
-                label: prefix.clone(),
-            }))
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        runtime()
-            .block_on(session.register_tools(&registry, prefix.as_deref()))
+        let session = py
+            .detach(move || {
+                runtime().block_on(async move {
+                    let session = McpSession::connect_stdio(McpStdioConfig {
+                        command,
+                        args: args.unwrap_or_default(),
+                        env,
+                        label: prefix.clone(),
+                    })
+                    .await?;
+                    session.register_tools(&registry, prefix.as_deref()).await?;
+                    Ok::<_, superglue::mcp::McpError>(session)
+                })
+            })
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
         self.mcp_sessions.lock().unwrap().push(session);
         Ok(())
@@ -2035,18 +2022,27 @@ impl PyClient {
 
     /// Connect an MCP server over streamable HTTP and register its tools.
     #[pyo3(signature = (url, prefix=None))]
-    fn connect_mcp_http(&self, url: String, prefix: Option<String>) -> PyResult<()> {
+    fn connect_mcp_http(
+        &self,
+        py: Python<'_>,
+        url: String,
+        prefix: Option<String>,
+    ) -> PyResult<()> {
         let registry = Arc::clone(&self.registry);
-        let session = runtime()
-            .block_on(McpSession::connect_http(McpHttpConfig {
-                url,
-                label: prefix.clone(),
-                auth_header: None,
-                custom_headers: Default::default(),
-            }))
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        runtime()
-            .block_on(session.register_tools(&registry, prefix.as_deref()))
+        let session = py
+            .detach(move || {
+                runtime().block_on(async move {
+                    let session = McpSession::connect_http(McpHttpConfig {
+                        url,
+                        label: prefix.clone(),
+                        auth_header: None,
+                        custom_headers: Default::default(),
+                    })
+                    .await?;
+                    session.register_tools(&registry, prefix.as_deref()).await?;
+                    Ok::<_, superglue::mcp::McpError>(session)
+                })
+            })
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
         self.mcp_sessions.lock().unwrap().push(session);
         Ok(())
@@ -2072,10 +2068,11 @@ impl PyClient {
         timeout_secs: Option<u64>,
         connect_timeout_secs: Option<u64>,
     ) -> PyResult<PyBatchResponse> {
-        let strategy = ErrorStrategy::from_str(error_strategy)
-            .ok_or_else(|| PyValueError::new_err(format!(
+        let strategy = error_strategy.parse::<ErrorStrategy>().map_err(|_| {
+            PyValueError::new_err(format!(
                 "invalid error_strategy {error_strategy:?}; expected 'continue', 'skip', or 'fail_fast'"
-            )))?;
+            ))
+        })?;
 
         let batch_requests: Vec<BatchRequest> = requests
             .iter()
@@ -2449,7 +2446,7 @@ impl PyBatchResponse {
 ///   max_output_retries (int): Max output-guardrail retries (default 3).
 ///   system_prompt (str | None): Verbatim system prompt — skips compilation
 ///     of persona/goals/constraints when set.
-#[pyclass(name = "AgentSpec")]
+#[pyclass(name = "AgentSpec", from_py_object)]
 #[derive(Clone)]
 struct PyAgentSpec {
     inner: AgentSpec,
@@ -2458,28 +2455,16 @@ struct PyAgentSpec {
 #[pymethods]
 impl PyAgentSpec {
     #[new]
-    #[pyo3(signature = (
-        name,
-        persona,
-        goals = None,
-        constraints = None,
-        model = "",
-        max_tool_rounds = 16u32,
-        max_output_retries = 3u32,
-        system_prompt = None,
-        reasoning_effort = None,
-    ))]
-    fn new(
-        name: String,
-        persona: String,
-        goals: Option<Vec<String>>,
-        constraints: Option<Vec<String>>,
-        model: &str,
-        max_tool_rounds: u32,
-        max_output_retries: u32,
-        system_prompt: Option<String>,
-        reasoning_effort: Option<String>,
-    ) -> Self {
+    #[pyo3(signature = (name, persona, **kwargs))]
+    fn new(name: String, persona: String, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
+        reject_unknown_kwargs(kwargs, AGENT_SPEC_KWARGS)?;
+        let goals: Option<Vec<String>> = kwargs_get(kwargs, "goals")?;
+        let constraints: Option<Vec<String>> = kwargs_get(kwargs, "constraints")?;
+        let model: String = kwargs_or(kwargs, "model", String::new())?;
+        let max_tool_rounds: u32 = kwargs_or(kwargs, "max_tool_rounds", 16)?;
+        let max_output_retries: u32 = kwargs_or(kwargs, "max_output_retries", 3)?;
+        let system_prompt: Option<String> = kwargs_get(kwargs, "system_prompt")?;
+        let reasoning_effort: Option<String> = kwargs_get(kwargs, "reasoning_effort")?;
         let mut spec = AgentSpec::new(name, persona)
             .with_model(model)
             .with_max_tool_rounds(max_tool_rounds);
@@ -2494,7 +2479,7 @@ impl PyAgentSpec {
         if let Some(sp) = system_prompt {
             spec = spec.with_system_prompt(sp);
         }
-        PyAgentSpec { inner: spec }
+        Ok(PyAgentSpec { inner: spec })
     }
 
     #[getter]
@@ -2576,41 +2561,26 @@ struct PyAgentEngine {
 #[pymethods]
 impl PyAgentEngine {
     #[new]
-    #[pyo3(signature = (
-        spec,
-        api_key,
-        base_url = "https://api.openai.com",
-        model = "gpt-5.4-nano-2026-03-17-mini",
-        max_retries = 3u32,
-        retry_initial_delay_ms = 1000u64,
-        retry_max_delay_ms = 6000u64,
-        retry_multiplier = 3.0f64,
-        requests_per_second = None,
-        timeout_secs = 60u64,
-        connect_timeout_secs = 30u64,
-        pool_max_idle_per_host = 50usize,
-        pool_idle_timeout_secs = None,
-        reasoning_effort = None,
-        status_emitter = None,
-    ))]
-    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (spec, api_key, **kwargs))]
     fn new(
         spec: &PyAgentSpec,
         api_key: String,
-        base_url: &str,
-        model: &str,
-        max_retries: u32,
-        retry_initial_delay_ms: u64,
-        retry_max_delay_ms: u64,
-        retry_multiplier: f64,
-        requests_per_second: Option<u32>,
-        timeout_secs: u64,
-        connect_timeout_secs: u64,
-        pool_max_idle_per_host: usize,
-        pool_idle_timeout_secs: Option<u64>,
-        reasoning_effort: Option<String>,
-        status_emitter: Option<PyStatusEmitter>,
+        kwargs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
+        reject_unknown_kwargs(kwargs, AGENT_ENGINE_KWARGS)?;
+        let base_url: String = kwargs_or(kwargs, "base_url", "https://api.openai.com".to_string())?;
+        let model: String = kwargs_or(kwargs, "model", "gpt-5.4-nano-2026-03-17-mini".to_string())?;
+        let max_retries: u32 = kwargs_or(kwargs, "max_retries", 3)?;
+        let retry_initial_delay_ms: u64 = kwargs_or(kwargs, "retry_initial_delay_ms", 1000)?;
+        let retry_max_delay_ms: u64 = kwargs_or(kwargs, "retry_max_delay_ms", 6000)?;
+        let retry_multiplier: f64 = kwargs_or(kwargs, "retry_multiplier", 3.0)?;
+        let requests_per_second: Option<u32> = kwargs_get(kwargs, "requests_per_second")?;
+        let timeout_secs: u64 = kwargs_or(kwargs, "timeout_secs", 60)?;
+        let connect_timeout_secs: u64 = kwargs_or(kwargs, "connect_timeout_secs", 30)?;
+        let pool_max_idle_per_host: usize = kwargs_or(kwargs, "pool_max_idle_per_host", 50)?;
+        let pool_idle_timeout_secs: Option<u64> = kwargs_get(kwargs, "pool_idle_timeout_secs")?;
+        let reasoning_effort: Option<String> = kwargs_get(kwargs, "reasoning_effort")?;
+        let status_emitter: Option<PyStatusEmitter> = kwargs_get(kwargs, "status_emitter")?;
         let cfg = ClientConfig {
             retry: RetryPolicy {
                 max_retries,
@@ -2628,7 +2598,7 @@ impl PyAgentEngine {
         let http = HttpClient::new(cfg).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
 
         let effective_model = if spec.inner.model.is_empty() {
-            model.to_string()
+            model
         } else {
             spec.inner.model.clone()
         };
@@ -2642,7 +2612,7 @@ impl PyAgentEngine {
             base_options: ChatOptions {
                 api_key: SecretString::from(api_key),
                 model: effective_model,
-                base_url: base_url.to_string(),
+                base_url,
                 max_tool_rounds: spec.inner.max_tool_rounds,
                 reasoning_effort: reasoning_effort.or(spec.inner.reasoning_effort.clone()),
                 ..Default::default()
@@ -2667,10 +2637,7 @@ impl PyAgentEngine {
         r#fn: Py<PyAny>,
         static_tool: bool,
     ) -> PyResult<()> {
-        let json_mod = py.import("json")?;
-        let params_json: String = json_mod.call_method1("dumps", (&parameters,))?.extract()?;
-        let parameters_schema: Value =
-            serde_json::from_str(&params_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let parameters_schema = json_bridge::py_to_json(parameters)?;
         let spec = ToolSpec {
             name,
             description: Some(description),
@@ -2679,8 +2646,8 @@ impl PyAgentEngine {
         };
         let callback = Arc::new(r#fn.clone_ref(py));
         let tool = Arc::new(PythonDictTool { spec, callback }) as Arc<dyn Tool>;
-        runtime()
-            .block_on(self.registry.register(tool))
+        let registry = Arc::clone(&self.registry);
+        py.detach(move || runtime().block_on(registry.register(tool)))
             .map_err(tool_error_to_py)
     }
 
@@ -2694,13 +2661,13 @@ impl PyAgentEngine {
         name: &str,
         error_strategy: &str,
     ) -> PyResult<()> {
-        let hook_stage = HookStage::from_str(stage).ok_or_else(|| {
+        let hook_stage = stage.parse::<HookStage>().map_err(|_| {
             PyValueError::new_err(format!(
                 "invalid stage {stage:?}; expected one of: pre_completion, post_completion, \
                  pre_tool, post_tool, on_retry, pre_batch_item, post_batch_item"
             ))
         })?;
-        let strategy = HookErrorStrategy::from_str(error_strategy).ok_or_else(|| {
+        let strategy = error_strategy.parse::<HookErrorStrategy>().map_err(|_| {
             PyValueError::new_err(format!(
                 "invalid error_strategy {error_strategy:?}; expected 'skip' or 'abort'"
             ))
@@ -2715,7 +2682,7 @@ impl PyAgentEngine {
             handler: Arc::new(python_hook),
         };
         let hooks = Arc::clone(&self.hooks);
-        runtime().block_on(hooks.add(hook_stage, config));
+        py.detach(move || runtime().block_on(hooks.add(hook_stage, config)));
         Ok(())
     }
 
@@ -2741,26 +2708,32 @@ impl PyAgentEngine {
         let cb = Arc::new(handler.clone_ref(py));
         let guardrails = Arc::clone(&self.guardrails);
         let name_s = name.to_string();
-        runtime().block_on(async {
-            for s in &stages {
-                let filter = match s {
-                    GuardrailStage::Input => PyGuardrailStageFilter::Input,
-                    GuardrailStage::Output => PyGuardrailStageFilter::Output,
-                };
-                let g = Arc::new(PythonGuardrail {
-                    callback: Arc::clone(&cb),
-                    stage_filter: filter,
-                    name: name_s.clone(),
-                }) as Arc<dyn GuardrailHandler>;
-                let config = GuardrailConfig {
-                    name: name_s.clone(),
-                    handler: g,
-                };
-                match s {
-                    GuardrailStage::Input => guardrails.add_input(config).await,
-                    GuardrailStage::Output => guardrails.add_output(config).await,
+        py.detach(move || {
+            runtime().block_on(async {
+                for s in &stages {
+                    let filter = if stages.len() == 2 {
+                        PyGuardrailStageFilter::Both
+                    } else {
+                        match s {
+                            GuardrailStage::Input => PyGuardrailStageFilter::Input,
+                            GuardrailStage::Output => PyGuardrailStageFilter::Output,
+                        }
+                    };
+                    let g = Arc::new(PythonGuardrail {
+                        callback: Arc::clone(&cb),
+                        stage_filter: filter,
+                        name: name_s.clone(),
+                    }) as Arc<dyn GuardrailHandler>;
+                    let config = GuardrailConfig {
+                        name: name_s.clone(),
+                        handler: g,
+                    };
+                    match s {
+                        GuardrailStage::Input => guardrails.add_input(config).await,
+                        GuardrailStage::Output => guardrails.add_output(config).await,
+                    }
                 }
-            }
+            });
         });
         Ok(())
     }
@@ -2856,9 +2829,12 @@ impl PyAgentEngine {
             async move {
                 let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
                 let consumer = tokio::task::spawn_blocking(move || {
-                    while let Some(delta) = rx.blocking_recv() {
+                    while let Some(first) = rx.blocking_recv() {
                         Python::attach(|py| {
-                            let _ = cb.call1(py, (delta,));
+                            let _ = cb.call1(py, (first,));
+                            while let Ok(next) = rx.try_recv() {
+                                let _ = cb.call1(py, (next,));
+                            }
                         });
                     }
                 });

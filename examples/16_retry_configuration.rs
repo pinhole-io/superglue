@@ -1,9 +1,10 @@
 //! Example 16: Retry configuration and backoff schedules.
 
-mod support;
+#[path = "support/model.rs"]
+mod model_support;
 
+use model_support::model;
 use superglue::http::RetryPolicy;
-use support::model;
 
 fn backoff_schedule(initial_ms: u64, multiplier: f64, max_ms: u64, retries: u32) -> Vec<u64> {
     let mut delays = Vec::new();

@@ -19,14 +19,12 @@ use crate::jni_base::{
 use super::jni_client::{jstring_to_rust, opt_request_id};
 
 fn messages_to_json(turns: &std::sync::Mutex<Vec<ChatMessage>>) -> String {
-    let g = match turns.lock() {
-        Ok(msgs) => match serde_json::to_value(&*msgs) {
-            Ok(v) => v,
-            Err(e) => return format!(r#"{{"error":"{e}"}}"#),
-        },
-        Err(e) => return format!(r#"{{"error":"{e}"}}"#),
-    };
-    g.to_string()
+    match turns.lock() {
+        Ok(msgs) => {
+            serde_json::to_string(&*msgs).unwrap_or_else(|e| format!(r#"{{"error":"{e}"}}"#))
+        }
+        Err(e) => format!(r#"{{"error":"{e}"}}"#),
+    }
 }
 
 #[unsafe(no_mangle)]

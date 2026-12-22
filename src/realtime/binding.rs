@@ -47,8 +47,18 @@ pub fn voice_config_from_json(
     json: &str,
     credentials: ProviderCredentials,
 ) -> Result<VoiceConfig, VoiceError> {
-    let raw: BindingVoiceConfig =
+    let value: Value =
         serde_json::from_str(json).map_err(|error| VoiceError::Config(error.to_string()))?;
+    voice_config_from_value(value, credentials)
+}
+
+/// Parse a binding voice config from an already-parsed JSON value.
+pub fn voice_config_from_value(
+    value: Value,
+    credentials: ProviderCredentials,
+) -> Result<VoiceConfig, VoiceError> {
+    let raw: BindingVoiceConfig =
+        serde_json::from_value(value).map_err(|error| VoiceError::Config(error.to_string()))?;
     let provider: ProviderId = raw
         .provider
         .parse()

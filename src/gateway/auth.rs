@@ -3,10 +3,11 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::num::NonZeroU32;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
+use chrono::{DateTime, Utc};
 use governor::{DefaultKeyedRateLimiter, Quota, RateLimiter};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -17,6 +18,7 @@ use crate::gateway::error::{GatewayError, GatewayResult};
 const AUTH_FAILURES_PER_MINUTE: u32 = 20;
 const AUTH_FAILURE_BURST: u32 = 10;
 const AUTH_LIMITER_RETAIN_THRESHOLD: usize = 4096;
+const MAX_AUTH_CACHE_ENTRIES: usize = 8192;
 
 /// Per-source-IP limiter for failed gateway authentication attempts.
 #[derive(Clone)]
@@ -59,13 +61,35 @@ impl AuthFailureLimiter {
 /// Cached virtual-key auth. Keyed by SHA-256 of the raw key.
 #[derive(Clone, Default)]
 pub(crate) struct AuthCache {
-    inner: Arc<Mutex<HashMap<[u8; 32], CachedAuth>>>,
+    inner: Arc<RwLock<HashMap<[u8; 32], CachedAuth>>>,
+}
+
+#[derive(Clone)]
+enum CachedExpiry {
+    Parsed(DateTime<Utc>),
+    Raw(String),
+}
+
+impl CachedExpiry {
+    fn from_raw(raw: String) -> Self {
+        match DateTime::parse_from_rfc3339(&raw) {
+            Ok(dt) => Self::Parsed(dt.with_timezone(&Utc)),
+            Err(_) => Self::Raw(raw),
+        }
+    }
+
+    fn is_past(&self, now: DateTime<Utc>) -> bool {
+        match self {
+            Self::Parsed(dt) => *dt <= now,
+            Self::Raw(raw) => raw.as_str() <= now.to_rfc3339().as_str(),
+        }
+    }
 }
 
 #[derive(Clone)]
 struct CachedAuth {
     context: AuthContext,
-    expires_at: Option<String>,
+    expires_at: Option<CachedExpiry>,
 }
 
 impl AuthCache {
@@ -74,25 +98,45 @@ impl AuthCache {
         Self::default()
     }
 
-    fn lock(&self) -> GatewayResult<MutexGuard<'_, HashMap<[u8; 32], CachedAuth>>> {
+    fn read(&self) -> GatewayResult<RwLockReadGuard<'_, HashMap<[u8; 32], CachedAuth>>> {
         self.inner
-            .lock()
+            .read()
+            .map_err(|_| GatewayError::Internal("auth cache lock poisoned".into()))
+    }
+
+    fn write(&self) -> GatewayResult<RwLockWriteGuard<'_, HashMap<[u8; 32], CachedAuth>>> {
+        self.inner
+            .write()
             .map_err(|_| GatewayError::Internal("auth cache lock poisoned".into()))
     }
 
     /// Return a cached context, `None` on miss. Rejects an expired cached key.
     pub(crate) fn get(&self, hash: &[u8; 32]) -> GatewayResult<Option<AuthContext>> {
-        let mut map = self.lock()?;
-        let Some(entry) = map.get(hash) else {
-            return Ok(None);
-        };
-        if let Some(expires_at) = entry.expires_at.as_deref()
-            && expiry_is_past(expires_at)
+        let now = Utc::now();
+        {
+            let map = self.read()?;
+            let Some(entry) = map.get(hash) else {
+                return Ok(None);
+            };
+            if !entry
+                .expires_at
+                .as_ref()
+                .is_some_and(|exp| exp.is_past(now))
+            {
+                return Ok(Some(entry.context.clone()));
+            }
+        }
+        let mut map = self.write()?;
+        if let Some(entry) = map.get(hash)
+            && entry
+                .expires_at
+                .as_ref()
+                .is_some_and(|exp| exp.is_past(now))
         {
             map.remove(hash);
             return Err(GatewayError::unauthorized("API key has expired"));
         }
-        Ok(Some(entry.context.clone()))
+        Ok(map.get(hash).map(|e| e.context.clone()))
     }
 
     pub(crate) fn insert(
@@ -101,19 +145,47 @@ impl AuthCache {
         context: AuthContext,
         expires_at: Option<String>,
     ) -> GatewayResult<()> {
-        self.lock()?.insert(
+        let mut map = self.write()?;
+        if map.len() >= MAX_AUTH_CACHE_ENTRIES && !map.contains_key(&hash) {
+            let now = Utc::now();
+            map.retain(|_, entry| {
+                !entry
+                    .expires_at
+                    .as_ref()
+                    .is_some_and(|exp| exp.is_past(now))
+            });
+            if map.len() >= MAX_AUTH_CACHE_ENTRIES {
+                map.clear();
+            }
+        }
+        map.insert(
             hash,
             CachedAuth {
                 context,
-                expires_at,
+                expires_at: expires_at.map(CachedExpiry::from_raw),
             },
         );
         Ok(())
     }
 
-    /// Drop every cached key. Call after admin key or user mutations.
+    /// Drop cached entries for one key id.
+    pub(crate) fn invalidate_key(&self, key_id: &str) -> GatewayResult<()> {
+        self.write()?
+            .retain(|_, entry| entry.context.key_id.as_deref() != Some(key_id));
+        Ok(())
+    }
+
+    /// Drop cached entries for one user id.
+    pub(crate) fn invalidate_user(&self, user_id: &str) -> GatewayResult<()> {
+        self.write()?
+            .retain(|_, entry| entry.context.user_id != user_id);
+        Ok(())
+    }
+
+    /// Drop every cached key.
+    #[cfg(test)]
     pub(crate) fn invalidate_all(&self) -> GatewayResult<()> {
-        self.lock()?.clear();
+        self.write()?.clear();
         Ok(())
     }
 }
@@ -177,8 +249,8 @@ pub fn parse_bearer(header_value: &str) -> Option<&str> {
         .map(str::trim)
 }
 
-/// Extract raw key from request headers (`X-Superglue-Key` preferred).
-pub fn extract_raw_key(headers: &axum::http::HeaderMap) -> GatewayResult<String> {
+/// Extract raw key slice from request headers (`X-Superglue-Key` preferred).
+pub fn extract_raw_key_str(headers: &axum::http::HeaderMap) -> GatewayResult<&str> {
     let superglue = headers.get("X-Superglue-Key").and_then(|v| v.to_str().ok());
     let authorization = headers
         .get(axum::http::header::AUTHORIZATION)
@@ -187,7 +259,6 @@ pub fn extract_raw_key(headers: &axum::http::HeaderMap) -> GatewayResult<String>
     superglue
         .or(authorization)
         .and_then(parse_bearer)
-        .map(str::to_string)
         .ok_or_else(|| GatewayError::unauthorized("missing API key"))
 }
 

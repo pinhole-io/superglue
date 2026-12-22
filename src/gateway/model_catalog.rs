@@ -2,7 +2,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
+use std::sync::Arc;
 
+use futures_util::future::join_all;
 use secrecy::ExposeSecret;
 use serde_json::{Value, json};
 use tracing::warn;
@@ -162,34 +164,75 @@ async fn assemble_model_list(
     }
 
     let mut windows = HashMap::new();
-    for provider in &fetch_providers {
-        match load_provider_models(http, credentials, *provider, cache).await {
+    let (provider_results, proxy_results, enrich_proxy_results, enrich_provider_results) = tokio::join!(
+        join_all(fetch_providers.iter().copied().map(|provider| async move {
+            (
+                provider,
+                load_provider_models_arc(http, credentials, provider, cache).await,
+            )
+        })),
+        join_all(fetch_proxy_slugs.iter().filter_map(|slug| {
+            proxies
+                .iter()
+                .find(|proxy| proxy.slug == *slug)
+                .map(|target| async move {
+                    (
+                        slug.as_str(),
+                        load_proxy_models_arc(proxy_http, target, cache).await,
+                    )
+                })
+        })),
+        join_all(
+            enrich_proxy_slugs
+                .difference(&fetch_proxy_slugs)
+                .filter_map(|slug| {
+                    proxies
+                        .iter()
+                        .find(|proxy| proxy.slug == *slug)
+                        .map(|target| async move {
+                            (
+                                slug.as_str(),
+                                load_proxy_models_arc(proxy_http, target, cache).await,
+                            )
+                        })
+                })
+        ),
+        join_all(
+            enrich_providers
+                .difference(&fetch_providers)
+                .copied()
+                .filter(|provider| credentials.has_key(*provider))
+                .map(|provider| async move {
+                    (
+                        provider,
+                        load_provider_models_arc(http, credentials, provider, cache).await,
+                    )
+                }),
+        ),
+    );
+
+    for (provider, res) in provider_results {
+        match res {
             Ok(models) if !models.is_empty() => {
                 record_windows(&models, &mut windows);
-                result.extend(models);
+                result.extend(models.iter().cloned());
             }
             _ => result.push(model_entry(&format!("{}:*", provider.as_str()))),
         }
     }
 
-    for slug in &fetch_proxy_slugs {
-        let Some(target) = proxies.iter().find(|proxy| proxy.slug == *slug) else {
-            continue;
-        };
-        match load_proxy_models(proxy_http, target, cache).await {
+    for (slug, res) in proxy_results {
+        match res {
             Ok(models) if !models.is_empty() => {
                 record_windows(&models, &mut windows);
-                result.extend(models);
+                result.extend(models.iter().cloned());
             }
             _ => result.push(model_entry(&format!("{slug}:*"))),
         }
     }
 
-    for slug in enrich_proxy_slugs.difference(&fetch_proxy_slugs) {
-        let Some(target) = proxies.iter().find(|proxy| proxy.slug == *slug) else {
-            continue;
-        };
-        match load_proxy_models(proxy_http, target, cache).await {
+    for (slug, res) in enrich_proxy_results {
+        match res {
             Ok(models) => record_windows(&models, &mut windows),
             Err(err) => warn!(
                 slug = %slug,
@@ -199,11 +242,8 @@ async fn assemble_model_list(
         }
     }
 
-    for provider in enrich_providers.difference(&fetch_providers) {
-        if !credentials.has_key(*provider) {
-            continue;
-        }
-        match load_provider_models(http, credentials, *provider, cache).await {
+    for (provider, res) in enrich_provider_results {
+        match res {
             Ok(models) => record_windows(&models, &mut windows),
             Err(err) => warn!(
                 provider = %provider,
@@ -229,21 +269,37 @@ async fn list_all_provider_models(
     cache: Option<&super::catalog_cache::ModelCatalogCache>,
     proxies: &[ProxyListTarget],
 ) -> GatewayResult<Vec<Value>> {
+    let (provider_results, proxy_results) = tokio::join!(
+        join_all(
+            ProviderId::ALL
+                .into_iter()
+                .filter(|provider| credentials.has_key(*provider))
+                .map(|provider| async move {
+                    (
+                        provider,
+                        load_provider_models_arc(http, credentials, provider, cache).await,
+                    )
+                }),
+        ),
+        join_all(proxies.iter().map(|target| async move {
+            (
+                target.slug.as_str(),
+                load_proxy_models_arc(proxy_http, target, cache).await,
+            )
+        })),
+    );
     let mut result = Vec::new();
-    for provider in ProviderId::ALL {
-        if !credentials.has_key(provider) {
-            continue;
-        }
-        match load_provider_models(http, credentials, provider, cache).await {
-            Ok(mut models) => result.append(&mut models),
+    for (provider, res) in provider_results {
+        match res {
+            Ok(models) => result.extend(models.iter().cloned()),
             Err(e) => warn!(provider = %provider, error = %e, "failed to list upstream models"),
         }
     }
-    for target in proxies {
-        match load_proxy_models(proxy_http, target, cache).await {
-            Ok(mut models) => result.append(&mut models),
+    for (slug, res) in proxy_results {
+        match res {
+            Ok(models) => result.extend(models.iter().cloned()),
             Err(err) => warn!(
-                slug = %target.slug,
+                slug = %slug,
                 error = %err,
                 "failed to list proxy models"
             ),
@@ -265,15 +321,15 @@ fn proxy_slug_for_literal(pattern: &str, proxies: &[ProxyListTarget]) -> Option<
         .map(|proxy| proxy.slug.clone())
 }
 
-async fn load_proxy_models(
+async fn load_proxy_models_arc(
     http: &HttpClient,
     target: &ProxyListTarget,
     cache: Option<&super::catalog_cache::ModelCatalogCache>,
-) -> GatewayResult<Vec<Value>> {
+) -> GatewayResult<Arc<Vec<Value>>> {
     if let Some(cache) = cache {
-        return cache.proxy_models(http, target).await;
+        return cache.proxy_models_arc(http, target).await;
     }
-    fetch_proxy_models(http, target).await
+    Ok(Arc::new(fetch_proxy_models(http, target).await?))
 }
 
 pub(crate) async fn fetch_proxy_models(
@@ -315,16 +371,18 @@ pub(crate) async fn fetch_proxy_models(
         .collect())
 }
 
-async fn load_provider_models(
+async fn load_provider_models_arc(
     http: &HttpClient,
     credentials: &ProviderCredentials,
     provider: ProviderId,
     cache: Option<&super::catalog_cache::ModelCatalogCache>,
-) -> GatewayResult<Vec<Value>> {
+) -> GatewayResult<Arc<Vec<Value>>> {
     if let Some(cache) = cache {
-        return cache.provider_models(http, credentials, provider).await;
+        return cache.provider_models_arc(http, credentials, provider).await;
     }
-    fetch_provider_models(http, credentials, provider).await
+    Ok(Arc::new(
+        fetch_provider_models(http, credentials, provider).await?,
+    ))
 }
 
 pub(crate) async fn fetch_provider_models(
@@ -454,17 +512,32 @@ async fn fetch_bedrock_models(
     let bearer = format!("Bearer {}", key.expose_secret());
     let headers = [("Authorization", bearer.as_str())];
 
-    let foundation_bytes = http
-        .get_with_headers(&foundation_models_url(&hosts.control), Some(&headers))
-        .await
-        .map_err(|error| GatewayError::upstream(error.to_string()))?;
+    let foundation_url = foundation_models_url(&hosts.control);
+    let first_profiles_url = inference_profiles_url(&hosts.control, None)
+        .map_err(|_| GatewayError::upstream("invalid inference profile page token"))?;
+
+    let (foundation_res, first_page_res) = tokio::join!(
+        http.get_with_headers(&foundation_url, Some(&headers)),
+        http.get_with_headers(&first_profiles_url, Some(&headers)),
+    );
+    let foundation_bytes =
+        foundation_res.map_err(|error| GatewayError::upstream(error.to_string()))?;
     let foundation: Value = serde_json::from_slice(&foundation_bytes)
         .map_err(|error| GatewayError::Internal(format!("invalid models JSON: {error}")))?;
 
-    let mut profile_pages = Vec::new();
-    let mut token = None;
-    for _ in 0..MAX_PROFILE_PAGES {
-        let url = inference_profiles_url(&hosts.control, token.as_deref())
+    let first_page_bytes =
+        first_page_res.map_err(|error| GatewayError::upstream(error.to_string()))?;
+    let first_page: Value = serde_json::from_slice(&first_page_bytes)
+        .map_err(|error| GatewayError::Internal(format!("invalid models JSON: {error}")))?;
+    let mut token = page_token(&first_page)
+        .map_err(|_| GatewayError::upstream("invalid inference profile page token"))?;
+    let mut profile_pages = vec![first_page];
+
+    for _ in 1..MAX_PROFILE_PAGES {
+        let Some(next) = token.as_deref() else {
+            break;
+        };
+        let url = inference_profiles_url(&hosts.control, Some(next))
             .map_err(|_| GatewayError::upstream("invalid inference profile page token"))?;
         let bytes = http
             .get_with_headers(&url, Some(&headers))
@@ -474,11 +547,7 @@ async fn fetch_bedrock_models(
             .map_err(|error| GatewayError::Internal(format!("invalid models JSON: {error}")))?;
         token = page_token(&page)
             .map_err(|_| GatewayError::upstream("invalid inference profile page token"))?;
-        let done = token.is_none();
         profile_pages.push(page);
-        if done {
-            break;
-        }
     }
 
     let models = catalog_models(&foundation, &profile_pages)
@@ -503,7 +572,9 @@ pub async fn fetch_provider_models_for_status(
     provider: ProviderId,
     cache: &super::catalog_cache::ModelCatalogCache,
 ) -> GatewayResult<u32> {
-    let models = cache.provider_models(http, credentials, provider).await?;
+    let models = cache
+        .provider_models_arc(http, credentials, provider)
+        .await?;
     Ok(u32::try_from(models.len()).unwrap_or(u32::MAX))
 }
 

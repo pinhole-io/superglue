@@ -51,6 +51,17 @@ pub trait AuditStore: Send + Sync + std::fmt::Debug {
     /// Append one step. The store assigns `seq`.
     async fn append(&self, transition: proto::WorkflowTransition) -> Result<(), AuditError>;
 
+    /// Append a batch of steps in order.
+    async fn append_batch(
+        &self,
+        transitions: Vec<proto::WorkflowTransition>,
+    ) -> Result<(), AuditError> {
+        for transition in transitions {
+            self.append(transition).await?;
+        }
+        Ok(())
+    }
+
     /// Store a finished run record.
     async fn insert(&self, record: proto::RunRecord) -> Result<(), AuditError>;
 
@@ -78,10 +89,16 @@ impl PartialRuns {
     }
 }
 
+#[derive(Debug, Default)]
+struct StoredRecords {
+    by_id: HashMap<String, proto::RunRecord>,
+    order: VecDeque<String>,
+}
+
 /// In-memory store of completed run records and the steps of unfinished runs.
 #[derive(Debug)]
 pub struct MemoryRunStore {
-    records: RwLock<VecDeque<proto::RunRecord>>,
+    records: RwLock<StoredRecords>,
     partial: RwLock<PartialRuns>,
     max_capacity: Option<usize>,
 }
@@ -89,23 +106,23 @@ pub struct MemoryRunStore {
 impl MemoryRunStore {
     pub fn new(max_capacity: Option<usize>) -> Self {
         MemoryRunStore {
-            records: RwLock::new(VecDeque::new()),
+            records: RwLock::new(StoredRecords::default()),
             partial: RwLock::new(PartialRuns::default()),
             max_capacity,
         }
     }
 
     pub async fn clear(&self) {
-        self.records.write().await.clear();
+        *self.records.write().await = StoredRecords::default();
         *self.partial.write().await = PartialRuns::default();
     }
 
     pub async fn len(&self) -> usize {
-        self.records.read().await.len()
+        self.records.read().await.by_id.len()
     }
 
     pub async fn is_empty(&self) -> bool {
-        self.records.read().await.is_empty()
+        self.records.read().await.by_id.is_empty()
     }
 }
 
@@ -131,22 +148,56 @@ impl AuditStore for MemoryRunStore {
         Ok(())
     }
 
+    async fn append_batch(
+        &self,
+        transitions: Vec<proto::WorkflowTransition>,
+    ) -> Result<(), AuditError> {
+        if transitions.is_empty() {
+            return Ok(());
+        }
+        let cap = self.max_capacity.unwrap_or(MAX_PARTIAL_RUNS).max(1);
+        let mut partial = self.partial.write().await;
+        for mut transition in transitions {
+            if !partial.by_id.contains_key(&transition.request_id) {
+                while partial.order.len() >= cap {
+                    if let Some(oldest) = partial.order.pop_front() {
+                        partial.by_id.remove(&oldest);
+                    }
+                }
+                partial.order.push_back(transition.request_id.clone());
+            }
+            let steps = partial
+                .by_id
+                .entry(transition.request_id.clone())
+                .or_default();
+            transition.seq = u32::try_from(steps.len()).unwrap_or(u32::MAX);
+            steps.push(transition);
+        }
+        Ok(())
+    }
+
     async fn insert(&self, record: proto::RunRecord) -> Result<(), AuditError> {
         self.partial.write().await.remove(&record.request_id);
-        let mut deque = self.records.write().await;
-        if let Some(cap) = self.max_capacity {
-            while deque.len() >= cap {
-                deque.pop_front();
+        let mut stored = self.records.write().await;
+        if !stored.by_id.contains_key(&record.request_id) {
+            if let Some(cap) = self.max_capacity {
+                while stored.by_id.len() >= cap {
+                    let Some(oldest) = stored.order.pop_front() else {
+                        break;
+                    };
+                    stored.by_id.remove(&oldest);
+                }
             }
+            stored.order.push_back(record.request_id.clone());
         }
-        deque.push_back(record);
+        stored.by_id.insert(record.request_id.clone(), record);
         Ok(())
     }
 
     async fn get(&self, request_id: &str) -> Option<proto::RunRecord> {
         {
-            let deque = self.records.read().await;
-            if let Some(record) = deque.iter().find(|record| record.request_id == request_id) {
+            let stored = self.records.read().await;
+            if let Some(record) = stored.by_id.get(request_id) {
                 return Some(record.clone());
             }
         }
@@ -158,7 +209,12 @@ impl AuditStore for MemoryRunStore {
     }
 
     async fn list(&self) -> Vec<proto::RunRecord> {
-        self.records.read().await.iter().cloned().collect()
+        let stored = self.records.read().await;
+        stored
+            .order
+            .iter()
+            .filter_map(|id| stored.by_id.get(id).cloned())
+            .collect()
     }
 }
 
@@ -240,35 +296,36 @@ impl RunRecorder {
         let store = Arc::clone(&self.store);
         let logged = Arc::clone(&self.logged);
         let options_json = options_snapshot(options);
-        TransitionLog::new(move |note: TransitionNote| {
-            let store = Arc::clone(&store);
-            let logged = Arc::clone(&logged);
-            let options_json = options_json.clone();
-            Box::pin(async move {
-                let kind = match note.kind {
-                    TransitionKind::RunStarted => {
-                        set_logged(&logged, &note.request_id, Some(0));
-                        proto::WorkflowTransitionKind::RunStarted
+        let store_batch = Arc::clone(&store);
+        let logged_batch = Arc::clone(&logged);
+        let options_json_batch = options_json.clone();
+        TransitionLog::with_batch(
+            move |note: TransitionNote| {
+                let store = Arc::clone(&store);
+                let logged = Arc::clone(&logged);
+                let options_json = options_json.clone();
+                Box::pin(async move {
+                    let transition = transition_from_note(&logged, &options_json, note);
+                    if let Err(error) = store.append(transition).await {
+                        tracing::warn!("audit transition append failed: {error}");
                     }
-                    TransitionKind::MessageAppended => {
-                        bump_logged(&logged, &note.request_id);
-                        proto::WorkflowTransitionKind::MessageAppended
+                })
+            },
+            move |notes: Vec<TransitionNote>| {
+                let store = Arc::clone(&store_batch);
+                let logged = Arc::clone(&logged_batch);
+                let options_json = options_json_batch.clone();
+                Box::pin(async move {
+                    let transitions: Vec<proto::WorkflowTransition> = notes
+                        .into_iter()
+                        .map(|note| transition_from_note(&logged, &options_json, note))
+                        .collect();
+                    if let Err(error) = store.append_batch(transitions).await {
+                        tracing::warn!("audit transition batch append failed: {error}");
                     }
-                };
-                let transition = proto::WorkflowTransition {
-                    request_id: note.request_id,
-                    kind: kind as i32,
-                    timestamp_ms: now_ms(),
-                    message: note.message.as_ref().map(chat_message_to_proto),
-                    options_json: (kind == proto::WorkflowTransitionKind::RunStarted)
-                        .then_some(options_json),
-                    ..Default::default()
-                };
-                if let Err(error) = store.append(transition).await {
-                    tracing::warn!("audit transition append failed: {error}");
-                }
-            })
-        })
+                })
+            },
+        )
     }
 
     pub async fn finish(
@@ -305,25 +362,28 @@ impl RunRecorder {
     ) {
         let (events, process_events) = self.drain_buffers(&request_id).await;
         if let Some(logged) = set_logged(&self.logged, &request_id, None) {
-            for message in unlogged_tail(&messages, logged) {
-                self.append_logged(proto::WorkflowTransition {
+            let tail = unlogged_tail(&messages, logged);
+            let mut batch = Vec::with_capacity(tail.len() + 1);
+            for message in tail {
+                batch.push(proto::WorkflowTransition {
                     request_id: request_id.clone(),
                     kind: proto::WorkflowTransitionKind::MessageAppended as i32,
                     timestamp_ms: finished_at_ms,
                     message: Some(message.clone()),
                     ..Default::default()
-                })
-                .await;
+                });
             }
-            self.append_logged(proto::WorkflowTransition {
+            batch.push(proto::WorkflowTransition {
                 request_id: request_id.clone(),
                 kind: proto::WorkflowTransitionKind::RunFinished as i32,
                 timestamp_ms: finished_at_ms,
                 outcome: Some(outcome.clone()),
                 previous_response_id: meta.previous_response_id.clone(),
                 ..Default::default()
-            })
-            .await;
+            });
+            if let Err(error) = self.store.append_batch(batch).await {
+                tracing::warn!("audit transition batch append failed: {error}");
+            }
         }
         let record = proto::RunRecord {
             request_id,
@@ -467,6 +527,32 @@ impl RunRecorder {
 }
 
 /// Set or clear the logged-message count for a run. Returns the previous count.
+fn transition_from_note(
+    logged: &Mutex<HashMap<String, usize>>,
+    options_json: &str,
+    note: TransitionNote,
+) -> proto::WorkflowTransition {
+    let kind = match note.kind {
+        TransitionKind::RunStarted => {
+            set_logged(logged, &note.request_id, Some(0));
+            proto::WorkflowTransitionKind::RunStarted
+        }
+        TransitionKind::MessageAppended => {
+            bump_logged(logged, &note.request_id);
+            proto::WorkflowTransitionKind::MessageAppended
+        }
+    };
+    proto::WorkflowTransition {
+        request_id: note.request_id,
+        kind: kind as i32,
+        timestamp_ms: now_ms(),
+        message: note.message.as_ref().map(chat_message_to_proto),
+        options_json: (kind == proto::WorkflowTransitionKind::RunStarted)
+            .then(|| options_json.to_string()),
+        ..Default::default()
+    }
+}
+
 fn set_logged(
     logged: &Mutex<HashMap<String, usize>>,
     request_id: &str,
@@ -768,7 +854,7 @@ pub fn completion_outcome_to_proto(o: &CompletionOutcome) -> proto::CompletionOu
     proto::CompletionOutcome {
         content: o.content.clone(),
         rounds: o.rounds,
-        usage: o.usage.clone(),
+        usage: o.usage,
         finish_reason: o.finish_reason.clone(),
     }
 }
@@ -778,7 +864,7 @@ pub fn response_outcome_to_proto(o: &responses::ResponseOutcome) -> proto::Compl
     proto::CompletionOutcome {
         content: o.content.clone(),
         rounds: o.rounds,
-        usage: o.usage.clone(),
+        usage: o.usage,
         finish_reason: None,
     }
 }
@@ -850,15 +936,15 @@ pub fn resume_context_from_record(
     if let Some(re) = stored.get("reasoning_effort").and_then(|v| v.as_str()) {
         options.reasoning_effort = Some(re.to_string());
     }
-    if let Some(extra) = stored.get("extra_json") {
-        if extra.is_object() {
-            options.extra_json = Some(extra.clone());
-        }
+    if let Some(extra) = stored.get("extra_json")
+        && extra.is_object()
+    {
+        options.extra_json = Some(extra.clone());
     }
-    if let Some(model) = &record.model_used {
-        if !model.is_empty() {
-            options.model = model.clone();
-        }
+    if let Some(model) = &record.model_used
+        && !model.is_empty()
+    {
+        options.model = model.clone();
     }
 
     Ok(ResumeContext {

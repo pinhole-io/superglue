@@ -12,7 +12,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
 use superglue::providers::ProviderCredentials;
 use superglue::realtime::{
-    VoiceError, VoiceEvent, VoiceSession, voice_config_from_json, voice_event_audio,
+    VoiceError, VoiceEvent, VoiceSession, voice_config_from_value, voice_event_audio,
     voice_event_json,
 };
 
@@ -33,8 +33,8 @@ pub(crate) fn connect(
     config: Bound<'_, PyAny>,
     on_event: Py<PyAny>,
 ) -> PyResult<PyVoiceSession> {
-    let config_json = py_to_json(py, config)?.to_string();
-    let config = voice_config_from_json(&config_json, credentials).map_err(voice_error)?;
+    let config_value = py_to_json(config)?;
+    let config = voice_config_from_value(config_value, credentials).map_err(voice_error)?;
     let (session, mut events) = py
         .detach(|| runtime().block_on(VoiceSession::connect(config)))
         .map_err(voice_error)?;
@@ -112,7 +112,7 @@ impl PyVoiceSession {
         call_id: String,
         output: Bound<'_, PyAny>,
     ) -> PyResult<()> {
-        let output = py_to_json(py, output)?;
+        let output = py_to_json(output)?;
         self.command(py, |session| async move {
             session.submit_tool_result(call_id, output).await?;
             session.create_response().await

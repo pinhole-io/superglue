@@ -5,14 +5,18 @@
 //! Safety, tone, and coverage then judge that reply in one wave.
 //! Safety chooses a holding reply or a final reply that can use the other verdicts.
 
-mod support;
+#[path = "support/base_url.rs"]
+mod base_url_support;
+#[path = "support/model.rs"]
+mod model_support;
 
+use base_url_support::base_url;
+use model_support::model;
 use serde_json::json;
 use superglue::agents::AgentSpec;
 use superglue::graph::Graph;
 use superglue::judge::{JudgeBuilder, OnError};
 use superglue::providers::ProviderId;
-use support::{base_url, model};
 
 const TICKET: &str = "Hi, I've been trying to connect my Stripe account for 3 days and it keeps failing. I'm losing sales. Please help ASAP.";
 

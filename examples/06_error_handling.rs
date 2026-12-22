@@ -1,10 +1,17 @@
 //! Example 06: Error handling — bad API key, failing tool, success path.
 
-mod support;
+#[path = "support/api_key.rs"]
+mod api_key;
+#[path = "support/fn_tool.rs"]
+mod fn_tool;
+#[path = "support/model.rs"]
+mod model_support;
 
+use api_key::require_api_key;
+use fn_tool::FnTool;
+use model_support::model;
 use serde_json::json;
 use superglue::tools::ToolSpec;
-use support::{FnTool, model, require_api_key};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {

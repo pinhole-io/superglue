@@ -174,12 +174,13 @@ async fn proxy_embedding(
         false,
     )
     .await?;
-    let model = body.model.clone();
-    let master = state.config.master_key_exposed().to_string();
-    let target = state
-        .db
-        .run_blocking(move |db| proxy_provider::load_proxy_target(db, &master, &model))
-        .await?;
+    let target = proxy_provider::load_proxy_target_cached(
+        &state.proxy_cache,
+        &state.db,
+        state.config.master_key_exposed(),
+        &body.model,
+    )
+    .await?;
     let upstream = embedding_upstream_body(&body, &target);
     let url = proxy_provider::join_proxy_url(&target.base_url, "/v1/embeddings");
     let bearer = proxy_provider::authorization_value(&target);

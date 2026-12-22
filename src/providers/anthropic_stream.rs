@@ -1,7 +1,9 @@
 //! Anthropic Messages API SSE event accumulation.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
+use serde::Deserialize;
 use serde_json::Value;
 
 use crate::openai::{FunctionCall, ToolCall};
@@ -17,6 +19,85 @@ pub struct AnthropicStreamAccumulator {
     blocks: BTreeMap<u32, StreamBlock>,
     finish_reason: Option<String>,
     usage: Option<proto::Usage>,
+    terminal: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct AnthropicSseEvent<'a> {
+    #[serde(borrow, rename = "type", default)]
+    event_type: Cow<'a, str>,
+    #[serde(default)]
+    index: u32,
+    #[serde(default)]
+    message: Option<AnthropicSseMessage>,
+    #[serde(borrow, default)]
+    content_block: Option<AnthropicSseContentBlock<'a>>,
+    #[serde(borrow, default)]
+    delta: Option<AnthropicSseDelta<'a>>,
+    #[serde(default)]
+    usage: Option<AnthropicSseUsage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AnthropicSseMessage {
+    #[serde(default)]
+    usage: Option<AnthropicSseUsage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AnthropicSseUsage {
+    #[serde(default)]
+    input_tokens: u32,
+    #[serde(default)]
+    output_tokens: u32,
+    #[serde(default)]
+    cache_read_input_tokens: Option<u32>,
+}
+
+impl AnthropicSseUsage {
+    fn into_proto_usage(self) -> proto::Usage {
+        crate::usage::usage_from_breakdown(crate::usage::UsageBreakdown {
+            prompt_tokens: self.input_tokens,
+            completion_tokens: self.output_tokens,
+            total_tokens: None,
+            cached_tokens: self.cache_read_input_tokens.filter(|&n| n > 0),
+            reasoning_tokens: None,
+        })
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct AnthropicSseContentBlock<'a> {
+    #[serde(borrow, rename = "type", default)]
+    block_type: Cow<'a, str>,
+    #[serde(borrow, default)]
+    id: Cow<'a, str>,
+    #[serde(borrow, default)]
+    name: Cow<'a, str>,
+    #[serde(borrow, default)]
+    thinking: Cow<'a, str>,
+    #[serde(borrow, default)]
+    signature: Cow<'a, str>,
+    #[serde(borrow, default)]
+    data: Cow<'a, str>,
+    #[serde(borrow, default)]
+    text: Cow<'a, str>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AnthropicSseDelta<'a> {
+    #[serde(borrow, rename = "type", default)]
+    delta_type: Cow<'a, str>,
+    #[serde(borrow, default)]
+    text: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    thinking: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    signature: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    partial_json: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    stop_reason: Option<Cow<'a, str>>,
 }
 
 #[derive(Debug)]
@@ -52,69 +133,69 @@ impl AnthropicStreamAccumulator {
         data: &str,
     ) -> Result<Option<AnthropicStreamDelta>, serde_json::Error> {
         if data == "[DONE]" {
+            self.terminal = true;
             return Ok(None);
         }
-        let v: Value = serde_json::from_str(data)?;
-        let event_type = v.get("type").and_then(|t| t.as_str()).unwrap_or_default();
-        match event_type {
+        let ev: AnthropicSseEvent<'_> = serde_json::from_str(data)?;
+        match ev.event_type.as_ref() {
             "message_start" => {
-                if let Some(u) = v.get("message").and_then(|m| m.get("usage")) {
-                    self.usage = super::anthropic::usage_from_anthropic_json(u);
+                if let Some(u) = ev.message.and_then(|m| m.usage) {
+                    self.usage = Some(u.into_proto_usage());
                 }
             }
             "content_block_start" => {
-                let index = v.get("index").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
-                let block = v.get("content_block");
-                self.start_block(index, block);
+                if let Some(block) = ev.content_block {
+                    self.start_block_typed(ev.index, block);
+                }
             }
             "content_block_delta" => {
-                let index = v.get("index").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
-                let delta = v.get("delta");
-                let delta_type = delta
-                    .and_then(|d| d.get("type"))
-                    .and_then(|t| t.as_str())
-                    .unwrap_or_default();
-                if delta_type == "text_delta"
-                    && let Some(t) = delta.and_then(|d| d.get("text")).and_then(|x| x.as_str())
-                {
-                    self.push_text(index, t);
-                    return Ok(Some(AnthropicStreamDelta::Text(t.to_string())));
-                } else if delta_type == "thinking_delta"
-                    && let Some(t) = delta
-                        .and_then(|d| d.get("thinking"))
-                        .and_then(|x| x.as_str())
-                {
-                    self.push_thinking(index, t);
-                    return Ok(Some(AnthropicStreamDelta::Thinking(t.to_string())));
-                } else if delta_type == "signature_delta"
-                    && let Some(sig) = delta
-                        .and_then(|d| d.get("signature"))
-                        .and_then(|x| x.as_str())
-                {
-                    self.push_signature(index, sig);
-                } else if delta_type == "input_json_delta"
-                    && let Some(p) = delta
-                        .and_then(|d| d.get("partial_json"))
-                        .and_then(|x| x.as_str())
-                {
-                    self.push_tool_json(index, p);
+                if let Some(delta) = ev.delta {
+                    match delta.delta_type.as_ref() {
+                        "text_delta" => {
+                            if let Some(t) = delta.text {
+                                self.push_text(ev.index, &t);
+                                return Ok(Some(AnthropicStreamDelta::Text(t.into_owned())));
+                            }
+                        }
+                        "thinking_delta" => {
+                            if let Some(t) = delta.thinking {
+                                self.push_thinking(ev.index, &t);
+                                return Ok(Some(AnthropicStreamDelta::Thinking(t.into_owned())));
+                            }
+                        }
+                        "signature_delta" => {
+                            if let Some(sig) = delta.signature {
+                                self.push_signature(ev.index, &sig);
+                            }
+                        }
+                        "input_json_delta" => {
+                            if let Some(p) = delta.partial_json {
+                                self.push_tool_json(ev.index, &p);
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             }
             "message_delta" => {
-                if let Some(sr) = v
-                    .get("delta")
-                    .and_then(|d| d.get("stop_reason"))
-                    .and_then(|x| x.as_str())
-                {
-                    self.finish_reason = Some(sr.to_string());
+                if let Some(sr) = ev.delta.and_then(|d| d.stop_reason) {
+                    self.finish_reason = Some(sr.into_owned());
                 }
-                if let Some(u) = v.get("usage") {
-                    self.usage = super::anthropic::usage_from_anthropic_json(u);
+                if let Some(u) = ev.usage {
+                    self.usage = Some(u.into_proto_usage());
                 }
+            }
+            "message_stop" => {
+                self.terminal = true;
             }
             _ => {}
         }
         Ok(None)
+    }
+
+    #[must_use]
+    pub fn is_terminal(&self) -> bool {
+        self.terminal
     }
 
     /// True when this SSE frame ends the message, so readers can stop instead of
@@ -127,13 +208,8 @@ impl AnthropicStreamAccumulator {
         if !data.contains("message_stop") {
             return false;
         }
-        serde_json::from_str::<Value>(data)
-            .ok()
-            .and_then(|v| {
-                v.get("type")
-                    .and_then(|t| t.as_str())
-                    .map(|t| t == "message_stop")
-            })
+        serde_json::from_str::<AnthropicSseEvent<'_>>(data)
+            .map(|ev| ev.event_type == "message_stop")
             .unwrap_or(false)
     }
 
@@ -145,17 +221,16 @@ impl AnthropicStreamAccumulator {
         if data == "[DONE]" || !data.contains("usage") {
             return Ok(());
         }
-        let v: Value = serde_json::from_str(data)?;
-        let event_type = v.get("type").and_then(|t| t.as_str()).unwrap_or_default();
-        match event_type {
+        let ev: AnthropicSseEvent<'_> = serde_json::from_str(data)?;
+        match ev.event_type.as_ref() {
             "message_start" => {
-                if let Some(u) = v.get("message").and_then(|m| m.get("usage")) {
-                    *usage = super::anthropic::usage_from_anthropic_json(u);
+                if let Some(u) = ev.message.and_then(|m| m.usage) {
+                    *usage = Some(u.into_proto_usage());
                 }
             }
             "message_delta" => {
-                if let Some(u) = v.get("usage") {
-                    *usage = super::anthropic::usage_from_anthropic_json(u);
+                if let Some(u) = ev.usage {
+                    *usage = Some(u.into_proto_usage());
                 }
             }
             _ => {}
@@ -168,39 +243,19 @@ impl AnthropicStreamAccumulator {
         &self.thinking
     }
 
-    fn start_block(&mut self, index: u32, block: Option<&Value>) {
-        let block_type = block
-            .and_then(|b| b.get("type"))
-            .and_then(|t| t.as_str())
-            .unwrap_or_default();
-        match block_type {
+    fn start_block_typed(&mut self, index: u32, block: AnthropicSseContentBlock<'_>) {
+        match block.block_type.as_ref() {
             "tool_use" => {
                 let entry = PartialToolBlock {
-                    id: block
-                        .and_then(|b| b.get("id"))
-                        .and_then(|x| x.as_str())
-                        .unwrap_or_default()
-                        .to_string(),
-                    name: block
-                        .and_then(|b| b.get("name"))
-                        .and_then(|x| x.as_str())
-                        .unwrap_or_default()
-                        .to_string(),
+                    id: block.id.into_owned(),
+                    name: block.name.into_owned(),
                     ..Default::default()
                 };
                 self.blocks.insert(index, StreamBlock::Tool(entry));
             }
             "thinking" => {
-                let thinking = block
-                    .and_then(|b| b.get("thinking"))
-                    .and_then(|x| x.as_str())
-                    .unwrap_or_default()
-                    .to_string();
-                let signature = block
-                    .and_then(|b| b.get("signature"))
-                    .and_then(|x| x.as_str())
-                    .unwrap_or_default()
-                    .to_string();
+                let thinking = block.thinking.into_owned();
+                let signature = block.signature.into_owned();
                 if !thinking.is_empty() {
                     self.thinking.push_str(&thinking);
                 }
@@ -213,20 +268,16 @@ impl AnthropicStreamAccumulator {
                 );
             }
             "redacted_thinking" => {
-                let data = block
-                    .and_then(|b| b.get("data"))
-                    .and_then(|x| x.as_str())
-                    .unwrap_or_default()
-                    .to_string();
-                self.blocks.insert(index, StreamBlock::Redacted { data });
+                self.blocks.insert(
+                    index,
+                    StreamBlock::Redacted {
+                        data: block.data.into_owned(),
+                    },
+                );
             }
             "text" => {
-                let text = block
-                    .and_then(|b| b.get("text"))
-                    .and_then(|x| x.as_str())
-                    .unwrap_or_default()
-                    .to_string();
-                self.blocks.insert(index, StreamBlock::Text(text));
+                self.blocks
+                    .insert(index, StreamBlock::Text(block.text.into_owned()));
             }
             _ => {}
         }
@@ -290,6 +341,14 @@ impl AnthropicStreamAccumulator {
 
     #[must_use]
     pub fn into_round_outcome(self) -> super::adapter::StreamRoundOutcome {
+        self.into_round_outcome_with_thinking().0
+    }
+
+    #[must_use]
+    pub fn into_round_outcome_with_thinking(
+        mut self,
+    ) -> (super::adapter::StreamRoundOutcome, String) {
+        let thinking = std::mem::take(&mut self.thinking);
         let mut tool_calls = Vec::new();
         let mut provider_blocks = Vec::new();
         let mut text = String::new();
@@ -323,22 +382,22 @@ impl AnthropicStreamAccumulator {
                         .push(serde_json::json!({"type": "redacted_thinking", "data": data}));
                 }
                 StreamBlock::Tool(tool) => {
-                    tool_calls.push(ToolCall {
-                        id: tool.id.clone(),
-                        kind: "function".to_string(),
-                        function: FunctionCall {
-                            name: tool.name.clone(),
-                            arguments: tool.partial_json.clone(),
-                        },
-                    });
                     let input: Value = serde_json::from_str(&tool.partial_json)
                         .unwrap_or_else(|_| serde_json::json!({}));
                     provider_blocks.push(serde_json::json!({
                         "type": "tool_use",
-                        "id": tool.id,
-                        "name": tool.name,
+                        "id": tool.id.clone(),
+                        "name": tool.name.clone(),
                         "input": input,
                     }));
+                    tool_calls.push(ToolCall {
+                        id: tool.id,
+                        kind: "function".to_string(),
+                        function: FunctionCall {
+                            name: tool.name,
+                            arguments: tool.partial_json,
+                        },
+                    });
                 }
             }
         }
@@ -353,17 +412,20 @@ impl AnthropicStreamAccumulator {
                 }
             })
         };
-        super::adapter::StreamRoundOutcome {
-            content: text,
-            tool_calls,
-            finish_reason,
-            usage: self.usage,
-            provider_blocks: if provider_blocks.is_empty() {
-                None
-            } else {
-                Some(provider_blocks)
+        (
+            super::adapter::StreamRoundOutcome {
+                content: text,
+                tool_calls,
+                finish_reason,
+                usage: self.usage,
+                provider_blocks: if provider_blocks.is_empty() {
+                    None
+                } else {
+                    Some(provider_blocks)
+                },
             },
-        }
+            thinking,
+        )
     }
 }
 

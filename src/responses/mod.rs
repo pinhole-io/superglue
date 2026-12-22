@@ -1,5 +1,7 @@
 //! OpenAI Responses API (`POST /v1/responses`) with tool loop and `previous_response_id` threading.
 
+use std::borrow::Cow;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -12,12 +14,13 @@ use thiserror::Error;
 use tracing::instrument;
 
 use crate::chat::{
-    ChatError, ChatOptions, DispatchCtx, StreamToolOutcome, condense_tool_round,
-    conversation_messages_for_client, credentials_for, dispatch_one, effective_system_prompt,
-    estimate_context_chars, fail_partial, injected_system_prefix_count, log_prefix_guard,
-    maybe_summarize_messages, messages_with_volatile_suffix, new_tool_loop_guard,
-    notify_llm_payload, observation_hook_ctx, prepend_system_messages, refresh_available_tools,
-    resolve_tool_route, should_retry_stalled_stream_round, stream_tools, user_context_for_route,
+    ChatError, ChatOptions, DispatchCtx, StreamCallbacks, StreamToolHandlers, StreamToolOutcome,
+    condense_tool_round, conversation_messages_for_client, credentials_for, dispatch_one,
+    effective_system_prompt, estimate_context_chars, fail_partial, injected_system_prefix_count,
+    into_conversation_messages_for_client, log_prefix_guard, maybe_summarize_messages,
+    messages_with_volatile_suffix, new_tool_loop_guard, notify_llm_payload, observation_hook_ctx,
+    prepend_system_messages, refresh_available_tools, resolve_tool_route,
+    should_retry_stalled_stream_round, stream_tools, user_context_for_route,
 };
 use crate::costing::apply_resolved_cost_usd;
 use crate::events::{ProcessEvent, ProcessEventKind, StatusEmitter, emit_safe};
@@ -25,11 +28,11 @@ use crate::guardrails::{GuardrailError, GuardrailOutcome, GuardrailRegistry, Gua
 use crate::hooks::{HookRegistry, HookStage};
 use crate::http::{
     HttpClient,
-    sse::{HeartbeatAction, HeartbeatWatch, SseParser},
+    sse::{HeartbeatAction, HeartbeatWatch, SseCallbackError, SseParser},
 };
 use crate::openai::ChatCompletionChunk;
 use crate::openai::{
-    ChatMessage, ContentPart, FunctionCall, ImageDetail, MessageContent, ToolCall, ToolChoice,
+    ChatMessage, ContentPart, FunctionCall, ImageDetail, MessageContent, ToolCall,
 };
 use crate::proto;
 use crate::tools::{
@@ -184,6 +187,24 @@ impl From<TaggedResponseInput> for ResponseInputItem {
     }
 }
 
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum TaggedResponseInputRef<'a> {
+    Message {
+        role: &'a str,
+        content: &'a Value,
+    },
+    FunctionCall {
+        call_id: &'a str,
+        name: &'a str,
+        arguments: &'a str,
+    },
+    FunctionCallOutput {
+        call_id: &'a str,
+        output: &'a str,
+    },
+}
+
 impl Serialize for ResponseInputItem {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -191,27 +212,21 @@ impl Serialize for ResponseInputItem {
     {
         match self {
             Self::Raw(value) => value.serialize(serializer),
-            Self::Message { role, content } => TaggedResponseInput::Message {
-                role: role.clone(),
-                content: content.clone(),
+            Self::Message { role, content } => {
+                TaggedResponseInputRef::Message { role, content }.serialize(serializer)
             }
-            .serialize(serializer),
             Self::FunctionCall {
                 call_id,
                 name,
                 arguments,
-            } => TaggedResponseInput::FunctionCall {
-                call_id: call_id.clone(),
-                name: name.clone(),
-                arguments: arguments.clone(),
+            } => TaggedResponseInputRef::FunctionCall {
+                call_id,
+                name,
+                arguments,
             }
             .serialize(serializer),
             Self::FunctionCallOutput { call_id, output } => {
-                TaggedResponseInput::FunctionCallOutput {
-                    call_id: call_id.clone(),
-                    output: output.clone(),
-                }
-                .serialize(serializer)
+                TaggedResponseInputRef::FunctionCallOutput { call_id, output }.serialize(serializer)
             }
         }
     }
@@ -263,13 +278,15 @@ pub enum OutputContentPart {
     Unknown,
 }
 
+#[doc(hidden)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct ResponseReasoning {
-    effort: String,
+pub struct ResponseReasoning {
+    pub effort: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    summary: Option<String>,
+    pub summary: Option<String>,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ResponseCreateRequest {
     model: String,
@@ -283,7 +300,7 @@ struct ResponseCreateRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     previous_response_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    tool_choice: Option<ToolChoice>,
+    tool_choice: Option<crate::openai::ToolChoice>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning: Option<ResponseReasoning>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -311,20 +328,22 @@ fn response_cache_key(options: &ChatOptions) -> Option<String> {
     options.prompt_cache_key.clone()
 }
 
+#[doc(hidden)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
-pub(crate) enum ResponseInput {
+pub enum ResponseInput {
     Text(String),
     Items(Vec<ResponseInputItem>),
 }
 
+#[doc(hidden)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct ResponseTool {
-    r#type: String,
-    name: String,
+pub struct ResponseTool {
+    pub r#type: String,
+    pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    description: Option<String>,
-    parameters: Value,
+    pub description: Option<String>,
+    pub parameters: Value,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -367,24 +386,12 @@ fn tools_from_registry(specs: &[ToolSpec]) -> Vec<ResponseTool> {
         .collect()
 }
 
-#[derive(Serialize)]
-struct ResponseCreateRequestRef<'a> {
-    model: String,
-    input: ResponseInput,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    instructions: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    tools: Option<&'a [ResponseTool]>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    stream: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    previous_response_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    tool_choice: Option<ToolChoice>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reasoning: Option<ResponseReasoning>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    prompt_cache_key: Option<String>,
+#[derive(Deserialize)]
+struct FastResponsesDelta<'a> {
+    #[serde(default, borrow)]
+    r#type: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    delta: Option<Cow<'a, str>>,
 }
 
 fn begin_responses_llm<'a>(
@@ -528,12 +535,14 @@ fn usage_from_response_json(u: &Value) -> proto::Usage {
 fn extract_output_text(output: &[ResponseOutputItem]) -> Option<String> {
     let mut parts = Vec::new();
     for item in output {
-        if let ResponseOutputItem::Message { content, .. } = item {
-            if let Some(content_parts) = content {
-                for part in content_parts {
-                    if let OutputContentPart::OutputText { text } = part {
-                        parts.push(text.clone());
-                    }
+        if let ResponseOutputItem::Message {
+            content: Some(content_parts),
+            ..
+        } = item
+        {
+            for part in content_parts {
+                if let OutputContentPart::OutputText { text } = part {
+                    parts.push(text.clone());
                 }
             }
         }
@@ -657,6 +666,7 @@ fn initial_previous_response_id(options: &ChatOptions) -> Option<String> {
         .map(str::to_string)
 }
 
+#[cfg(test)]
 fn shape_responses_body(body: &mut Value, provider: &dyn crate::providers::LlmProvider) {
     if let Some(obj) = body.as_object_mut() {
         if !provider.supports_previous_response_id() {
@@ -699,17 +709,31 @@ fn response_object_from_normalized(
     })
 }
 
-async fn provider_responses_post(
-    http: &HttpClient,
-    credentials: &crate::providers::ProviderCredentials,
-    messages: &[ChatMessage],
-    tool_specs: Option<&[ToolSpec]>,
-    body: &Value,
-    options: &ChatOptions,
-    request_id: &str,
+struct ResponsesPostCall<'a> {
+    http: &'a HttpClient,
+    credentials: &'a crate::providers::ProviderCredentials,
+    messages: &'a [ChatMessage],
+    tool_specs: Option<&'a [ToolSpec]>,
+    body: crate::providers::ProviderResponsesBody<'a>,
+    options: &'a ChatOptions,
+    request_id: &'a str,
     round: u32,
+}
+
+async fn provider_responses_post(
+    call: ResponsesPostCall<'_>,
 ) -> Result<(ResponseObject, String), ResponseError> {
-    use crate::chat::post_json_cancellable;
+    let ResponsesPostCall {
+        http,
+        credentials,
+        messages,
+        tool_specs,
+        body,
+        options,
+        request_id,
+        round,
+    } = call;
+    use crate::chat::post_json_bytes_cancellable;
     use crate::fallback::{FallbackPolicy, effective_models};
 
     let models = effective_models(&options.model, options.model_fallback.as_ref());
@@ -739,21 +763,34 @@ async fn provider_responses_post(
             .map_err(ChatError::Credentials)?;
 
         let provider = crate::chat::resolve_chat_provider(&model_ref, credentials)?;
-        let ctx = crate::providers::ProviderResponsesContext {
+        let body_copy = match &body {
+            crate::providers::ProviderResponsesBody::Value(v) => {
+                crate::providers::ProviderResponsesBody::Value(v)
+            }
+            crate::providers::ProviderResponsesBody::Structured(spec) => {
+                crate::providers::ProviderResponsesBody::Structured(
+                    crate::providers::ResponseRequestSpec {
+                        input: spec.input,
+                        instructions: spec.instructions,
+                        tools: spec.tools,
+                        previous_response_id: spec.previous_response_id,
+                        tool_choice: spec.tool_choice,
+                        reasoning: spec.reasoning,
+                        prompt_cache_key: spec.prompt_cache_key,
+                    },
+                )
+            }
+        };
+        let ctx = crate::providers::ProviderResponsesBytesContext {
             model_ref: &model_ref,
             credentials,
-            body,
+            body: body_copy,
             messages,
             tools: tool_specs,
             stream: false,
             options,
         };
-        let req = provider.build_responses_request(&ctx);
-        let mut shaped_body = req.body;
-        let base_url = credentials.base_url_for(model_ref.provider);
-        let wire_model = crate::providers::wire_model_id(&model_ref, &base_url, model_ref.provider);
-        crate::fallback::set_body_model(&mut shaped_body, &wire_model);
-        shape_responses_body(&mut shaped_body, provider.as_ref());
+        let req = provider.build_responses_request_bytes(&ctx);
 
         let header_refs: Vec<(&str, &str)> = req
             .headers
@@ -762,10 +799,10 @@ async fn provider_responses_post(
             .collect();
         let llm = begin_responses_llm(request_id, &model_ref, messages, tool_specs, options);
 
-        match post_json_cancellable(
+        match post_json_bytes_cancellable(
             http,
             &req.url,
-            &shaped_body,
+            req.body,
             &header_refs,
             Some(req.rate_limit_key),
             options.cancel.as_ref(),
@@ -812,26 +849,9 @@ async fn provider_responses_post(
 }
 
 async fn post_response(
-    http: &HttpClient,
-    credentials: &crate::providers::ProviderCredentials,
-    messages: &[ChatMessage],
-    tool_specs: Option<&[ToolSpec]>,
-    body: &Value,
-    options: &ChatOptions,
-    request_id: &str,
-    round: u32,
+    call: ResponsesPostCall<'_>,
 ) -> Result<(ResponseObject, String), ResponseError> {
-    provider_responses_post(
-        http,
-        credentials,
-        messages,
-        tool_specs,
-        body,
-        options,
-        request_id,
-        round,
-    )
-    .await
+    provider_responses_post(call).await
 }
 
 /// Non-streaming Responses API tool loop with `previous_response_id` threading.
@@ -928,8 +948,9 @@ async fn responses_tool_loop(
         }
     }
 
-    let mut all_specs = registry.list_specs().await;
+    let (mut all_specs, specs_rev) = registry.list_specs_with_revision().await;
     let mut active_set = ActiveToolSet::new(all_specs.clone(), options.tool_mode);
+    active_set.registry_revision = Some(specs_rev);
     active_set.restore_routed_from_messages(&messages);
     let route_model = options
         .tool_route_model
@@ -964,26 +985,30 @@ async fn responses_tool_loop(
             ));
         }
 
-        hooks
-            .run(
-                HookStage::PreCompletion,
-                observation_hook_ctx(
+        if !hooks.is_empty_for(&HookStage::PreCompletion).await {
+            hooks
+                .run(
                     HookStage::PreCompletion,
-                    user_message.clone(),
-                    &request_id,
-                    api_calls,
-                    &options.model,
-                ),
-            )
-            .await?;
+                    observation_hook_ctx(
+                        HookStage::PreCompletion,
+                        user_message.clone(),
+                        &request_id,
+                        api_calls,
+                        &options.model,
+                    ),
+                )
+                .await?;
+        }
 
-        emit_safe(options.status_emitter.as_ref(), {
-            let mut ev =
-                ProcessEvent::new(ProcessEventKind::LlmCallStart, &request_id, &options.model);
-            ev.round = api_calls;
-            ev
-        })
-        .await;
+        if options.status_emitter.is_some() {
+            emit_safe(options.status_emitter.as_ref(), {
+                let mut ev =
+                    ProcessEvent::new(ProcessEventKind::LlmCallStart, &request_id, &options.model);
+                ev.round = api_calls;
+                ev
+            })
+            .await;
+        }
 
         refresh_available_tools(registry, &mut all_specs, &mut active_set, options.tool_mode).await;
         let active_specs = active_set.specs_for_llm();
@@ -1002,37 +1027,31 @@ async fn responses_tool_loop(
             chat_messages_to_response_input(&request_messages)
         };
 
-        let req = ResponseCreateRequestRef {
-            model: options.model.clone(),
-            input,
-            instructions: effective_system_prompt(options),
-            tools: tools_owned.as_deref(),
-            stream: None,
-            previous_response_id: previous_response_id.clone(),
-            tool_choice: options.tool_choice.clone(),
-            reasoning: reasoning_from_options(options),
-            prompt_cache_key: response_cache_key(options),
-        };
+        let instructions = effective_system_prompt(options);
+        let reasoning = reasoning_from_options(options);
+        let cache_key = response_cache_key(options);
+        let body = crate::providers::ProviderResponsesBody::Structured(
+            crate::providers::ResponseRequestSpec {
+                input: &input,
+                instructions: instructions.as_deref(),
+                tools: tools_owned.as_deref(),
+                previous_response_id: previous_response_id.as_deref(),
+                tool_choice: options.tool_choice.as_ref(),
+                reasoning: reasoning.as_ref(),
+                prompt_cache_key: cache_key.as_deref(),
+            },
+        );
 
-        let mut body = serde_json::to_value(&req)?;
-        if let Some(extra) = &options.extra_json {
-            if let (Value::Object(b), Value::Object(e)) = (&mut body, extra) {
-                for (k, v) in e {
-                    b.insert(k.clone(), v.clone());
-                }
-            }
-        }
-
-        let (resp, round_model) = post_response(
+        let (resp, round_model) = post_response(ResponsesPostCall {
             http,
-            &credentials,
-            &messages,
-            active_specs,
-            &body,
+            credentials: &credentials,
+            messages: &messages,
+            tool_specs: active_specs,
+            body,
             options,
-            &request_id,
-            api_calls,
-        )
+            request_id: &request_id,
+            round: api_calls,
+        })
         .await?;
 
         model_used = round_model;
@@ -1049,7 +1068,7 @@ async fn responses_tool_loop(
             let mut ev = ProcessEvent::new(ProcessEventKind::LlmCallEnd, &request_id, &model_used);
             ev.round = api_calls;
             ev.tool_call_count = tool_call_count;
-            ev.usage = usage_proto.clone();
+            ev.usage = usage_proto;
             ev.estimated_cost_usd = estimated_cost;
             ev
         })
@@ -1069,21 +1088,21 @@ async fn responses_tool_loop(
                 .collect();
             if active_set.has_router() && is_router_call(&tool_calls) {
                 let round_start = messages.len();
-                let outputs = handle_responses_router_round(
+                let outputs = handle_responses_router_round(ResponsesRouterRound {
                     http,
-                    &credentials,
-                    &mut messages,
-                    &mut active_set,
-                    &tool_calls,
-                    resp.provider_blocks.clone(),
-                    None,
+                    credentials: &credentials,
+                    messages: &mut messages,
+                    active_set: &mut active_set,
+                    tool_calls: &tool_calls,
+                    provider_blocks: resp.provider_blocks.clone(),
+                    assistant_text: None,
                     route_model,
                     options,
-                    &request_id,
-                    api_calls,
-                    &mut previous_response_id,
-                    &mut tool_input,
-                )
+                    request_id: &request_id,
+                    round: api_calls,
+                    previous_response_id: &mut previous_response_id,
+                    tool_input: &mut tool_input,
+                })
                 .await;
                 if let Some(outputs) = outputs {
                     crate::chat::transition::emit_messages(
@@ -1194,7 +1213,11 @@ async fn responses_tool_loop(
                         request_id: request_id.clone(),
                         model_used: model_used.clone(),
                         raw_output: resp.output,
-                        messages: conversation_messages_for_client(&messages, injected_prefix, 0),
+                        messages: into_conversation_messages_for_client(
+                            messages,
+                            injected_prefix,
+                            0,
+                        ),
                     };
                 }
                 GuardrailOutcome::Block(reason) => {
@@ -1213,7 +1236,7 @@ async fn responses_tool_loop(
             request_id: request_id.clone(),
             model_used: model_used.clone(),
             raw_output: resp.output,
-            messages: conversation_messages_for_client(&messages, injected_prefix, 0),
+            messages: into_conversation_messages_for_client(messages, injected_prefix, 0),
         };
     };
 
@@ -1266,31 +1289,36 @@ where
     let mut messages = vec![ChatMessage::text("user", user_message.clone())];
     let _injected_prefix = prepend_system_messages(options, &mut messages);
 
-    let req = ResponseCreateRequest {
-        model: options.model.clone(),
-        input: ResponseInput::Text(user_message),
-        instructions: effective_system_prompt(options),
-        tools: None,
-        stream: Some(true),
-        previous_response_id: None,
-        tool_choice: options.tool_choice.clone(),
-        reasoning: reasoning_from_options(options),
-        prompt_cache_key: response_cache_key(options),
-    };
+    let input = ResponseInput::Text(user_message);
+    let instructions = effective_system_prompt(options);
+    let reasoning = reasoning_from_options(options);
+    let cache_key = response_cache_key(options);
+    let body = crate::providers::ProviderResponsesBody::Structured(
+        crate::providers::ResponseRequestSpec {
+            input: &input,
+            instructions: instructions.as_deref(),
+            tools: None,
+            previous_response_id: None,
+            tool_choice: options.tool_choice.as_ref(),
+            reasoning: reasoning.as_ref(),
+            prompt_cache_key: cache_key.as_deref(),
+        },
+    );
 
-    let body = serde_json::to_value(&req)?;
+    let mut ignore_reasoning = |_reasoning: String| {};
     let StreamedRound::Complete(round_state, model_used) = stream_one_response_round(
-        http,
-        &credentials,
-        &messages,
-        None,
-        &body,
-        options,
-        &request_id,
-        1,
+        ResponsesPostCall {
+            http,
+            credentials: &credentials,
+            messages: &messages,
+            tool_specs: None,
+            body,
+            options,
+            request_id: &request_id,
+            round: 1,
+        },
         u32::MAX,
-        &mut on_delta,
-        &mut |_reasoning: String| {},
+        &mut StreamCallbacks::new(&mut on_delta, &mut ignore_reasoning),
     )
     .await?
     else {
@@ -1623,10 +1651,10 @@ fn extract_reasoning_summaries_from_output(output: &Value) -> Option<String> {
         }
         if let Some(summary) = item.get("summary").and_then(|s| s.as_array()) {
             for part in summary {
-                if let Some(text) = part.get("text").and_then(|t| t.as_str()) {
-                    if !text.is_empty() {
-                        parts.push(text.to_string());
-                    }
+                if let Some(text) = part.get("text").and_then(|t| t.as_str())
+                    && !text.is_empty()
+                {
+                    parts.push(text.to_string());
                 }
             }
         }
@@ -1790,16 +1818,68 @@ fn apply_chat_completion_chunk_event(
     true
 }
 
-async fn apply_responses_stream_event(
+fn try_apply_fast_responses_delta(
+    event_name: Option<&str>,
+    data: &str,
+    round_state: &mut ResponsesStreamRound,
+    on_delta: &mut impl FnMut(String),
+    on_reasoning_delta: &mut impl FnMut(String),
+    pending_reasoning: Option<&mut Vec<String>>,
+) -> bool {
+    let candidate = match event_name {
+        Some(
+            "response.output_text.delta"
+            | "response.reasoning_text.delta"
+            | "response.reasoning_summary_text.delta",
+        ) => true,
+        None => {
+            data.contains("response.output_text.delta")
+                || data.contains("response.reasoning_text.delta")
+                || data.contains("response.reasoning_summary_text.delta")
+        }
+        Some(_) => false,
+    };
+    if !candidate {
+        return false;
+    }
+    let Ok(parsed) = serde_json::from_str::<FastResponsesDelta<'_>>(data) else {
+        return false;
+    };
+    let Some(delta) = parsed.delta else {
+        return false;
+    };
+    let resolved_type = parsed
+        .r#type
+        .as_deref()
+        .filter(|t| !t.is_empty())
+        .or(event_name.filter(|e| !e.is_empty()));
+    match resolved_type {
+        Some("response.output_text.delta") => {
+            let owned = delta.into_owned();
+            round_state.content.push_str(&owned);
+            on_delta(owned);
+            true
+        }
+        Some("response.reasoning_text.delta" | "response.reasoning_summary_text.delta") => {
+            let owned = delta.into_owned();
+            round_state.reasoning.push_str(&owned);
+            on_reasoning_delta(owned.clone());
+            if let Some(pending) = pending_reasoning {
+                pending.push(owned);
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn apply_responses_stream_event_sync(
     v: &Value,
     event_type: &str,
     round_state: &mut ResponsesStreamRound,
     on_delta: &mut impl FnMut(String),
     on_reasoning_delta: &mut impl FnMut(String),
-    status_emitter: Option<&Arc<StatusEmitter>>,
-    request_id: &str,
-    round: u32,
-    model: &str,
+    pending_reasoning: Option<&mut Vec<String>>,
 ) {
     match event_type {
         "response.created" | "response.in_progress" => {
@@ -1815,12 +1895,8 @@ async fn apply_responses_stream_event(
             if let Some(delta) = extract_stream_delta(v) {
                 round_state.reasoning.push_str(&delta);
                 on_reasoning_delta(delta.clone());
-                if let Some(emitter) = status_emitter {
-                    let mut ev =
-                        ProcessEvent::new(ProcessEventKind::ReasoningDelta, request_id, model);
-                    ev.round = round;
-                    ev.metadata.insert("delta".to_string(), delta);
-                    emit_safe(Some(emitter), ev).await;
+                if let Some(pending) = pending_reasoning {
+                    pending.push(delta);
                 }
             }
         }
@@ -1908,12 +1984,8 @@ async fn apply_responses_stream_event(
                 {
                     round_state.reasoning = text.clone();
                     on_reasoning_delta(text.clone());
-                    if let Some(emitter) = status_emitter {
-                        let mut ev =
-                            ProcessEvent::new(ProcessEventKind::ReasoningDelta, request_id, model);
-                        ev.round = round;
-                        ev.metadata.insert("delta".to_string(), text);
-                        emit_safe(Some(emitter), ev).await;
+                    if let Some(pending) = pending_reasoning {
+                        pending.push(text);
                     }
                 }
                 if round_state.content.is_empty()
@@ -1946,23 +2018,76 @@ async fn apply_responses_stream_event(
     }
 }
 
-async fn stream_one_response_round<FO, FR>(
-    http: &HttpClient,
-    credentials: &crate::providers::ProviderCredentials,
-    messages: &[ChatMessage],
-    tool_specs: Option<&[ToolSpec]>,
-    body: &Value,
-    options: &ChatOptions,
-    request_id: &str,
+#[cfg(test)]
+struct ApplyResponsesStreamEvent<'a, FO, FR> {
+    v: &'a Value,
+    event_type: &'a str,
+    round_state: &'a mut ResponsesStreamRound,
+    on_delta: &'a mut FO,
+    on_reasoning_delta: &'a mut FR,
+    status_emitter: Option<&'a Arc<StatusEmitter>>,
+    request_id: &'a str,
     round: u32,
+    model: &'a str,
+}
+
+#[cfg(test)]
+async fn apply_responses_stream_event<FO, FR>(args: ApplyResponsesStreamEvent<'_, FO, FR>)
+where
+    FO: FnMut(String),
+    FR: FnMut(String),
+{
+    let ApplyResponsesStreamEvent {
+        v,
+        event_type,
+        round_state,
+        on_delta,
+        on_reasoning_delta,
+        status_emitter,
+        request_id,
+        round,
+        model,
+    } = args;
+    let mut pending_reasoning = Vec::new();
+    apply_responses_stream_event_sync(
+        v,
+        event_type,
+        round_state,
+        on_delta,
+        on_reasoning_delta,
+        status_emitter.is_some().then_some(&mut pending_reasoning),
+    );
+    if let Some(emitter) = status_emitter {
+        for delta in pending_reasoning {
+            let mut ev = ProcessEvent::new(ProcessEventKind::ReasoningDelta, request_id, model);
+            ev.round = round;
+            ev.metadata.insert("delta".to_string(), delta);
+            emit_safe(Some(emitter), ev).await;
+        }
+    }
+}
+
+async fn stream_one_response_round<FO, FR>(
+    call: ResponsesPostCall<'_>,
     stall_retries: u32,
-    mut on_delta: FO,
-    mut on_reasoning_delta: FR,
+    callbacks: &mut StreamCallbacks<FO, FR>,
 ) -> Result<StreamedRound, ResponseError>
 where
     FO: FnMut(String) + Send,
     FR: FnMut(String) + Send,
 {
+    let ResponsesPostCall {
+        http,
+        credentials,
+        messages,
+        tool_specs,
+        body,
+        options,
+        request_id,
+        round,
+    } = call;
+    let on_delta = &mut callbacks.on_delta;
+    let on_reasoning_delta = &mut callbacks.on_reasoning_delta;
     use crate::fallback::{FallbackPolicy, effective_models};
 
     let models = effective_models(&options.model, options.model_fallback.as_ref());
@@ -1992,21 +2117,34 @@ where
         }
 
         let provider = crate::chat::resolve_chat_provider(&model_ref, credentials)?;
-        let ctx = crate::providers::ProviderResponsesContext {
+        let body_copy = match &body {
+            crate::providers::ProviderResponsesBody::Value(v) => {
+                crate::providers::ProviderResponsesBody::Value(v)
+            }
+            crate::providers::ProviderResponsesBody::Structured(spec) => {
+                crate::providers::ProviderResponsesBody::Structured(
+                    crate::providers::ResponseRequestSpec {
+                        input: spec.input,
+                        instructions: spec.instructions,
+                        tools: spec.tools,
+                        previous_response_id: spec.previous_response_id,
+                        tool_choice: spec.tool_choice,
+                        reasoning: spec.reasoning,
+                        prompt_cache_key: spec.prompt_cache_key,
+                    },
+                )
+            }
+        };
+        let ctx = crate::providers::ProviderResponsesBytesContext {
             model_ref: &model_ref,
             credentials,
-            body,
+            body: body_copy,
             messages,
             tools: tool_specs,
             stream: true,
             options,
         };
-        let req = provider.build_responses_request(&ctx);
-        let mut shaped_body = req.body;
-        let base_url = credentials.base_url_for(model_ref.provider);
-        let wire_model = crate::providers::wire_model_id(&model_ref, &base_url, model_ref.provider);
-        crate::fallback::set_body_model(&mut shaped_body, &wire_model);
-        shape_responses_body(&mut shaped_body, provider.as_ref());
+        let req = provider.build_responses_request_bytes(&ctx);
         let header_refs: Vec<(&str, &str)> = req
             .headers
             .iter()
@@ -2015,9 +2153,9 @@ where
         let llm = begin_responses_llm(request_id, &model_ref, messages, tool_specs, options);
 
         let stream = match http
-            .post_json_stream_with_headers(
+            .post_json_bytes_stream_with_headers(
                 &req.url,
-                &shaped_body,
+                req.body,
                 &header_refs,
                 Some(req.rate_limit_key),
             )
@@ -2075,12 +2213,40 @@ where
                     Ok(bytes) => bytes,
                     Err(e) => return http_stream_fail(e, stall_retries, &round_state),
                 };
-                let text = String::from_utf8_lossy(&bytes);
-                let events = match parser.push_str(&text) {
-                    Ok(events) => events,
-                    Err(e) => return http_stream_fail(e, stall_retries, &round_state),
+                let sse_outcome = match parser.push_bytes_with(&bytes, |event| {
+                    let data = event.data.trim();
+                    if data.is_empty() {
+                        return Ok::<_, std::convert::Infallible>(ControlFlow::Continue(()));
+                    }
+                    if let Ok(Some(delta)) = acc.apply_sse_data(data) {
+                        match delta {
+                            crate::providers::anthropic_stream::AnthropicStreamDelta::Text(t) => {
+                                on_delta(t);
+                            }
+                            crate::providers::anthropic_stream::AnthropicStreamDelta::Thinking(
+                                t,
+                            ) => {
+                                on_reasoning_delta(t);
+                            }
+                        }
+                    }
+                    if acc.is_terminal() {
+                        round_state.terminal = true;
+                        return Ok(ControlFlow::Break(()));
+                    }
+                    Ok(ControlFlow::Continue(()))
+                }) {
+                    Ok(outcome) => outcome,
+                    Err(SseCallbackError::Parse(e)) => {
+                        return http_stream_fail(e, stall_retries, &round_state);
+                    }
+                    Err(SseCallbackError::Callback(never)) => match never {},
                 };
-                match progress.observe(&parser, &events, round_state.terminal) {
+                match progress.observe_chunk(
+                    &parser,
+                    sse_outcome.saw_model_event,
+                    round_state.terminal,
+                ) {
                     HeartbeatAction::Ignore => continue,
                     HeartbeatAction::Finish => {
                         round_state.terminal = true;
@@ -2091,41 +2257,16 @@ where
                     }
                     HeartbeatAction::Model => {}
                 }
-                for event in events {
-                    let data = event.data.trim();
-                    if data.is_empty() {
-                        continue;
-                    }
-                    if let Ok(Some(delta)) = acc.apply_sse_data(data) {
-                        match delta {
-                            crate::providers::anthropic_stream::AnthropicStreamDelta::Text(t) => {
-                                on_delta(t);
-                            }
-                            crate::providers::anthropic_stream::AnthropicStreamDelta::Thinking(
-                                t,
-                            ) => {
-                                round_state.reasoning.push_str(&t);
-                                on_reasoning_delta(t);
-                            }
-                        }
-                    }
-                    if crate::providers::anthropic_stream::AnthropicStreamAccumulator::
-                        is_terminal_sse_data(data)
-                    {
-                        round_state.terminal = true;
-                    }
-                }
                 if round_state.terminal {
                     break;
                 }
             }
-            let thinking = acc.thinking_text().to_string();
-            let outcome = acc.into_round_outcome();
+            let (outcome, thinking) = acc.into_round_outcome_with_thinking();
             round_state.response_id = uuid::Uuid::new_v4().to_string();
             round_state.content = outcome.content;
             round_state.reasoning = thinking;
             round_state.usage = outcome.usage;
-            round_state.provider_blocks = outcome.provider_blocks.clone();
+            round_state.provider_blocks = outcome.provider_blocks;
             for tc in outcome.tool_calls {
                 round_state.function_calls.push(StreamedFunctionCall {
                     call_id: tc.id,
@@ -2139,6 +2280,7 @@ where
 
         let mut parser = SseParser::new();
         let mut progress = HeartbeatWatch::new(http.config.stream_idle_timeout);
+        let mut pending_reasoning: Vec<String> = Vec::new();
 
         futures_util::pin_mut!(stream);
         while let Some(chunk) = stream.next().await {
@@ -2151,13 +2293,85 @@ where
                 Ok(bytes) => bytes,
                 Err(e) => return http_stream_fail(e, stall_retries, &round_state),
             };
-            let text = String::from_utf8_lossy(&bytes);
-            let events = match parser.push_str(&text) {
-                Ok(events) => events,
-                Err(e) => return http_stream_fail(e, stall_retries, &round_state),
+            let sse_outcome = match parser.push_bytes_with(&bytes, |event| {
+                let data = event.data.trim();
+                if data.is_empty() {
+                    return Ok::<_, std::convert::Infallible>(ControlFlow::Continue(()));
+                }
+                if data == "[DONE]" {
+                    round_state.terminal = true;
+                    return Ok(ControlFlow::Break(()));
+                }
+                let event_name = event.event;
+                let pending_ref = options
+                    .status_emitter
+                    .is_some()
+                    .then_some(&mut pending_reasoning);
+                if try_apply_fast_responses_delta(
+                    event_name,
+                    data,
+                    &mut round_state,
+                    on_delta,
+                    on_reasoning_delta,
+                    pending_ref,
+                ) {
+                    return Ok(ControlFlow::Continue(()));
+                }
+
+                let known_responses_event =
+                    event_name.is_some_and(|e| e.starts_with("response.") || e == "error");
+                let v: Value = serde_json::from_str(data).unwrap_or(Value::Null);
+                if !known_responses_event
+                    && v.get("type").is_none()
+                    && (v.get("choices").is_some() || v.get("usage").is_some())
+                    && let Ok(chunk) = serde_json::from_value::<ChatCompletionChunk>(v.clone())
+                    && apply_chat_completion_chunk_event(
+                        &chunk,
+                        &mut round_state,
+                        on_delta,
+                        on_reasoning_delta,
+                    )
+                {
+                    return Ok(ControlFlow::Continue(()));
+                }
+                let event_type = resolve_sse_event_type(event_name, &v);
+                apply_responses_stream_event_sync(
+                    &v,
+                    &event_type,
+                    &mut round_state,
+                    on_delta,
+                    on_reasoning_delta,
+                    options
+                        .status_emitter
+                        .is_some()
+                        .then_some(&mut pending_reasoning),
+                );
+                Ok(ControlFlow::Continue(()))
+            }) {
+                Ok(outcome) => outcome,
+                Err(SseCallbackError::Parse(e)) => {
+                    return http_stream_fail(e, stall_retries, &round_state);
+                }
+                Err(SseCallbackError::Callback(never)) => match never {},
             };
+
+            if let Some(emitter) = options.status_emitter.as_ref()
+                && !pending_reasoning.is_empty()
+            {
+                for delta in pending_reasoning.drain(..) {
+                    let mut ev = ProcessEvent::new(
+                        ProcessEventKind::ReasoningDelta,
+                        request_id,
+                        &model_used,
+                    );
+                    ev.round = round;
+                    ev.metadata.insert("delta".to_string(), delta);
+                    emit_safe(Some(emitter), ev).await;
+                }
+            }
+
             let saw_terminal = round_state.terminal || round_state.chat_finish_reason.is_some();
-            match progress.observe(&parser, &events, saw_terminal) {
+            match progress.observe_chunk(&parser, sse_outcome.saw_model_event, saw_terminal) {
                 HeartbeatAction::Ignore => continue,
                 HeartbeatAction::Finish => {
                     round_state.terminal = true;
@@ -2167,40 +2381,6 @@ where
                     return http_stream_fail(heartbeat_timeout(), stall_retries, &round_state);
                 }
                 HeartbeatAction::Model => {}
-            }
-            for event in events {
-                let data = event.data.trim();
-                if data.is_empty() {
-                    continue;
-                }
-                if data == "[DONE]" {
-                    round_state.terminal = true;
-                    break;
-                }
-                if let Ok(chunk) = serde_json::from_str::<ChatCompletionChunk>(data) {
-                    if apply_chat_completion_chunk_event(
-                        &chunk,
-                        &mut round_state,
-                        &mut on_delta,
-                        &mut on_reasoning_delta,
-                    ) {
-                        continue;
-                    }
-                }
-                let v: Value = serde_json::from_str(data).unwrap_or(Value::Null);
-                let event_type = resolve_sse_event_type(event.event.as_deref(), &v);
-                apply_responses_stream_event(
-                    &v,
-                    &event_type,
-                    &mut round_state,
-                    &mut on_delta,
-                    &mut on_reasoning_delta,
-                    options.status_emitter.as_ref(),
-                    request_id,
-                    round,
-                    &model_used,
-                )
-                .await;
             }
             // The response is finished; do not wait for the provider to close the
             // body (that idle tail added seconds before the turn could complete).
@@ -2265,9 +2445,9 @@ fn emit_llm_call_error(
 
 /// Stream a Responses API completion with multi-round tool execution.
 ///
-/// Text deltas are forwarded to `on_delta`; reasoning text to `on_reasoning_delta`.
+/// Text deltas are forwarded to `callbacks.on_delta`; reasoning text to `callbacks.on_reasoning_delta`.
 #[instrument(
-    skip(http, registry, hooks, guardrails, caller_messages, options, on_delta, on_reasoning_delta),
+    skip(http, registry, hooks, guardrails, caller_messages, options, callbacks),
     fields(model = %options.model)
 )]
 pub async fn stream_complete_with_tools<FO, FR>(
@@ -2277,8 +2457,7 @@ pub async fn stream_complete_with_tools<FO, FR>(
     guardrails: &GuardrailRegistry,
     caller_messages: Vec<ChatMessage>,
     options: &ChatOptions,
-    on_delta: FO,
-    on_reasoning_delta: FR,
+    callbacks: StreamCallbacks<FO, FR>,
 ) -> Result<StreamToolOutcome, ResponseError>
 where
     FO: FnMut(String) + Send,
@@ -2291,9 +2470,7 @@ where
         guardrails,
         caller_messages,
         options,
-        on_delta,
-        on_reasoning_delta,
-        None,
+        StreamToolHandlers::from(callbacks),
     )
     .await
 }
@@ -2306,14 +2483,20 @@ pub async fn stream_complete_with_tools_at_boundary<FO, FR>(
     guardrails: &GuardrailRegistry,
     caller_messages: Vec<ChatMessage>,
     options: &ChatOptions,
-    mut on_delta: FO,
-    mut on_reasoning_delta: FR,
-    round_boundary: Option<crate::chat::RoundBoundary>,
+    handlers: StreamToolHandlers<FO, FR>,
 ) -> Result<StreamToolOutcome, ResponseError>
 where
     FO: FnMut(String) + Send,
     FR: FnMut(String) + Send,
 {
+    let StreamToolHandlers {
+        callbacks,
+        round_boundary,
+    } = handlers;
+    let StreamCallbacks {
+        mut on_delta,
+        mut on_reasoning_delta,
+    } = callbacks;
     let start = Instant::now();
     let request_id = options
         .request_id
@@ -2366,8 +2549,9 @@ where
         }
     }
 
-    let mut all_specs = registry.list_specs().await;
+    let (mut all_specs, specs_rev) = registry.list_specs_with_revision().await;
     let mut active_set = ActiveToolSet::new(all_specs.clone(), options.tool_mode);
+    active_set.registry_revision = Some(specs_rev);
     active_set.restore_routed_from_messages(&messages);
     let route_model = options
         .tool_route_model
@@ -2401,45 +2585,49 @@ where
             ));
         }
 
-        let last_user = messages
-            .iter()
-            .rev()
-            .find(|m| m.role == "user")
-            .and_then(|m| m.content.as_ref())
-            .map(MessageContent::text_for_summary)
-            .filter(|t| !t.trim().is_empty())
-            .unwrap_or_default();
-        hooks
-            .run(
-                HookStage::PreCompletion,
-                observation_hook_ctx(
+        if !hooks.is_empty_for(&HookStage::PreCompletion).await {
+            let last_user = messages
+                .iter()
+                .rev()
+                .find(|m| m.role == "user")
+                .and_then(|m| m.content.as_ref())
+                .map(MessageContent::text_for_summary)
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_default();
+            hooks
+                .run(
                     HookStage::PreCompletion,
-                    last_user,
-                    &request_id,
-                    api_calls,
-                    &options.model,
-                ),
-            )
-            .await
-            .map_err(|e| {
-                fail_response_partial(
-                    ResponseError::Chat(ChatError::Hook(e)),
-                    &messages,
-                    injected_prefix,
+                    observation_hook_ctx(
+                        HookStage::PreCompletion,
+                        last_user,
+                        &request_id,
+                        api_calls,
+                        &options.model,
+                    ),
                 )
-            })?;
+                .await
+                .map_err(|e| {
+                    fail_response_partial(
+                        ResponseError::Chat(ChatError::Hook(e)),
+                        &messages,
+                        injected_prefix,
+                    )
+                })?;
+        }
 
         let mutated = maybe_summarize_messages(
-            http,
-            &credentials,
             &mut messages,
-            &options.summarize_context,
-            options.aaak_compression_enabled,
-            options.aaak_compression_model.as_deref(),
-            &options.model,
-            options,
-            &request_id,
-            last_prompt_tokens,
+            crate::chat::SummarizeMessagesCall {
+                http,
+                credentials: &credentials,
+                config: &options.summarize_context,
+                aaak_enabled: options.aaak_compression_enabled,
+                aaak_model: options.aaak_compression_model.as_deref(),
+                summarize_model: &options.model,
+                options,
+                request_id: &request_id,
+                last_prompt_tokens,
+            },
         )
         .await
         .map_err(|e| fail_response_partial(ResponseError::from(e), &messages, injected_prefix))?;
@@ -2483,41 +2671,34 @@ where
             chat_messages_to_response_input(&request_messages)
         };
 
-        let req = ResponseCreateRequestRef {
-            model: options.model.clone(),
-            input,
-            instructions: effective_system_prompt(options),
-            tools: tools_owned.as_deref(),
-            stream: Some(true),
-            previous_response_id: previous_response_id.clone(),
-            tool_choice: options.tool_choice.clone(),
-            reasoning: reasoning_from_options(options),
-            prompt_cache_key: response_cache_key(options),
-        };
-
-        let mut body = serde_json::to_value(&req).map_err(|e| {
-            fail_response_partial(ResponseError::Serde(e), &messages, injected_prefix)
-        })?;
-        if let Some(extra) = &options.extra_json {
-            if let (Value::Object(b), Value::Object(e)) = (&mut body, extra) {
-                for (k, v) in e {
-                    b.insert(k.clone(), v.clone());
-                }
-            }
-        }
+        let instructions = effective_system_prompt(options);
+        let reasoning = reasoning_from_options(options);
+        let cache_key = response_cache_key(options);
+        let body = crate::providers::ProviderResponsesBody::Structured(
+            crate::providers::ResponseRequestSpec {
+                input: &input,
+                instructions: instructions.as_deref(),
+                tools: tools_owned.as_deref(),
+                previous_response_id: previous_response_id.as_deref(),
+                tool_choice: options.tool_choice.as_ref(),
+                reasoning: reasoning.as_ref(),
+                prompt_cache_key: cache_key.as_deref(),
+            },
+        );
 
         let (mut round_state, round_model) = match stream_one_response_round(
-            http,
-            &credentials,
-            &request_messages,
-            active_specs,
-            &body,
-            options,
-            &request_id,
-            api_calls,
+            ResponsesPostCall {
+                http,
+                credentials: &credentials,
+                messages: &request_messages,
+                tool_specs: active_specs,
+                body,
+                options,
+                request_id: &request_id,
+                round: api_calls,
+            },
             stall_retries,
-            &mut on_delta,
-            &mut on_reasoning_delta,
+            &mut StreamCallbacks::new(&mut on_delta, &mut on_reasoning_delta),
         )
         .await
         {
@@ -2558,7 +2739,7 @@ where
             let mut ev = ProcessEvent::new(ProcessEventKind::LlmCallEnd, &request_id, &model_used);
             ev.round = api_calls;
             ev.tool_call_count = tool_call_count;
-            ev.usage = round_state.usage.clone();
+            ev.usage = round_state.usage;
             ev.estimated_cost_usd = estimated_cost;
             ev
         })
@@ -2588,21 +2769,21 @@ where
             if active_set.has_router() && is_router_call(&tool_calls) {
                 let assistant_text =
                     (!round_state.content.is_empty()).then(|| round_state.content.clone());
-                let outputs = handle_responses_router_round(
+                let outputs = handle_responses_router_round(ResponsesRouterRound {
                     http,
-                    &credentials,
-                    &mut messages,
-                    &mut active_set,
-                    &tool_calls,
-                    round_state.provider_blocks.clone(),
+                    credentials: &credentials,
+                    messages: &mut messages,
+                    active_set: &mut active_set,
+                    tool_calls: &tool_calls,
+                    provider_blocks: round_state.provider_blocks.clone(),
                     assistant_text,
                     route_model,
                     options,
-                    &request_id,
-                    api_calls,
-                    &mut previous_response_id,
-                    &mut tool_input,
-                )
+                    request_id: &request_id,
+                    round: api_calls,
+                    previous_response_id: &mut previous_response_id,
+                    tool_input: &mut tool_input,
+                })
                 .await;
                 if let Some(outputs) = outputs
                     && previous_response_id
@@ -2760,7 +2941,7 @@ where
             request_id: request_id.clone(),
             rounds: api_calls,
             model_used,
-            messages: conversation_messages_for_client(&messages, injected_prefix, 0),
+            messages: into_conversation_messages_for_client(messages, injected_prefix, 0),
         };
     };
 
@@ -2776,23 +2957,41 @@ where
     Ok(outcome)
 }
 
-/// Handle a `request_tools` router round in Responses API loops.
-#[allow(clippy::too_many_arguments)]
-async fn handle_responses_router_round(
-    http: &HttpClient,
-    credentials: &crate::providers::ProviderCredentials,
-    messages: &mut Vec<ChatMessage>,
-    active_set: &mut ActiveToolSet,
-    tool_calls: &[ToolCall],
+struct ResponsesRouterRound<'a> {
+    http: &'a HttpClient,
+    credentials: &'a crate::providers::ProviderCredentials,
+    messages: &'a mut Vec<ChatMessage>,
+    active_set: &'a mut ActiveToolSet,
+    tool_calls: &'a [ToolCall],
     provider_blocks: Option<Vec<Value>>,
     assistant_text: Option<String>,
-    route_model: &str,
-    options: &ChatOptions,
-    request_id: &str,
+    route_model: &'a str,
+    options: &'a ChatOptions,
+    request_id: &'a str,
     round: u32,
-    previous_response_id: &mut Option<String>,
-    tool_input: &mut Option<Vec<ResponseInputItem>>,
+    previous_response_id: &'a mut Option<String>,
+    tool_input: &'a mut Option<Vec<ResponseInputItem>>,
+}
+
+/// Handle a `request_tools` router round in Responses API loops.
+async fn handle_responses_router_round(
+    call: ResponsesRouterRound<'_>,
 ) -> Option<Vec<ResponseInputItem>> {
+    let ResponsesRouterRound {
+        http,
+        credentials,
+        messages,
+        active_set,
+        tool_calls,
+        provider_blocks,
+        assistant_text,
+        route_model,
+        options,
+        request_id,
+        round,
+        previous_response_id,
+        tool_input,
+    } = call;
     let fallback_query = messages
         .iter()
         .rev()
@@ -2883,6 +3082,137 @@ fn reset_chain_after_context_mutation(
     *tool_input = None;
 }
 
+/// Gateway-facing single-hop Responses proxy returning raw JSON bytes without intermediate `Value` DOM.
+#[cfg(feature = "gateway")]
+pub(crate) async fn proxy_responses_post_bytes(
+    http: &HttpClient,
+    credentials: &crate::providers::ProviderCredentials,
+    messages: &[ChatMessage],
+    body: &Value,
+    options: &ChatOptions,
+    request_id: &str,
+) -> Result<(bytes::Bytes, crate::providers::ModelRef), ResponseError> {
+    use crate::chat::post_json_bytes_raw_cancellable;
+    use crate::fallback::{FallbackPolicy, effective_models};
+
+    let models = effective_models(&options.model, options.model_fallback.as_ref());
+    let default_policy = FallbackPolicy::default();
+    let policy = options
+        .model_fallback
+        .as_ref()
+        .map(|c| &c.policy)
+        .unwrap_or(&default_policy);
+
+    let mut last_err = None;
+    for (i, model_str) in models.iter().enumerate() {
+        if i > 0 {
+            crate::fallback::emit_model_fallback(
+                options.status_emitter.as_ref(),
+                request_id,
+                &models[i - 1],
+                model_str,
+                1,
+            )
+            .await;
+        }
+
+        let model_ref = crate::providers::parse_model_ref(model_str);
+        credentials
+            .key_for(model_ref.provider)
+            .map_err(|e| ResponseError::Chat(ChatError::Credentials(e)))?;
+
+        let provider = crate::chat::resolve_chat_provider(&model_ref, credentials)?;
+        let ctx = crate::providers::ProviderResponsesBytesContext {
+            model_ref: &model_ref,
+            credentials,
+            body: crate::providers::ProviderResponsesBody::Value(body),
+            messages,
+            tools: None,
+            stream: false,
+            options,
+        };
+        let req = provider.build_responses_request_bytes(&ctx);
+        let header_refs: Vec<(&str, &str)> = req
+            .headers
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let llm = begin_responses_llm(request_id, &model_ref, messages, None, options);
+
+        match post_json_bytes_raw_cancellable(
+            http,
+            &req.url,
+            req.body,
+            &header_refs,
+            Some(req.rate_limit_key),
+            options.cancel.as_ref(),
+        )
+        .await
+        {
+            Ok(bytes) => {
+                if provider.provider_id() == crate::providers::ProviderId::Anthropic {
+                    let val: Value = serde_json::from_slice(&bytes).map_err(|e| {
+                        llm.fail(&e.to_string());
+                        ResponseError::Serde(e)
+                    })?;
+                    let normalized = provider.parse_responses_response(&val).map_err(|e| {
+                        llm.fail(&e.to_string());
+                        ResponseError::Chat(ChatError::Http(crate::http::Error::InvalidJson(
+                            e.to_string(),
+                        )))
+                    })?;
+                    let resp = match response_object_from_normalized(normalized) {
+                        Ok(resp) => resp,
+                        Err(err) => {
+                            llm.fail(&err.to_string());
+                            return Err(err);
+                        }
+                    };
+                    let text = extract_output_text(&resp.output).unwrap_or_default();
+                    let calls = function_calls(&resp.output);
+                    let usage = resp.usage.as_ref().map(usage_from_response);
+                    finish_responses_llm(&llm, &model_ref, &text, &calls, usage.as_ref());
+                    let encoded = bytes::Bytes::from(
+                        serde_json::to_vec(&resp).map_err(ResponseError::Serde)?,
+                    );
+                    return Ok((encoded, model_ref));
+                }
+
+                #[cfg(feature = "otlp")]
+                if crate::telemetry::openinference::is_otlp_active()
+                    && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
+                    && let Ok(normalized) = provider.parse_responses_response(&val)
+                    && let Ok(resp) = response_object_from_normalized(normalized)
+                {
+                    let text = extract_output_text(&resp.output).unwrap_or_default();
+                    let calls = function_calls(&resp.output);
+                    let usage = resp.usage.as_ref().map(usage_from_response);
+                    finish_responses_llm(&llm, &model_ref, &text, &calls, usage.as_ref());
+                }
+                #[cfg(not(feature = "otlp"))]
+                let _ = &llm;
+
+                return Ok((bytes, model_ref));
+            }
+            Err(e) => {
+                llm.fail(&e.to_string());
+                if i + 1 < models.len()
+                    && crate::fallback::chat_error_eligible_for_fallback(&e, policy)
+                {
+                    last_err = Some(e);
+                    continue;
+                }
+                return Err(ResponseError::from(e));
+            }
+        }
+    }
+    Err(last_err
+        .map(ResponseError::from)
+        .unwrap_or(ResponseError::Chat(ChatError::Http(
+            crate::http::Error::InvalidJson("model fallback exhausted".into()),
+        ))))
+}
+
 /// Gateway-facing single-hop Responses proxy (non-streaming).
 #[cfg(feature = "gateway")]
 pub async fn proxy_responses_post(
@@ -2893,16 +3223,16 @@ pub async fn proxy_responses_post(
     options: &ChatOptions,
     request_id: &str,
 ) -> Result<(Value, crate::providers::ModelRef), ResponseError> {
-    let (resp, model_used) = provider_responses_post(
+    let (resp, model_used) = provider_responses_post(ResponsesPostCall {
         http,
         credentials,
         messages,
-        None,
-        body,
+        tool_specs: None,
+        body: crate::providers::ProviderResponsesBody::Value(body),
         options,
         request_id,
-        1,
-    )
+        round: 1,
+    })
     .await?;
     let val = serde_json::to_value(&resp).map_err(ResponseError::Serde)?;
     let model_ref = crate::providers::parse_model_ref(&model_used);
@@ -2931,27 +3261,25 @@ pub async fn proxy_responses_stream(
         .map_err(|e| ResponseError::Chat(ChatError::Credentials(e)))?;
 
     let provider = crate::chat::resolve_chat_provider(&model_ref, credentials)?;
-    let ctx = crate::providers::ProviderResponsesContext {
+    let ctx = crate::providers::ProviderResponsesBytesContext {
         model_ref: &model_ref,
         credentials,
-        body,
+        body: crate::providers::ProviderResponsesBody::Value(body),
         messages,
         tools: None,
         stream: true,
         options,
     };
-    let req = provider.build_responses_request(&ctx);
-    let mut shaped_body = req.body;
-    shape_responses_body(&mut shaped_body, provider.as_ref());
+    let req = provider.build_responses_request_bytes(&ctx);
     let header_refs: Vec<(&str, &str)> = req
         .headers
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
     let stream = http
-        .post_json_stream_with_headers(
+        .post_json_bytes_stream_with_headers(
             &req.url,
-            &shaped_body,
+            req.body,
             &header_refs,
             Some(req.rate_limit_key),
         )
@@ -3055,17 +3383,17 @@ mod tests {
         let mut round_state = ResponsesStreamRound::default();
         let mut deltas = Vec::new();
 
-        apply_responses_stream_event(
-            &v,
-            "response.completed",
-            &mut round_state,
-            &mut |d| deltas.push(d),
-            &mut |_reasoning| {},
-            None,
-            "req-1",
-            1,
-            "gpt-test",
-        )
+        apply_responses_stream_event(ApplyResponsesStreamEvent {
+            v: &v,
+            event_type: "response.completed",
+            round_state: &mut round_state,
+            on_delta: &mut |d| deltas.push(d),
+            on_reasoning_delta: &mut |_reasoning| {},
+            status_emitter: None,
+            request_id: "req-1",
+            round: 1,
+            model: "gpt-test",
+        })
         .await;
 
         assert_eq!(round_state.content, "# Hello\n\n- **bold** item");
@@ -3082,17 +3410,17 @@ mod tests {
         };
         let mut deltas = Vec::new();
 
-        apply_responses_stream_event(
-            &v,
-            "response.completed",
-            &mut round_state,
-            &mut |d| deltas.push(d),
-            &mut |_reasoning| {},
-            None,
-            "req-1",
-            1,
-            "gpt-test",
-        )
+        apply_responses_stream_event(ApplyResponsesStreamEvent {
+            v: &v,
+            event_type: "response.completed",
+            round_state: &mut round_state,
+            on_delta: &mut |d| deltas.push(d),
+            on_reasoning_delta: &mut |_reasoning| {},
+            status_emitter: None,
+            request_id: "req-1",
+            round: 1,
+            model: "gpt-test",
+        })
         .await;
 
         assert_eq!(round_state.content, "already streamed");
@@ -3105,17 +3433,17 @@ mod tests {
         let mut round_state = ResponsesStreamRound::default();
         let mut deltas = Vec::new();
 
-        apply_responses_stream_event(
-            &v,
-            "response.output_item.done",
-            &mut round_state,
-            &mut |d| deltas.push(d),
-            &mut |_reasoning| {},
-            None,
-            "req-1",
-            1,
-            "gpt-test",
-        )
+        apply_responses_stream_event(ApplyResponsesStreamEvent {
+            v: &v,
+            event_type: "response.output_item.done",
+            round_state: &mut round_state,
+            on_delta: &mut |d| deltas.push(d),
+            on_reasoning_delta: &mut |_reasoning| {},
+            status_emitter: None,
+            request_id: "req-1",
+            round: 1,
+            model: "gpt-test",
+        })
         .await;
 
         assert_eq!(round_state.content, "hello from item done");
@@ -3132,17 +3460,17 @@ mod tests {
         };
         let mut deltas = Vec::new();
 
-        apply_responses_stream_event(
-            &v,
-            "response.output_item.done",
-            &mut round_state,
-            &mut |d| deltas.push(d),
-            &mut |_reasoning| {},
-            None,
-            "req-1",
-            1,
-            "gpt-test",
-        )
+        apply_responses_stream_event(ApplyResponsesStreamEvent {
+            v: &v,
+            event_type: "response.output_item.done",
+            round_state: &mut round_state,
+            on_delta: &mut |d| deltas.push(d),
+            on_reasoning_delta: &mut |_reasoning| {},
+            status_emitter: None,
+            request_id: "req-1",
+            round: 1,
+            model: "gpt-test",
+        })
         .await;
 
         assert_eq!(round_state.content, "already streamed");
@@ -3154,17 +3482,17 @@ mod tests {
         let v = output_item_done_function_call();
         let mut round_state = ResponsesStreamRound::default();
 
-        apply_responses_stream_event(
-            &v,
-            "response.output_item.done",
-            &mut round_state,
-            &mut |_delta| {},
-            &mut |_reasoning| {},
-            None,
-            "req-1",
-            1,
-            "gpt-test",
-        )
+        apply_responses_stream_event(ApplyResponsesStreamEvent {
+            v: &v,
+            event_type: "response.output_item.done",
+            round_state: &mut round_state,
+            on_delta: &mut |_delta| {},
+            on_reasoning_delta: &mut |_reasoning| {},
+            status_emitter: None,
+            request_id: "req-1",
+            round: 1,
+            model: "gpt-test",
+        })
         .await;
 
         assert_eq!(round_state.function_calls.len(), 1);
@@ -3175,24 +3503,24 @@ mod tests {
     #[tokio::test]
     async fn arguments_done_without_name_keeps_arguments_until_item_done() {
         let mut round_state = ResponsesStreamRound::default();
-        apply_responses_stream_event(
-            &json!({
+        apply_responses_stream_event(ApplyResponsesStreamEvent {
+            v: &json!({
                 "type": "response.function_call_arguments.done",
                 "call_id": "call_1",
                 "arguments": "{\"query\":\"intuit IES\"}"
             }),
-            "response.function_call_arguments.done",
-            &mut round_state,
-            &mut |_delta| {},
-            &mut |_reasoning| {},
-            None,
-            "req-1",
-            1,
-            "gpt-6-luna",
-        )
+            event_type: "response.function_call_arguments.done",
+            round_state: &mut round_state,
+            on_delta: &mut |_delta| {},
+            on_reasoning_delta: &mut |_reasoning| {},
+            status_emitter: None,
+            request_id: "req-1",
+            round: 1,
+            model: "gpt-6-luna",
+        })
         .await;
-        apply_responses_stream_event(
-            &json!({
+        apply_responses_stream_event(ApplyResponsesStreamEvent {
+            v: &json!({
                 "type": "response.output_item.done",
                 "item": {
                     "type": "function_call",
@@ -3201,15 +3529,15 @@ mod tests {
                     "arguments": ""
                 }
             }),
-            "response.output_item.done",
-            &mut round_state,
-            &mut |_delta| {},
-            &mut |_reasoning| {},
-            None,
-            "req-1",
-            1,
-            "gpt-6-luna",
-        )
+            event_type: "response.output_item.done",
+            round_state: &mut round_state,
+            on_delta: &mut |_delta| {},
+            on_reasoning_delta: &mut |_reasoning| {},
+            status_emitter: None,
+            request_id: "req-1",
+            round: 1,
+            model: "gpt-6-luna",
+        })
         .await;
 
         assert_eq!(round_state.function_calls.len(), 1);
@@ -3241,17 +3569,17 @@ mod tests {
         let mut round_state = ResponsesStreamRound::default();
         let mut deltas = Vec::new();
 
-        apply_responses_stream_event(
-            &v,
-            "response.completed",
-            &mut round_state,
-            &mut |d| deltas.push(d),
-            &mut |_reasoning| {},
-            None,
-            "req-1",
-            1,
-            "gpt-test",
-        )
+        apply_responses_stream_event(ApplyResponsesStreamEvent {
+            v: &v,
+            event_type: "response.completed",
+            round_state: &mut round_state,
+            on_delta: &mut |d| deltas.push(d),
+            on_reasoning_delta: &mut |_reasoning| {},
+            status_emitter: None,
+            request_id: "req-1",
+            round: 1,
+            model: "gpt-test",
+        })
         .await;
 
         assert_eq!(round_state.content, "recovered");
@@ -3266,33 +3594,33 @@ mod tests {
             "response.failed",
         ] {
             let mut round_state = ResponsesStreamRound::default();
-            apply_responses_stream_event(
-                &json!({ "type": event_type, "response": { "id": "resp_test" } }),
+            apply_responses_stream_event(ApplyResponsesStreamEvent {
+                v: &json!({ "type": event_type, "response": { "id": "resp_test" } }),
                 event_type,
-                &mut round_state,
-                &mut |_delta| {},
-                &mut |_reasoning| {},
-                None,
-                "req-1",
-                1,
-                "gpt-test",
-            )
+                round_state: &mut round_state,
+                on_delta: &mut |_delta| {},
+                on_reasoning_delta: &mut |_reasoning| {},
+                status_emitter: None,
+                request_id: "req-1",
+                round: 1,
+                model: "gpt-test",
+            })
             .await;
             assert!(round_state.terminal, "{event_type} should end the round");
         }
 
         let mut mid_round = ResponsesStreamRound::default();
-        apply_responses_stream_event(
-            &json!({ "type": "response.output_text.delta", "delta": "hi" }),
-            "response.output_text.delta",
-            &mut mid_round,
-            &mut |_delta| {},
-            &mut |_reasoning| {},
-            None,
-            "req-1",
-            1,
-            "gpt-test",
-        )
+        apply_responses_stream_event(ApplyResponsesStreamEvent {
+            v: &json!({ "type": "response.output_text.delta", "delta": "hi" }),
+            event_type: "response.output_text.delta",
+            round_state: &mut mid_round,
+            on_delta: &mut |_delta| {},
+            on_reasoning_delta: &mut |_reasoning| {},
+            status_emitter: None,
+            request_id: "req-1",
+            round: 1,
+            model: "gpt-test",
+        })
         .await;
         assert!(!mid_round.terminal, "deltas must not end the round");
     }
@@ -3313,17 +3641,17 @@ mod tests {
         let mut round_state = ResponsesStreamRound::default();
         let mut deltas = Vec::new();
 
-        apply_responses_stream_event(
-            &v,
-            "response.content_part.done",
-            &mut round_state,
-            &mut |d| deltas.push(d),
-            &mut |_reasoning| {},
-            None,
-            "req-1",
-            1,
-            "gpt-test",
-        )
+        apply_responses_stream_event(ApplyResponsesStreamEvent {
+            v: &v,
+            event_type: "response.content_part.done",
+            round_state: &mut round_state,
+            on_delta: &mut |d| deltas.push(d),
+            on_reasoning_delta: &mut |_reasoning| {},
+            status_emitter: None,
+            request_id: "req-1",
+            round: 1,
+            model: "gpt-test",
+        })
         .await;
 
         assert_eq!(round_state.content, "hello from content part");
@@ -3336,17 +3664,17 @@ mod tests {
         let mut round_state = ResponsesStreamRound::default();
         let mut deltas = Vec::new();
 
-        apply_responses_stream_event(
-            &v,
-            "response.output_text.done",
-            &mut round_state,
-            &mut |d| deltas.push(d),
-            &mut |_reasoning| {},
-            None,
-            "req-1",
-            1,
-            "gpt-test",
-        )
+        apply_responses_stream_event(ApplyResponsesStreamEvent {
+            v: &v,
+            event_type: "response.output_text.done",
+            round_state: &mut round_state,
+            on_delta: &mut |d| deltas.push(d),
+            on_reasoning_delta: &mut |_reasoning| {},
+            status_emitter: None,
+            request_id: "req-1",
+            round: 1,
+            model: "gpt-test",
+        })
         .await;
 
         assert_eq!(round_state.content, "hello from output_text.done");
@@ -3416,17 +3744,17 @@ mod tests {
         });
         let mut round_state = ResponsesStreamRound::default();
 
-        apply_responses_stream_event(
-            &v,
-            "response.failed",
-            &mut round_state,
-            &mut |_delta| {},
-            &mut |_reasoning| {},
-            None,
-            "req-1",
-            1,
-            "gpt-test",
-        )
+        apply_responses_stream_event(ApplyResponsesStreamEvent {
+            v: &v,
+            event_type: "response.failed",
+            round_state: &mut round_state,
+            on_delta: &mut |_delta| {},
+            on_reasoning_delta: &mut |_reasoning| {},
+            status_emitter: None,
+            request_id: "req-1",
+            round: 1,
+            model: "gpt-test",
+        })
         .await;
 
         assert_eq!(
@@ -3911,11 +4239,11 @@ mod tests {
             prompt_cache_key: None,
         };
         let mut body = serde_json::to_value(&req).unwrap();
-        if let Some(extra) = &options.extra_json {
-            if let (Value::Object(b), Value::Object(e)) = (&mut body, extra) {
-                for (k, v) in e {
-                    b.insert(k.clone(), v.clone());
-                }
+        if let Some(extra) = &options.extra_json
+            && let (Value::Object(b), Value::Object(e)) = (&mut body, extra)
+        {
+            for (k, v) in e {
+                b.insert(k.clone(), v.clone());
             }
         }
         let provider =
@@ -4013,5 +4341,44 @@ mod tests {
             xai_body.get("prompt_cache_key").and_then(|v| v.as_str()),
             Some("conv")
         );
+    }
+
+    #[test]
+    fn fast_responses_delta_handles_text_and_reasoning_without_value() {
+        let mut round_state = ResponsesStreamRound::default();
+        let mut text = String::new();
+        let mut reasoning = String::new();
+        let mut pending = Vec::new();
+        let mut on_delta = |d: String| text.push_str(&d);
+        let mut on_reasoning = |d: String| reasoning.push_str(&d);
+
+        assert!(try_apply_fast_responses_delta(
+            Some("response.output_text.delta"),
+            r#"{"type":"response.output_text.delta","delta":"hello "}"#,
+            &mut round_state,
+            &mut on_delta,
+            &mut on_reasoning,
+            Some(&mut pending),
+        ));
+        assert!(try_apply_fast_responses_delta(
+            None,
+            r#"{"type":"response.reasoning_text.delta","delta":"think"}"#,
+            &mut round_state,
+            &mut on_delta,
+            &mut on_reasoning,
+            Some(&mut pending),
+        ));
+        // Non-string delta falls back to full Value parsing.
+        assert!(!try_apply_fast_responses_delta(
+            Some("response.output_text.delta"),
+            r#"{"type":"response.output_text.delta","delta":{"text":"nested"}}"#,
+            &mut round_state,
+            &mut on_delta,
+            &mut on_reasoning,
+            Some(&mut pending),
+        ));
+        assert_eq!(text, "hello ");
+        assert_eq!(reasoning, "think");
+        assert_eq!(pending, vec!["think"]);
     }
 }
