@@ -347,6 +347,24 @@ impl HttpClient {
         serde_json::from_slice(&bytes).map_err(|e| Error::InvalidJson(e.to_string()))
     }
 
+    fn apply_json_headers_and_body(
+        mut req: RequestBuilder,
+        headers: &[(&str, &str)],
+        body: Bytes,
+    ) -> RequestBuilder {
+        let mut has_content_type = false;
+        for (k, v) in headers {
+            if k.eq_ignore_ascii_case("content-type") {
+                has_content_type = true;
+            }
+            req = req.header(*k, *v);
+        }
+        if !has_content_type {
+            req = req.header(reqwest::header::CONTENT_TYPE, "application/json");
+        }
+        req.body(body)
+    }
+
     /// `POST` with pre-serialized JSON bytes and extra headers, returning the raw response body.
     pub(crate) async fn post_json_bytes_raw_with_headers(
         &self,
@@ -358,13 +376,11 @@ impl HttpClient {
         let mut attempt: u32 = 0;
         loop {
             self.acquire_rate_limit(rate_limit_key).await;
-            let mut req = self.inner.post(url).timeout(self.config.timeout);
-            for (k, v) in headers {
-                req = req.header(*k, *v);
-            }
-            req = req
-                .header(reqwest::header::CONTENT_TYPE, "application/json")
-                .body(body.clone());
+            let req = Self::apply_json_headers_and_body(
+                self.inner.post(url).timeout(self.config.timeout),
+                headers,
+                body.clone(),
+            );
             match Self::send_json_raw_body(req).await {
                 Ok(bytes) => return Ok(bytes),
                 Err(e) => {
@@ -417,13 +433,8 @@ impl HttpClient {
         loop {
             self.acquire_rate_limit(rate_limit_key).await;
             let first_byte_deadline = Instant::now() + self.config.stream_first_byte_timeout;
-            let mut req = self.inner.post(url);
-            for (k, v) in headers {
-                req = req.header(*k, *v);
-            }
-            req = req
-                .header(reqwest::header::CONTENT_TYPE, "application/json")
-                .body(body.clone());
+            let req =
+                Self::apply_json_headers_and_body(self.inner.post(url), headers, body.clone());
             let resp = tokio::time::timeout(self.config.stream_first_byte_timeout, req.send())
                 .await
                 .map_err(|_| Error::StreamTimeout {
@@ -989,5 +1000,53 @@ mod tests {
         }
         assert_eq!(&body, b"data: ok\n\n");
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn post_json_bytes_does_not_duplicate_content_type() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut captured = Vec::new();
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0_u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap();
+                captured.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    )
+                    .await
+                    .unwrap();
+            }
+            captured
+        });
+        let client = HttpClient::new(ClientConfig::default()).unwrap();
+        let url = format!("http://{address}/v1/chat/completions");
+        let headers = [("Content-Type", "application/json")];
+        let body = Bytes::from_static(b"{\"model\":\"gpt-4o\"}");
+        let resp = client
+            .post_json_bytes_raw_with_headers(&url, body.clone(), &headers, None)
+            .await
+            .unwrap();
+        assert_eq!(resp.as_ref(), b"{}");
+        let mut stream = client
+            .post_json_bytes_stream_with_headers(&url, body, &headers, None)
+            .await
+            .unwrap();
+        while let Some(chunk) = stream.next().await {
+            let _ = chunk.unwrap();
+        }
+        for raw_req in server.await.unwrap() {
+            let ct_count = raw_req
+                .lines()
+                .filter(|line| line.to_ascii_lowercase().starts_with("content-type:"))
+                .count();
+            assert_eq!(
+                ct_count, 1,
+                "expected single Content-Type header in:\n{raw_req}"
+            );
+        }
     }
 }
