@@ -2,8 +2,13 @@
 name = "superglue_py"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "Python bindings for the superglue Rust core"
+
+[lints.clippy]
+expect_used = "warn"
+unwrap_used = "warn"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(Py_GIL_DISABLED)'] }

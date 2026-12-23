@@ -11,8 +11,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --features mcp,gateway
-      - run: cargo test --features grpc --lib
+        with:
+          toolchain: 1.100.1
+      - uses: mozilla-actions/sccache-action@v0.0.9
+      - name: Install mold
+        run: sudo apt-get update && sudo apt-get install -y mold
+      - run: cargo test --locked --features mcp,gateway
+      - run: cargo test --locked --features grpc --lib
       - name: Generate proto stubs
         run: |
           python3 -m venv .venv-proto
@@ -30,13 +35,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+      - uses: mozilla-actions/sccache-action@v0.0.9
+      - name: Install mold
+        run: sudo apt-get update && sudo apt-get install -y mold
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
           cache: npm
           cache-dependency-path: superglue-js/package-lock.json
       - run: npm ci
-      - run: npm run build:native:debug
+      - run: npm run build:native:debug -- -- --locked
       - run: npm run build:ts
       - run: node test/run.mjs
 
@@ -48,6 +58,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+      - uses: mozilla-actions/sccache-action@v0.0.9
+      - name: Install mold
+        run: sudo apt-get update && sudo apt-get install -y mold
       - uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
@@ -58,7 +73,7 @@ jobs:
       - name: Install maturin and pytest
         run: uv pip install maturin pytest
       - name: Build and install extension
-        run: .venv/bin/maturin develop --profile dev
+        run: .venv/bin/maturin develop --profile dev --locked
       - name: Run tests
         run: .venv/bin/pytest
 
@@ -70,6 +85,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+      - uses: mozilla-actions/sccache-action@v0.0.9
+      - name: Install mold
+        run: sudo apt-get update && sudo apt-get install -y mold
       - uses: actions/setup-java@v4
         with:
           distribution: temurin

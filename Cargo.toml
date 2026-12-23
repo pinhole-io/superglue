@@ -2,7 +2,7 @@
 # Bump `[workspace.package].version` here only; run `scripts/sync-superglue-versions.sh`.
 
 [workspace]
-resolver = "2"
+resolver = "3"
 members = [
     ".",
     "superglue-js",
@@ -19,7 +19,9 @@ rust-version = "1.100"
 [profile.release]
 lto = true
 codegen-units = 1
-strip = true
+debug = "line-tables-only"
+strip = "symbols"
+overflow-checks = true
 
 [package]
 name = "superglue"
@@ -28,6 +30,10 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 description = "Superglue library and CLI"
+
+[workspace.lints.clippy]
+expect_used = "warn"
+unwrap_used = "warn"
 
 [features]
 # Enables the tonic gRPC server in `src/grpc/`.
@@ -184,3 +190,11 @@ harness = false
 required-features = ["gateway"]
 
 [lints]
+workspace = true
+
+[profile.dev]
+debug = "limited"
+split-debuginfo = "unpacked"
+
+[profile.dev.package."*"]
+opt-level = 1

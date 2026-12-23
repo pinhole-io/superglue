@@ -66,7 +66,12 @@ jobs:
           cache-dependency-path: superglue-js/package-lock.json
       - uses: dtolnay/rust-toolchain@stable
         with:
+          toolchain: 1.100.1
           targets: ${{ matrix.target }}
+      - uses: mozilla-actions/sccache-action@v0.0.9
+      - name: Install mold
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y mold
       - uses: actions/cache@v4
         with:
           path: |
@@ -77,7 +82,7 @@ jobs:
           restore-keys: cargo-registry-
       - run: npm ci
       - name: Build the native addon
-        run: npm run build:native -- ${{ matrix.args }}
+        run: npm run build:native -- ${{ matrix.args }} -- --locked
       - uses: actions/upload-artifact@v4
         with:
           name: bindings-${{ matrix.target }}

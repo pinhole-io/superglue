@@ -20,7 +20,7 @@ admin:
 
 # Build the release binary. Rebuilds the admin UI first.
 build: admin
-    cargo build --release --features {{features}} --manifest-path "{{justfile_directory()}}/Cargo.toml" --bin superglue
+    cargo build --locked --release --features {{features}} --manifest-path "{{justfile_directory()}}/Cargo.toml" --bin superglue
 
 # Install the current binary on the existing host. Rebuilds the admin UI first.
 redeploy *args: build

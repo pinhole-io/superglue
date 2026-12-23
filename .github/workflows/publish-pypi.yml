@@ -70,8 +70,15 @@ jobs:
           target: ${{ matrix.platform.target }}
           manylinux: ${{ matrix.platform.manylinux }}
           working-directory: superglue-py
-          rust-toolchain: stable
+          rust-toolchain: 1.100.1
           cache: sccache
+          # Cargo config requires mold on Linux GNU targets. manylinux images do not ship it.
+          before-script-linux: |
+            set -euo pipefail
+            arch="$(uname -m)"
+            curl -fsSL -o /tmp/mold.tgz "https://github.com/rui314/mold/releases/download/v3.0.0/mold-3.0.0-${arch}-linux.tar.gz"
+            tar -C /usr/local --strip-components=1 -xzf /tmp/mold.tgz
+            mold --version
           args: --release --locked --compatibility pypi --out dist -i python3.12 -i python3.13 -i python3.14 -i python3.14t
       - uses: actions/upload-artifact@v4
         with:
@@ -89,7 +96,7 @@ jobs:
         with:
           command: sdist
           working-directory: superglue-py
-          rust-toolchain: stable
+          rust-toolchain: 1.100.1
           args: --out dist
       - uses: actions/upload-artifact@v4
         with:
