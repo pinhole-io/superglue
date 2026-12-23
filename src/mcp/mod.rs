@@ -98,10 +98,17 @@ const SAFE_STDIO_ENV_ALLOWLIST: &[&str] = &[
 ];
 
 fn build_stdio_command(config: &McpStdioConfig) -> tokio::process::Command {
+    build_stdio_command_with(config, |key| std::env::var_os(key))
+}
+
+fn build_stdio_command_with(
+    config: &McpStdioConfig,
+    parent_var: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new(&config.command);
     cmd.env_clear();
     for &key in SAFE_STDIO_ENV_ALLOWLIST {
-        if let Some(value) = std::env::var_os(key) {
+        if let Some(value) = parent_var(key) {
             cmd.env(key, value);
         }
     }
@@ -391,10 +398,13 @@ mod tests {
 
     #[test]
     fn stdio_command_clears_secret_parent_env_and_keeps_explicit_vars() {
-        // SAFETY: unit test checking env isolation with unique test-only keys.
-        unsafe {
-            std::env::set_var("SUPERGLUE_TEST_SECRET_KEY", "do-not-leak");
-        }
+        let parent = HashMap::from([
+            (
+                "SUPERGLUE_TEST_SECRET_KEY".to_string(),
+                "do-not-leak".to_string(),
+            ),
+            ("PATH".to_string(), "/usr/bin".to_string()),
+        ]);
         let cfg = McpStdioConfig {
             command: "echo".to_string(),
             args: vec!["hi".to_string()],
@@ -404,7 +414,8 @@ mod tests {
             )])),
             label: Some("test".to_string()),
         };
-        let cmd = build_stdio_command(&cfg);
+        let cmd =
+            build_stdio_command_with(&cfg, |key| parent.get(key).map(std::ffi::OsString::from));
         let envs: HashMap<String, Option<String>> = cmd
             .as_std()
             .get_envs()
@@ -421,11 +432,6 @@ mod tests {
             envs.get("MCP_CUSTOM_TOKEN").and_then(|v| v.as_deref()),
             Some("explicit-ok")
         );
-        if std::env::var_os("PATH").is_some() {
-            assert!(envs.contains_key("PATH"));
-        }
-        unsafe {
-            std::env::remove_var("SUPERGLUE_TEST_SECRET_KEY");
-        }
+        assert!(envs.contains_key("PATH"));
     }
 }

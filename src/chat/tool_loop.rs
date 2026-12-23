@@ -41,7 +41,7 @@ use super::stream::*;
 /// A tool result asks the next round to answer without tools.
 ///
 /// Only the tool messages at the end of the transcript are read.
-fn tool_round_closes(messages: &[crate::openai::ChatMessage]) -> bool {
+pub(crate) fn tool_round_closes(messages: &[crate::openai::ChatMessage]) -> bool {
     messages
         .iter()
         .rev()

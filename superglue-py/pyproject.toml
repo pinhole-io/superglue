@@ -32,6 +32,7 @@ Issues = "https://github.com/pinhole-io/superglue/issues"
 [tool.maturin]
 module-name = "superglue._superglue"
 python-packages = ["superglue"]
+features = ["pyo3/extension-module"]
 
 [tool.pytest.ini_options]
 markers = [

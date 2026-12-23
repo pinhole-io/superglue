@@ -389,26 +389,14 @@ struct CodeJobExecutor {
     stop_worker: Arc<AtomicBool>,
     cancel_notify: Arc<Notify>,
     rt_handle: tokio::runtime::Handle,
+    req_tx: mpsc::UnboundedSender<InvokeReq>,
+    call_count: Arc<AtomicU32>,
+    max_nested_calls: u32,
+    allowed_names: Vec<String>,
+    log_buffer: Arc<StdMutex<LogBuffer>>,
 }
 
 impl CodeJobExecutor {
-    fn new(
-        stop_worker: Arc<AtomicBool>,
-        cancel_notify: Arc<Notify>,
-        rt_handle: tokio::runtime::Handle,
-    ) -> Self {
-        Self {
-            promise_jobs: RefCell::new(VecDeque::new()),
-            async_jobs: RefCell::new(VecDeque::new()),
-            timeout_jobs: RefCell::new(BTreeMap::new()),
-            generic_jobs: RefCell::new(VecDeque::new()),
-            root_promise: RefCell::new(None),
-            stop_worker,
-            cancel_notify,
-            rt_handle,
-        }
-    }
-
     fn set_root_promise(&self, promise: JsPromise) {
         *self.root_promise.borrow_mut() = Some(promise);
     }
@@ -607,11 +595,22 @@ fn run_js_blocking(call: JsBlockingCall<'_>) -> Result<Value, String> {
         log_buffer,
         rt_handle,
     } = call;
-    let executor = Rc::new(CodeJobExecutor::new(
-        Arc::clone(&stop_worker),
-        Arc::clone(&cancel_notify),
+    let call_count = Arc::new(AtomicU32::new(0));
+    let executor = Rc::new(CodeJobExecutor {
+        promise_jobs: RefCell::new(VecDeque::new()),
+        async_jobs: RefCell::new(VecDeque::new()),
+        timeout_jobs: RefCell::new(BTreeMap::new()),
+        generic_jobs: RefCell::new(VecDeque::new()),
+        root_promise: RefCell::new(None),
+        stop_worker: Arc::clone(&stop_worker),
+        cancel_notify: Arc::clone(&cancel_notify),
         rt_handle,
-    ));
+        req_tx,
+        call_count: Arc::clone(&call_count),
+        max_nested_calls: limits.max_nested_calls,
+        allowed_names: allowed_names.to_vec(),
+        log_buffer,
+    });
     let mut context = Context::builder()
         .job_executor(executor.clone())
         .build()
@@ -624,44 +623,40 @@ fn run_js_blocking(call: JsBlockingCall<'_>) -> Result<Value, String> {
         rt_limits.set_stack_size_limit(limits.max_stack_size);
     }
 
-    let call_count = Arc::new(AtomicU32::new(0));
-    let req_tx = Arc::new(req_tx);
-    let call_count_host = Arc::clone(&call_count);
-    let req_tx_host = Arc::clone(&req_tx);
-    let stop_worker_host = Arc::clone(&stop_worker);
-    let max_calls = limits.max_nested_calls;
-
-    // SAFETY: the closure only captures `Arc` handles (no Boa GC values) and
-    // is owned by this `Context` for its lifetime.
-    let invoke = unsafe {
-        NativeFunction::from_closure(move |_this, args, context| -> JsResult<JsValue> {
-            invoke_from_js(
-                args,
-                context,
-                &req_tx_host,
-                &call_count_host,
-                max_calls,
-                &stop_worker_host,
-            )
-        })
-    };
+    let invoke = NativeFunction::from_copy_closure(|_this, args, context| -> JsResult<JsValue> {
+        let Some(host) = context.downcast_job_executor::<CodeJobExecutor>() else {
+            return Err(JsNativeError::error()
+                .with_message("code host is missing")
+                .into());
+        };
+        invoke_from_js(
+            args,
+            context,
+            &host.req_tx,
+            &host.call_count,
+            host.max_nested_calls,
+            &host.stop_worker,
+        )
+    });
     context
         .register_global_callable(js_string!("__invoke"), 2, invoke)
         .map_err(|e| e.to_string())?;
 
-    let allowed_for_list = Arc::new(allowed_names.to_vec());
-    // SAFETY: the closure captures only an `Arc<Vec<String>>` (no Boa GC values).
-    let list_tools = unsafe {
-        NativeFunction::from_closure(move |_this, _args, context| -> JsResult<JsValue> {
-            let arr = json!(allowed_for_list.as_ref());
+    let list_tools =
+        NativeFunction::from_copy_closure(|_this, _args, context| -> JsResult<JsValue> {
+            let Some(host) = context.downcast_job_executor::<CodeJobExecutor>() else {
+                return Err(JsNativeError::error()
+                    .with_message("code host is missing")
+                    .into());
+            };
+            let arr = json!(host.allowed_names);
             json_to_js(&arr, context)
-        })
-    };
+        });
     context
         .register_global_callable(js_string!("__listTools"), 0, list_tools)
         .map_err(|e| e.to_string())?;
 
-    register_console(&mut context, log_buffer).map_err(|e| e.to_string())?;
+    register_console(&mut context).map_err(|e| e.to_string())?;
 
     let wrapped = format!(
         "(async function() {{\n\
@@ -725,49 +720,55 @@ fn run_js_blocking(call: JsBlockingCall<'_>) -> Result<Value, String> {
     }
 }
 
-fn register_console(context: &mut Context, log_buffer: Arc<StdMutex<LogBuffer>>) -> JsResult<()> {
-    let make_log_fn =
-        |level: Option<&'static str>, buf: Arc<StdMutex<LogBuffer>>| -> NativeFunction {
-            // SAFETY: closure captures only `Option<&'static str>` and `Arc<StdMutex<LogBuffer>>`
-            // (no Boa GC values).
-            unsafe {
-                NativeFunction::from_closure(move |_this, args, ctx| -> JsResult<JsValue> {
-                    let mut parts = Vec::with_capacity(args.len());
-                    for arg in args {
-                        parts.push(format_js_arg(arg, ctx));
-                    }
-                    let text = parts.join(" ");
-                    let line = match level {
-                        Some(prefix) => format!("[{prefix}] {text}"),
-                        None => text,
-                    };
-                    if let Ok(mut guard) = buf.lock() {
-                        guard.push(line);
-                    }
-                    Ok(JsValue::undefined())
-                })
-            }
-        };
+fn log_console(
+    level: Option<&'static str>,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let Some(host) = ctx.downcast_job_executor::<CodeJobExecutor>() else {
+        return Err(JsNativeError::error()
+            .with_message("code host is missing")
+            .into());
+    };
+    let mut parts = Vec::with_capacity(args.len());
+    for arg in args {
+        parts.push(format_js_arg(arg, ctx));
+    }
+    let text = parts.join(" ");
+    let line = match level {
+        Some(prefix) => format!("[{prefix}] {text}"),
+        None => text,
+    };
+    if let Ok(mut guard) = host.log_buffer.lock() {
+        guard.push(line);
+    }
+    Ok(JsValue::undefined())
+}
 
+fn register_console(context: &mut Context) -> JsResult<()> {
     let console_obj = {
         let mut init = ObjectInitializer::new(context);
         init.function(
-            make_log_fn(None, Arc::clone(&log_buffer)),
+            NativeFunction::from_copy_closure(|_this, args, ctx| log_console(None, args, ctx)),
             js_string!("log"),
             0,
         );
         init.function(
-            make_log_fn(None, Arc::clone(&log_buffer)),
+            NativeFunction::from_copy_closure(|_this, args, ctx| log_console(None, args, ctx)),
             js_string!("info"),
             0,
         );
         init.function(
-            make_log_fn(Some("warn"), Arc::clone(&log_buffer)),
+            NativeFunction::from_copy_closure(|_this, args, ctx| {
+                log_console(Some("warn"), args, ctx)
+            }),
             js_string!("warn"),
             0,
         );
         init.function(
-            make_log_fn(Some("error"), log_buffer),
+            NativeFunction::from_copy_closure(|_this, args, ctx| {
+                log_console(Some("error"), args, ctx)
+            }),
             js_string!("error"),
             0,
         );

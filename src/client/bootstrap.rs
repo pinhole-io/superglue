@@ -164,22 +164,9 @@ mod tests {
 
     #[test]
     fn constructor_api_key_overrides_openai_env() {
-        let previous = std::env::var("OPENAI_API_KEY").ok();
-        // SAFETY: this test restores the variable before it returns.
-        // Run it alone so other tests do not read the key mid-update.
-        unsafe { std::env::set_var("OPENAI_API_KEY", "sk-from-env") };
-        let result = bootstrap_from_parts(BindingBootstrapConfig {
-            api_key: "sk-invalid-key".into(),
-            ..BindingBootstrapConfig::default()
-        });
-        unsafe {
-            match &previous {
-                Some(value) => std::env::set_var("OPENAI_API_KEY", value),
-                None => std::env::remove_var("OPENAI_API_KEY"),
-            }
-        }
-        let bootstrap = result.expect("client builds");
-        let creds = bootstrap.options.provider_credentials.expect("credentials");
+        let mut creds = ProviderCredentials::new();
+        creds.insert_key(ProviderId::OpenAi, "sk-from-env");
+        creds.replace_openai_key_from_constructor("sk-invalid-key", Some("https://api.openai.com"));
         assert_eq!(
             creds
                 .key_for(ProviderId::OpenAi)

@@ -52,6 +52,7 @@ pub(crate) use provider::ProviderChatCall;
 pub(crate) use provider::{
     observation_hook_ctx, post_json_bytes_cancellable, provider_chat_post_normalized,
 };
+pub(crate) use tool_loop::tool_round_closes;
 
 #[cfg(test)]
 mod truncate_tests {

@@ -20,7 +20,7 @@ use crate::chat::{
     into_conversation_messages_for_client, log_prefix_guard, maybe_summarize_messages,
     messages_with_volatile_suffix, new_tool_loop_guard, notify_llm_payload, observation_hook_ctx,
     prepend_system_messages, refresh_available_tools, resolve_tool_route,
-    should_retry_stalled_stream_round, stream_tools, user_context_for_route,
+    should_retry_stalled_stream_round, stream_tools, tool_round_closes, user_context_for_route,
 };
 use crate::costing::apply_resolved_cost_usd;
 use crate::events::{ProcessEvent, ProcessEventKind, StatusEmitter, emit_safe};
@@ -952,6 +952,7 @@ async fn responses_tool_loop(
     let mut active_set = ActiveToolSet::new(all_specs.clone(), options.tool_mode);
     active_set.registry_revision = Some(specs_rev);
     active_set.restore_routed_from_messages(&messages);
+    let mut closing = false;
     let route_model = options
         .tool_route_model
         .as_deref()
@@ -1011,7 +1012,11 @@ async fn responses_tool_loop(
         }
 
         refresh_available_tools(registry, &mut all_specs, &mut active_set, options.tool_mode).await;
-        let active_specs = active_set.specs_for_llm();
+        let active_specs = if closing {
+            None
+        } else {
+            active_set.specs_for_llm()
+        };
         let tools_owned = active_specs.map(tools_from_registry);
         let request_messages = messages_with_volatile_suffix(options, &messages);
         log_prefix_guard(options, active_specs, &mut last_prefix_hash);
@@ -1074,7 +1079,7 @@ async fn responses_tool_loop(
         })
         .await;
 
-        if !calls.is_empty() {
+        if !closing && !calls.is_empty() {
             let tool_calls: Vec<ToolCall> = calls
                 .iter()
                 .map(|(call_id, name, args)| ToolCall {
@@ -1164,6 +1169,9 @@ async fn responses_tool_loop(
                     output: out_text.to_string(),
                 });
                 messages.push(msg);
+            }
+            if tool_round_closes(&messages) {
+                closing = true;
             }
             let mut vision_attached = false;
             if let Some(store) = &options.image_store {
@@ -2553,6 +2561,7 @@ where
     let mut active_set = ActiveToolSet::new(all_specs.clone(), options.tool_mode);
     active_set.registry_revision = Some(specs_rev);
     active_set.restore_routed_from_messages(&messages);
+    let mut closing = false;
     let route_model = options
         .tool_route_model
         .as_deref()
@@ -2644,7 +2653,11 @@ where
         .await;
 
         refresh_available_tools(registry, &mut all_specs, &mut active_set, options.tool_mode).await;
-        let active_specs = active_set.specs_for_llm();
+        let active_specs = if closing {
+            None
+        } else {
+            active_set.specs_for_llm()
+        };
         let tools_owned = active_specs.map(tools_from_registry);
         let request_messages = messages_with_volatile_suffix(options, &messages);
         log_prefix_guard(options, active_specs, &mut last_prefix_hash);
@@ -2753,7 +2766,7 @@ where
             last_prompt_tokens = Some(tokens);
         }
 
-        if !calls.is_empty() {
+        if !closing && !calls.is_empty() {
             let tool_calls: Vec<ToolCall> = calls
                 .iter()
                 .map(|call| ToolCall {
@@ -2845,6 +2858,9 @@ where
                     call_id: tc.id.clone(),
                     output: out_text.to_string(),
                 });
+            }
+            if tool_round_closes(&messages) {
+                closing = true;
             }
 
             let mut chain_reset = false;

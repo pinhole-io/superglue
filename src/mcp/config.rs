@@ -140,8 +140,12 @@ pub fn enabled_servers(config: &McpServersFile) -> Vec<McpServerEntry> {
 
 #[must_use]
 pub fn resolve_env_value(value: &str) -> String {
+    resolve_env_value_with(value, |name| env::var(name).ok())
+}
+
+fn resolve_env_value_with(value: &str, lookup: impl Fn(&str) -> Option<String>) -> String {
     if let Some(var) = value.strip_prefix('$') {
-        env::var(var).unwrap_or_default()
+        lookup(var).unwrap_or_default()
     } else {
         value.to_string()
     }
@@ -227,14 +231,15 @@ mod tests {
 
     #[test]
     fn resolve_env_value_expands_dollar_prefix() {
-        unsafe {
-            env::set_var("SG_TEST_MCP_KEY", "secret");
-        }
-        assert_eq!(resolve_env_value("$SG_TEST_MCP_KEY"), "secret");
-        assert_eq!(resolve_env_value("literal"), "literal");
-        unsafe {
-            env::remove_var("SG_TEST_MCP_KEY");
-        }
+        let lookup = |name: &str| {
+            if name == "SG_TEST_MCP_KEY" {
+                Some("secret".to_string())
+            } else {
+                None
+            }
+        };
+        assert_eq!(resolve_env_value_with("$SG_TEST_MCP_KEY", lookup), "secret");
+        assert_eq!(resolve_env_value_with("literal", lookup), "literal");
     }
 
     #[test]
