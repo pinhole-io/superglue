@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Full deploy: provision EC2 → DNS → setup gateway + Caddy.
+# Full deploy: provision t4g.micro EC2 -> join Tailscale -> install gateway + admin -> lock down SG.
 set -euo pipefail
 
 export AWS_PROFILE="${AWS_PROFILE:-mine}"
@@ -14,9 +14,9 @@ if [[ -z "${REMOTE}" ]]; then
     # shellcheck source=/dev/null
     source "${HOME}/.superglue/ec2-instance.env"
     REMOTE="${SUPERGLUE_EC2_USER:-ubuntu}@${SUPERGLUE_EC2_PUBLIC_IP}"
-    echo "Waiting 30s for SSH..."
-    sleep 30
-    for i in $(seq 1 20); do
+    echo "Waiting 20s for SSH..."
+    sleep 20
+    for _ in $(seq 1 24); do
       if ssh -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new \
         "${REMOTE}" "echo ok" >/dev/null 2>&1; then
         break
@@ -25,27 +25,14 @@ if [[ -z "${REMOTE}" ]]; then
     done
   else
     echo ""
-    echo "EC2 provision failed (likely missing IAM permissions)."
-    echo "Attach deploy/iam-policy.json to your IAM user, then re-run."
-    echo ""
-    if [[ -n "${SUPERGLUE_FALLBACK_REMOTE:-}" ]]; then
-      REMOTE="${SUPERGLUE_FALLBACK_REMOTE}"
-      echo "Using fallback remote: ${REMOTE}"
-    else
-      echo "Or set SUPERGLUE_DEPLOY_REMOTE=user@host to deploy to an existing server."
-      exit 1
-    fi
+    echo "EC2 provision failed (check aws login --profile ${AWS_PROFILE} and IAM permissions)."
+    exit 1
   fi
 fi
 
-REMOTE_HOST="${REMOTE#*@}"
-if [[ -z "${SUPERGLUE_EC2_PUBLIC_IP:-}" ]]; then
-  export SUPERGLUE_EC2_PUBLIC_IP="${REMOTE_HOST}"
-fi
-
 echo ""
-echo "=== Step 2: DNS (gateway.myharn.sh) ==="
-"${SCRIPT_DIR}/setup-dns.sh" "${SUPERGLUE_EC2_PUBLIC_IP}"
+echo "=== Step 2: Tailscale MagicDNS note ==="
+"${SCRIPT_DIR}/setup-dns.sh"
 
 echo ""
 echo "=== Step 3: Setup server on ${REMOTE} ==="
@@ -56,6 +43,7 @@ echo "=== Done ==="
 if [[ -f "${HOME}/.superglue/gateway.env" ]]; then
   # shellcheck source=/dev/null
   source "${HOME}/.superglue/gateway.env"
-  echo "Gateway URL: ${SUPERGLUE_GATEWAY_URL}"
+  echo "Gateway URL:  ${SUPERGLUE_GATEWAY_URL}"
+  echo "Admin URL:    ${SUPERGLUE_GATEWAY_URL}/admin"
   echo "Operator env: ${HOME}/.superglue/gateway.env"
 fi

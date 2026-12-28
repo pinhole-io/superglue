@@ -1,30 +1,28 @@
 #!/usr/bin/env bash
-# Launch an Ubuntu 24.04 EC2 instance for the Superglue LLM gateway (public HTTPS).
+# Launch a cheap Ubuntu 24.04 ARM64 EC2 instance for the Tailscale-only Superglue gateway.
 set -euo pipefail
 
 export AWS_PROFILE="${AWS_PROFILE:-mine}"
 
 REGION="${AWS_REGION:-us-west-2}"
-INSTANCE_TYPE="${SUPERGLUE_EC2_INSTANCE_TYPE:-t3.large}"
-VOLUME_SIZE="${SUPERGLUE_EC2_VOLUME_GB:-20}"
+INSTANCE_TYPE="${SUPERGLUE_EC2_INSTANCE_TYPE:-t4g.micro}"
+VOLUME_SIZE="${SUPERGLUE_EC2_VOLUME_GB:-8}"
 KEY_NAME="${SUPERGLUE_EC2_KEY_NAME:-superglue-deploy}"
 SG_NAME="${SUPERGLUE_EC2_SG_NAME:-superglue-gateway-sg}"
 INSTANCE_NAME="${SUPERGLUE_EC2_INSTANCE_NAME:-superglue-gateway}"
-DOMAIN="${SUPERGLUE_GATEWAY_DOMAIN:-gateway.myharn.sh}"
+TS_HOSTNAME="${SUPERGLUE_TAILSCALE_HOSTNAME:-superglue-gateway}"
 
 MY_IP="$(curl -sf ifconfig.me || curl -sf icanhazip.com)"
 if [[ -z "${MY_IP}" ]]; then
-  echo "error: could not determine public IP for security group" >&2
+  echo "error: could not determine public IP for temporary bootstrap SSH" >&2
   exit 1
 fi
 
-echo "Region: ${REGION}"
-echo "AWS profile: ${AWS_PROFILE}"
-echo "Your IP: ${MY_IP}/32"
-echo "Domain:  ${DOMAIN}"
-
-# Ubuntu 24.04 Noble (us-west-2). Override with SUPERGLUE_EC2_AMI if needed.
-AMI_ID="${SUPERGLUE_EC2_AMI:-ami-0ac74609c6396bed3}"
+echo "Region:   ${REGION}"
+echo "AWS prof: ${AWS_PROFILE}"
+echo "Type:     ${INSTANCE_TYPE} (${VOLUME_SIZE} GiB gp3, ARM64)"
+echo "Your IP:  ${MY_IP}/32 (temporary bootstrap SSH only)"
+echo "Tailscale hostname: ${TS_HOSTNAME}"
 
 CALLER_ARN="$(aws sts get-caller-identity --region "${REGION}" --query Arn --output text 2>/dev/null || true)"
 if [[ -z "${CALLER_ARN}" || "${CALLER_ARN}" == "None" ]]; then
@@ -33,6 +31,20 @@ if [[ -z "${CALLER_ARN}" || "${CALLER_ARN}" == "None" ]]; then
   exit 1
 fi
 echo "AWS identity: ${CALLER_ARN}"
+
+AMI_ID="${SUPERGLUE_EC2_AMI:-}"
+if [[ -z "${AMI_ID}" ]]; then
+  AMI_ID="$(aws ssm get-parameter \
+    --region "${REGION}" \
+    --name /aws/service/canonical/ubuntu/server/24.04/stable/current/arm64/hvm/ebs-gp3/ami-id \
+    --query Parameter.Value \
+    --output text 2>/dev/null || true)"
+fi
+if [[ -z "${AMI_ID}" || "${AMI_ID}" == "None" ]]; then
+  echo "error: could not resolve Ubuntu 24.04 ARM64 AMI in ${REGION}; set SUPERGLUE_EC2_AMI" >&2
+  exit 1
+fi
+echo "AMI: ${AMI_ID}"
 
 PUB_KEY="${SUPERGLUE_EC2_PUBLIC_KEY:-${HOME}/.ssh/default.pub}"
 if [[ ! -f "${PUB_KEY}" ]]; then
@@ -62,25 +74,20 @@ if [[ -z "${SG_ID}" || "${SG_ID}" == "None" ]]; then
   echo "Creating security group ${SG_NAME}..."
   SG_ID="$(aws ec2 create-security-group \
     --group-name "${SG_NAME}" \
-    --description "Superglue gateway - SSH + HTTP/HTTPS for Caddy" \
+    --description "Superglue gateway - Tailscale-only (temporary bootstrap SSH)" \
     --vpc-id "${VPC_ID}" \
+    --tag-specifications "ResourceType=security-group,Tags=[{Key=Name,Value=${INSTANCE_NAME}}]" \
     --query 'GroupId' --output text --region "${REGION}")"
-  aws ec2 authorize-security-group-ingress \
-    --group-id "${SG_ID}" \
-    --protocol tcp --port 22 --cidr "${MY_IP}/32" \
-    --region "${REGION}"
-  aws ec2 authorize-security-group-ingress \
-    --group-id "${SG_ID}" \
-    --protocol tcp --port 80 --cidr "0.0.0.0/0" \
-    --region "${REGION}"
-  aws ec2 authorize-security-group-ingress \
-    --group-id "${SG_ID}" \
-    --protocol tcp --port 443 --cidr "0.0.0.0/0" \
-    --region "${REGION}"
-  echo "Security group ${SG_ID}: SSH from ${MY_IP}/32; HTTP/HTTPS open"
 else
   echo "Using existing security group ${SG_ID}"
 fi
+
+# Allow temporary SSH from this machine during bootstrap only; setup-server.sh
+# revokes this rule once Tailscale SSH is verified.
+aws ec2 authorize-security-group-ingress \
+  --group-id "${SG_ID}" \
+  --protocol tcp --port 22 --cidr "${MY_IP}/32" \
+  --region "${REGION}" >/dev/null 2>&1 || true
 
 echo "Launching ${INSTANCE_TYPE} instance..."
 INSTANCE_ID="$(aws ec2 run-instances \
@@ -88,6 +95,7 @@ INSTANCE_ID="$(aws ec2 run-instances \
   --instance-type "${INSTANCE_TYPE}" \
   --key-name "${KEY_NAME}" \
   --security-group-ids "${SG_ID}" \
+  --associate-public-ip-address \
   --block-device-mappings "[{\"DeviceName\":\"/dev/sda1\",\"Ebs\":{\"VolumeSize\":${VOLUME_SIZE},\"VolumeType\":\"gp3\",\"DeleteOnTermination\":true}}]" \
   --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=${INSTANCE_NAME}}]" \
   --query 'Instances[0].InstanceId' --output text --region "${REGION}")"
@@ -95,41 +103,35 @@ INSTANCE_ID="$(aws ec2 run-instances \
 echo "Waiting for instance ${INSTANCE_ID}..."
 aws ec2 wait instance-running --instance-ids "${INSTANCE_ID}" --region "${REGION}"
 
-echo "Allocating Elastic IP..."
-ALLOC_JSON="$(aws ec2 allocate-address --domain vpc --region "${REGION}" --output json)"
-ALLOC_ID="$(echo "${ALLOC_JSON}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["AllocationId"])')"
-EIP="$(echo "${ALLOC_JSON}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["PublicIp"])')"
-
-aws ec2 associate-address \
-  --instance-id "${INSTANCE_ID}" \
-  --allocation-id "${ALLOC_ID}" \
-  --region "${REGION}" >/dev/null
-
-aws ec2 create-tags \
-  --resources "${ALLOC_ID}" \
-  --tags "Key=Name,Value=${INSTANCE_NAME}" \
-  --region "${REGION}" >/dev/null || true
+PUBLIC_IP="$(aws ec2 describe-instances \
+  --instance-ids "${INSTANCE_ID}" \
+  --query 'Reservations[0].Instances[0].PublicIpAddress' \
+  --output text --region "${REGION}")"
+if [[ -z "${PUBLIC_IP}" || "${PUBLIC_IP}" == "None" ]]; then
+  echo "error: instance ${INSTANCE_ID} has no public IPv4 for bootstrap/outbound" >&2
+  exit 1
+fi
 
 STATE_FILE="${HOME}/.superglue/ec2-instance.env"
 mkdir -p "${HOME}/.superglue"
+umask 077
 cat > "${STATE_FILE}" <<EOF
 SUPERGLUE_EC2_INSTANCE_ID=${INSTANCE_ID}
-SUPERGLUE_EC2_PUBLIC_IP=${EIP}
-SUPERGLUE_EC2_EIP_ALLOC_ID=${ALLOC_ID}
+SUPERGLUE_EC2_PUBLIC_IP=${PUBLIC_IP}
+SUPERGLUE_EC2_SG_ID=${SG_ID}
+SUPERGLUE_EC2_BOOTSTRAP_CIDR=${MY_IP}/32
 SUPERGLUE_EC2_REGION=${REGION}
 SUPERGLUE_EC2_KEY_NAME=${KEY_NAME}
 SUPERGLUE_EC2_USER=ubuntu
-SUPERGLUE_GATEWAY_DOMAIN=${DOMAIN}
+SUPERGLUE_TAILSCALE_HOSTNAME=${TS_HOSTNAME}
 EOF
+chmod 600 "${STATE_FILE}"
 
 echo ""
 echo "EC2 instance ready:"
-echo "  Instance ID: ${INSTANCE_ID}"
-echo "  Elastic IP:  ${EIP}"
-echo "  State file:  ${STATE_FILE}"
+echo "  Instance ID:   ${INSTANCE_ID}"
+echo "  Bootstrap IP:  ${PUBLIC_IP} (temporary SSH; closed after Tailscale join)"
+echo "  Security Grp:  ${SG_ID}"
+echo "  State file:    ${STATE_FILE}"
 echo ""
-echo "DNS (required for HTTPS):"
-echo "  Create an A record: ${DOMAIN} -> ${EIP}"
-echo "  Or run: ./deploy/setup-dns.sh"
-echo ""
-echo "Next: ./deploy/setup-dns.sh && ./deploy/setup-server.sh ubuntu@${EIP}"
+echo "Next: export TAILSCALE_AUTHKEY=... && ./deploy/setup-server.sh ubuntu@${PUBLIC_IP}"

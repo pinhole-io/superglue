@@ -1,14 +1,15 @@
 [Unit]
-Description=Superglue LLM gateway
-After=network-online.target
+Description=Superglue LLM gateway (Tailscale-only)
+After=network-online.target tailscaled.service
 Wants=network-online.target
+Requires=tailscaled.service
 
 [Service]
 Type=simple
 User=ubuntu
 WorkingDirectory=/home/ubuntu/superglue
 EnvironmentFile=/home/ubuntu/.superglue/server.env
-ExecStart=/usr/local/bin/superglue gateway --db /home/ubuntu/superglue/superglue-gateway.db serve --addr 127.0.0.1:8080
+ExecStart=/bin/bash -ec 'for _ in $(seq 1 30); do TS_IP=$(tailscale ip -4 2>/dev/null | head -n1 || true); if [ -n "$$TS_IP" ]; then exec /usr/local/bin/superglue gateway --db /home/ubuntu/superglue/superglue-gateway.db serve --addr "$$TS_IP:8080"; fi; sleep 1; done; echo "tailscale IPv4 unavailable" >&2; exit 1'
 Restart=on-failure
 RestartSec=5
 

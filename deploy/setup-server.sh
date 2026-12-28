@@ -1,18 +1,19 @@
 #!/usr/bin/env bash
-# Configure Superglue gateway + Caddy on a remote Ubuntu host.
-# Public TLS is terminated at Cloudflare (proxied). Caddy uses an internal
-# cert for origin HTTPS — set Cloudflare SSL/TLS mode to Full (not Flexible).
-# Redeploys reuse GATEWAY_MASTER_KEY from ~/.superglue/gateway.env (or the
-# remote host) and sync it into Harn (~/.harn/server.env and the Harn EC2 host).
+# Configure Tailscale + Superglue gateway + embedded admin UI on an Ubuntu host.
+# The gateway binds exclusively to the host Tailscale IPv4 address on port 8080.
+# After Tailscale SSH and /health succeed, temporary public SSH ingress is revoked.
 # Usage: ./setup-server.sh [user@host] [--local-binary /path/to/superglue]
 set -euo pipefail
+
+export AWS_PROFILE="${AWS_PROFILE:-mine}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SUPERGLUE_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 MONOREPO_ROOT="$(cd "${SUPERGLUE_DIR}/../.." && pwd)"
 
+SSH_OPTS=(-o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10)
+
 REMOTE="${SUPERGLUE_DEPLOY_REMOTE:-}"
-# just sets this after it builds the admin UI and the binary.
 LOCAL_BINARY="${SUPERGLUE_LOCAL_BINARY:-}"
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -32,29 +33,42 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-DOMAIN="${SUPERGLUE_GATEWAY_DOMAIN:-gateway.myharn.sh}"
+EC2_STATE_FILE="${HOME}/.superglue/ec2-instance.env"
+if [[ -f "${EC2_STATE_FILE}" ]]; then
+  # shellcheck source=/dev/null
+  source "${EC2_STATE_FILE}"
+fi
 
 if [[ -z "${REMOTE}" ]]; then
-  if [[ -f "${HOME}/.superglue/ec2-instance.env" ]]; then
+  REMOTE_USER_GUESS="${SUPERGLUE_EC2_USER:-ubuntu}"
+  if [[ -n "${SUPERGLUE_TAILSCALE_DNS:-}" ]] && ssh "${SSH_OPTS[@]}" "${REMOTE_USER_GUESS}@${SUPERGLUE_TAILSCALE_DNS}" "echo ok" >/dev/null 2>&1; then
+    REMOTE="${REMOTE_USER_GUESS}@${SUPERGLUE_TAILSCALE_DNS}"
+  elif [[ -n "${SUPERGLUE_EC2_PUBLIC_IP:-}" ]]; then
+    REMOTE="${REMOTE_USER_GUESS}@${SUPERGLUE_EC2_PUBLIC_IP}"
+  elif [[ -f "${HOME}/.superglue/gateway.env" ]]; then
     # shellcheck source=/dev/null
-    source "${HOME}/.superglue/ec2-instance.env"
-    REMOTE="${SUPERGLUE_EC2_USER:-ubuntu}@${SUPERGLUE_EC2_PUBLIC_IP}"
-    DOMAIN="${SUPERGLUE_GATEWAY_DOMAIN:-${DOMAIN}}"
-  else
-    echo "usage: $0 [user@host] [--local-binary /path/to/superglue]" >&2
-    exit 1
+    source "${HOME}/.superglue/gateway.env"
+    REMOTE="${SUPERGLUE_REMOTE:-}"
   fi
+fi
+
+if [[ -z "${REMOTE}" ]]; then
+  echo "usage: $0 [user@host] [--local-binary /path/to/superglue]" >&2
+  exit 1
 fi
 
 REMOTE_USER="${REMOTE%%@*}"
 REMOTE_HOST="${REMOTE#*@}"
-INTERNAL_HTTP_PORT="${SUPERGLUE_INTERNAL_HTTP_PORT:-80}"
-INTERNAL_ALLOW_IP="${SUPERGLUE_INTERNAL_ALLOW_IP:-54.202.41.32}"
+REMOTE_HOME="/home/${REMOTE_USER}"
+if [[ "${REMOTE_USER}" == "root" ]]; then
+  REMOTE_HOME="/root"
+fi
+TS_HOSTNAME="${SUPERGLUE_TAILSCALE_HOSTNAME:-superglue-gateway}"
+PORT="${SUPERGLUE_GATEWAY_PORT:-8080}"
 
-echo "Setting up Superglue gateway on ${REMOTE} (domain ${DOMAIN}, Cloudflare origin)..."
+echo "Setting up Tailscale-only Superglue gateway on ${REMOTE} (hostname ${TS_HOSTNAME}, port ${PORT})..."
 
-# Reuse the live master key. A stale GATEWAY_MASTER_KEY in the shell must not
-# rotate the gateway and break Harn admin. Generate only on first install.
+# Reuse the live master key. Generate only on first install.
 MASTER_KEY=""
 if [[ -f "${HOME}/.superglue/gateway.env" ]]; then
   # shellcheck source=/dev/null
@@ -63,8 +77,8 @@ if [[ -f "${HOME}/.superglue/gateway.env" ]]; then
 fi
 if [[ -z "${MASTER_KEY}" ]]; then
   MASTER_KEY="$(
-    ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new "${REMOTE}" \
-      "awk -F= '/^GATEWAY_MASTER_KEY=/{print substr(\$0, index(\$0,\"=\")+1)}' ~/.superglue/server.env 2>/dev/null" \
+    ssh "${SSH_OPTS[@]}" "${REMOTE}" \
+      "awk -F= '/^GATEWAY_MASTER_KEY=/{print substr(\$0, index(\$0,\"=\")+1)}' ${REMOTE_HOME}/.superglue/server.env 2>/dev/null" \
       || true
   )"
   MASTER_KEY="${MASTER_KEY//$'\r'/}"
@@ -97,7 +111,7 @@ pick_key() {
 }
 
 REMOTE_ENV_TMP="$(mktemp)"
-if scp -q "${REMOTE}:${REMOTE_HOME:-/home/${REMOTE_USER}}/.superglue/server.env" "${REMOTE_ENV_TMP}" 2>/dev/null; then
+if scp -q "${SSH_OPTS[@]}" "${REMOTE}:${REMOTE_HOME}/.superglue/server.env" "${REMOTE_ENV_TMP}" 2>/dev/null; then
   set -a
   # shellcheck source=/dev/null
   source "${REMOTE_ENV_TMP}"
@@ -120,13 +134,24 @@ for f in \
   "${MONOREPO_ROOT}/projects/harn/.env" \
   "${HOME}/.superglue/server.env"; do
   if [[ -f "${f}" ]]; then
-    # shellcheck disable=SC1090
     set -a
     # shellcheck source=/dev/null
     source "${f}"
     set +a
   fi
 done
+
+if [[ -z "${TAILSCALE_AUTHKEY:-}" && -f "${HOME}/.superglue/tailscale.env" ]]; then
+  TS_FIRST_LINE="$(grep -vE '^[[:space:]]*(#|$)' "${HOME}/.superglue/tailscale.env" | head -n1 | tr -d '[:space:]' || true)"
+  if [[ "${TS_FIRST_LINE}" == tskey-* ]]; then
+    TAILSCALE_AUTHKEY="${TS_FIRST_LINE}"
+  else
+    set -a
+    # shellcheck source=/dev/null
+    source "${HOME}/.superglue/tailscale.env"
+    set +a
+  fi
+fi
 
 OPENAI_KEY="$(pick_key "${OPENAI_API_KEY:-}" "${REMOTE_OPENAI}")"
 ANTHROPIC_KEY="$(pick_key "${ANTHROPIC_API_KEY:-}" "${REMOTE_ANTHROPIC}")"
@@ -136,12 +161,8 @@ OPENROUTER_KEY="$(pick_key "${OPENROUTER_API_KEY:-${OPENROUTER_GATEWAY_KEY:-}}" 
 RUNINFRA_KEY="$(pick_key "${RUNINFRA_GATEWAY_KEY:-}" "${REMOTE_RUNINFRA}")"
 VERCEL_KEY="$(pick_key "${VERCEL_GATEWAY_KEY:-${AI_GATEWAY_API_KEY:-}}" "${REMOTE_VERCEL}")"
 TYPESAFE_KEY="$(pick_key "${TYPESAFE_API_KEY:-}" "${REMOTE_TYPESAFE}")"
-DEFAULT_ALLOWED_MODELS="openai:*,anthropic:*,xai:*,groq:*,openrouter:*,runinfra:*,vercel:*,typesafe:*"
-CAPTURE_BUCKET="${SUPERGLUE_CAPTURE_S3_BUCKET:-superglue-gateway-capture}"
-CAPTURE_PREFIX="${SUPERGLUE_CAPTURE_S3_PREFIX:-gateway-capture}"
-CAPTURE_REGION="${AWS_REGION:-us-west-2}"
 
-if [[ -z "${OPENAI_KEY}" && -z "${ANTHROPIC_KEY}" && -z "${XAI_KEY}" && -z "${GROQ_KEY}" && -z "${OPENROUTER_KEY}" && -z "${RUNINFRA_KEY}" && -z "${VERCEL_KEY}" ]]; then
+if [[ -z "${OPENAI_KEY}" && -z "${ANTHROPIC_KEY}" && -z "${XAI_KEY}" && -z "${GROQ_KEY}" && -z "${OPENROUTER_KEY}" && -z "${RUNINFRA_KEY}" && -z "${VERCEL_KEY}" && -z "${TYPESAFE_KEY}" ]]; then
   echo "error: no provider API keys found; set OPENAI_API_KEY (or another provider) locally" >&2
   exit 1
 fi
@@ -156,63 +177,103 @@ configured_providers=()
 [[ -n "${VERCEL_KEY}" ]] && configured_providers+=(vercel)
 [[ -n "${TYPESAFE_KEY}" ]] && configured_providers+=(typesafe)
 echo "Provider keys to install: ${configured_providers[*]}"
-echo "Capture: s3://${CAPTURE_BUCKET}/${CAPTURE_PREFIX} (region ${CAPTURE_REGION})"
+
+REMOTE_ARCH="$(ssh "${SSH_OPTS[@]}" "${REMOTE}" "uname -m")"
+HOST_ARCH="$(uname -m)"
+echo "Remote arch: ${REMOTE_ARCH} (local arch: ${HOST_ARCH})"
 
 if [[ -z "${LOCAL_BINARY}" ]]; then
-  echo "Building superglue release binary with gateway feature..."
-  cargo build --locked --release --features gateway,capture --manifest-path "${SUPERGLUE_DIR}/Cargo.toml" --bin superglue
-  LOCAL_BINARY="${SUPERGLUE_DIR}/target/release/superglue"
+  echo "Building gateway-admin UI..."
+  npm ci --prefix "${SUPERGLUE_DIR}/gateway-admin"
+  npm run build --prefix "${SUPERGLUE_DIR}/gateway-admin"
+
+  TARGET_ROOT="${CARGO_TARGET_DIR:-${SUPERGLUE_DIR}/target}"
+  if [[ "${REMOTE_ARCH}" == "aarch64" && "${HOST_ARCH}" != "aarch64" ]]; then
+    if ! command -v cargo-zigbuild >/dev/null 2>&1; then
+      echo "error: cargo-zigbuild is required to cross-compile for aarch64 from ${HOST_ARCH}" >&2
+      exit 1
+    fi
+    echo "Cross-building superglue (aarch64-unknown-linux-gnu, features: gateway)..."
+    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="" \
+      cargo zigbuild --locked --release --features gateway \
+      --target aarch64-unknown-linux-gnu.2.39 \
+      --manifest-path "${SUPERGLUE_DIR}/Cargo.toml" --bin superglue
+    LOCAL_BINARY="${TARGET_ROOT}/aarch64-unknown-linux-gnu/release/superglue"
+  else
+    echo "Building superglue release binary (features: gateway)..."
+    cargo build --locked --release --features gateway \
+      --manifest-path "${SUPERGLUE_DIR}/Cargo.toml" --bin superglue
+    LOCAL_BINARY="${TARGET_ROOT}/release/superglue"
+  fi
 fi
+
 if [[ ! -x "${LOCAL_BINARY}" ]]; then
   echo "error: binary not found or not executable: ${LOCAL_BINARY}" >&2
   exit 1
 fi
 
-resolve_a() {
-  local name="$1"
-  if command -v dig >/dev/null 2>&1; then
-    dig +short "${name}" A 2>/dev/null | head -1 || true
-  else
-    getent ahostsv4 "${name}" 2>/dev/null | awk '{print $1; exit}' || true
-  fi
-}
-
-# Cloudflare proxy: public A records are Cloudflare IPs, not the EIP.
-RESOLVED="$(resolve_a "${DOMAIN}")"
-if [[ -z "${RESOLVED}" ]]; then
-  echo "warning: ${DOMAIN} does not resolve yet; ensure Cloudflare has a proxied A record -> ${REMOTE_HOST}" >&2
-else
-  echo "DNS OK: ${DOMAIN} -> ${RESOLVED} (Cloudflare edge; origin ${REMOTE_HOST})"
-fi
-
-echo "Installing system packages on remote..."
-ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new "${REMOTE}" bash -s <<REMOTE_DEPS
+echo "Installing base packages and Tailscale on remote..."
+ssh "${SSH_OPTS[@]}" "${REMOTE}" bash -s <<'REMOTE_DEPS'
 set -euo pipefail
 sudo apt-get update -qq
-sudo apt-get install -y -qq curl ca-certificates debian-keyring debian-archive-keyring apt-transport-https
+sudo apt-get install -y -qq curl ca-certificates python3
 
-if ! command -v caddy >/dev/null 2>&1; then
-  curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | sudo gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
-  curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' | sudo tee /etc/apt/sources.list.d/caddy-stable.list >/dev/null
-  sudo apt-get update -qq
-  sudo apt-get install -y -qq caddy
+if systemctl is-active --quiet caddy 2>/dev/null || systemctl is-enabled --quiet caddy 2>/dev/null; then
+  sudo systemctl disable --now caddy || true
 fi
+
+if ! command -v tailscale >/dev/null 2>&1; then
+  curl -fsSL https://tailscale.com/install.sh | sh
+fi
+sudo systemctl enable --now tailscaled
 REMOTE_DEPS
 
-echo "Copying superglue binary..."
-ssh "${REMOTE}" "sudo mkdir -p /usr/local/bin"
-scp -q "${LOCAL_BINARY}" "${REMOTE}:/tmp/superglue"
-ssh "${REMOTE}" "sudo install -m 755 /tmp/superglue /usr/local/bin/superglue && rm /tmp/superglue"
-
-REMOTE_HOME="/home/${REMOTE_USER}"
-if [[ "${REMOTE_USER}" == "root" ]]; then
-  REMOTE_HOME="/root"
+REMOTE_TS_IP="$(ssh "${SSH_OPTS[@]}" "${REMOTE}" "tailscale ip -4 2>/dev/null | head -n1 || true")"
+if [[ -z "${REMOTE_TS_IP}" || "${SUPERGLUE_TAILSCALE_REAUTH:-0}" == "1" ]]; then
+  if [[ -z "${TAILSCALE_AUTHKEY:-}" ]]; then
+    echo "error: remote is not joined to Tailscale and TAILSCALE_AUTHKEY is unset" >&2
+    echo "Export a reusable/pre-approved TAILSCALE_AUTHKEY and re-run." >&2
+    exit 1
+  fi
+  echo "Joining Tailscale tailnet as ${TS_HOSTNAME} (with Tailscale SSH enabled)..."
+  printf '%s' "${TAILSCALE_AUTHKEY}" | ssh "${SSH_OPTS[@]}" "${REMOTE}" "
+    set -euo pipefail
+    KEY_TMP=\$(mktemp /tmp/.ts-authkey.XXXXXX)
+    trap 'rm -f \"\${KEY_TMP}\"' EXIT
+    chmod 600 \"\${KEY_TMP}\"
+    cat > \"\${KEY_TMP}\"
+    sudo tailscale up --auth-key=\"file:\${KEY_TMP}\" --hostname=\"${TS_HOSTNAME}\" --ssh
+  "
+else
+  echo "Tailscale already connected (${REMOTE_TS_IP}); ensuring Tailscale SSH is enabled..."
+  ssh "${SSH_OPTS[@]}" "${REMOTE}" "sudo tailscale set --ssh --hostname=\"${TS_HOSTNAME}\""
 fi
+
+TS_IP="$(ssh "${SSH_OPTS[@]}" "${REMOTE}" "tailscale ip -4 | head -n1")"
+TS_DNS="$(ssh "${SSH_OPTS[@]}" "${REMOTE}" "tailscale status --json | python3 -c 'import json,sys; print(json.load(sys.stdin)[\"Self\"][\"DNSName\"].rstrip(\".\"))'")"
+if [[ -z "${TS_IP}" || -z "${TS_DNS}" ]]; then
+  echo "error: failed to read remote Tailscale IP or MagicDNS name" >&2
+  exit 1
+fi
+echo "Tailscale node: ${TS_DNS} (${TS_IP})"
+
+echo "Copying superglue binary..."
+ssh "${SSH_OPTS[@]}" "${REMOTE}" "sudo mkdir -p /usr/local/bin"
+scp -q "${SSH_OPTS[@]}" "${LOCAL_BINARY}" "${REMOTE}:/tmp/superglue"
+ssh "${SSH_OPTS[@]}" "${REMOTE}" "sudo install -m 755 /tmp/superglue /usr/local/bin/superglue && rm /tmp/superglue"
+
 DATA_DIR="${REMOTE_HOME}/superglue"
 ENV_DIR="${REMOTE_HOME}/.superglue"
 
-echo "Writing data dir, env, Caddyfile, and systemd unit..."
-ssh "${REMOTE}" "mkdir -p ${DATA_DIR} ${ENV_DIR} && chmod 700 ${ENV_DIR}"
+echo "Writing data dir, server.env, and systemd unit..."
+ssh "${SSH_OPTS[@]}" "${REMOTE}" "mkdir -p ${DATA_DIR} ${ENV_DIR} && chmod 700 ${ENV_DIR}"
+
+if [[ -n "${SUPERGLUE_RESTORE_DB:-}" && -f "${SUPERGLUE_RESTORE_DB}" ]]; then
+  echo "Restoring gateway SQLite DB from ${SUPERGLUE_RESTORE_DB}..."
+  ssh "${SSH_OPTS[@]}" "${REMOTE}" "sudo systemctl stop superglue-gateway 2>/dev/null || true"
+  scp -q "${SSH_OPTS[@]}" "${SUPERGLUE_RESTORE_DB}" "${REMOTE}:${DATA_DIR}/superglue-gateway.db"
+  ssh "${SSH_OPTS[@]}" "${REMOTE}" "chmod 600 ${DATA_DIR}/superglue-gateway.db"
+fi
 
 LOCAL_ENV_TMP="$(mktemp)"
 chmod 600 "${LOCAL_ENV_TMP}"
@@ -227,97 +288,119 @@ RUNINFRA_GATEWAY_KEY=${RUNINFRA_KEY}
 VERCEL_GATEWAY_KEY=${VERCEL_KEY}
 TYPESAFE_API_KEY=${TYPESAFE_KEY}
 RUST_LOG=info
-AWS_REGION=${CAPTURE_REGION}
-SUPERGLUE_CAPTURE_S3_BUCKET=${CAPTURE_BUCKET}
-SUPERGLUE_CAPTURE_S3_PREFIX=${CAPTURE_PREFIX}
 EOF
-scp -q "${LOCAL_ENV_TMP}" "${REMOTE}:${ENV_DIR}/server.env"
-rm -f "${LOCAL_ENV_TMP}"
-ssh "${REMOTE}" "chmod 600 ${ENV_DIR}/server.env"
-
-# Caddyfile: public HTTPS for Cloudflare Full. Port 80 is Harn-only HTTP
-# (that SG port is already open). Other clients get HTTPS redirect.
-CADDY_TMP="$(mktemp)"
-cat > "${CADDY_TMP}" <<EOF
-{
-	auto_https disable_redirects
-}
-
-${DOMAIN} {
-	tls internal
-	reverse_proxy 127.0.0.1:8080
-}
-
-:${INTERNAL_HTTP_PORT} {
-	@harn remote_ip ${INTERNAL_ALLOW_IP}
-	handle @harn {
-		reverse_proxy 127.0.0.1:8080
-	}
-	handle {
-		redir https://${DOMAIN}{uri} permanent
-	}
-}
+if [[ -n "${SUPERGLUE_CAPTURE_S3_BUCKET:-}" ]]; then
+  cat >> "${LOCAL_ENV_TMP}" <<EOF
+AWS_REGION=${AWS_REGION:-us-west-2}
+SUPERGLUE_CAPTURE_S3_BUCKET=${SUPERGLUE_CAPTURE_S3_BUCKET}
+SUPERGLUE_CAPTURE_S3_PREFIX=${SUPERGLUE_CAPTURE_S3_PREFIX:-gateway-capture}
 EOF
-scp -q "${CADDY_TMP}" "${REMOTE}:/tmp/Caddyfile"
-rm -f "${CADDY_TMP}"
-ssh "${REMOTE}" bash -s <<REMOTE_CADDY
-set -euo pipefail
-# Caddy runs as user caddy. scp + mv keeps the ubuntu 0600 temp file, so
-# install as root:caddy 0640 (Debian package layout).
-sudo install -m 640 -o root -g caddy /tmp/Caddyfile /etc/caddy/Caddyfile
-rm -f /tmp/Caddyfile
-sudo systemctl enable caddy
-if ! sudo systemctl restart caddy; then
-  sudo journalctl -u caddy -n 40 --no-pager >&2 || true
-  exit 1
 fi
-REMOTE_CADDY
+scp -q "${SSH_OPTS[@]}" "${LOCAL_ENV_TMP}" "${REMOTE}:${ENV_DIR}/server.env"
+rm -f "${LOCAL_ENV_TMP}"
+ssh "${SSH_OPTS[@]}" "${REMOTE}" "chmod 600 ${ENV_DIR}/server.env"
 
-scp -q "${SCRIPT_DIR}/superglue-gateway.service" "${REMOTE}:/tmp/superglue-gateway.service"
-ssh "${REMOTE}" bash -s <<REMOTE_SYSTEMD
+scp -q "${SSH_OPTS[@]}" "${SCRIPT_DIR}/superglue-gateway.service" "${REMOTE}:/tmp/superglue-gateway.service"
+ssh "${SSH_OPTS[@]}" "${REMOTE}" bash -s <<REMOTE_SYSTEMD
 set -euo pipefail
-sudo sed "s/User=ubuntu/User=${REMOTE_USER}/; s|/home/ubuntu|${REMOTE_HOME}|g" \
+sudo sed "s/User=ubuntu/User=${REMOTE_USER}/; s|/home/ubuntu|${REMOTE_HOME}|g; s|:8080|:${PORT}|g" \
   /tmp/superglue-gateway.service | sudo tee /etc/systemd/system/superglue-gateway.service >/dev/null
-rm /tmp/superglue-gateway.service
+rm -f /tmp/superglue-gateway.service
 sudo systemctl daemon-reload
 sudo systemctl enable superglue-gateway
 sudo systemctl restart superglue-gateway
 REMOTE_SYSTEMD
 
-echo "Waiting for local health check..."
-for i in $(seq 1 30); do
-  if ssh "${REMOTE}" "curl -sf http://127.0.0.1:8080/health" >/dev/null 2>&1; then
+echo "Waiting for Tailscale-bound health check on remote (${TS_IP}:${PORT})..."
+LOCAL_OK=0
+for _ in $(seq 1 30); do
+  if ssh "${SSH_OPTS[@]}" "${REMOTE}" "curl -sf http://${TS_IP}:${PORT}/health" >/dev/null 2>&1; then
+    LOCAL_OK=1
     break
   fi
   sleep 2
 done
-
-if ! ssh "${REMOTE}" "curl -sf http://127.0.0.1:8080/health" >/dev/null 2>&1; then
-  echo "error: gateway health check failed" >&2
-  ssh "${REMOTE}" "sudo journalctl -u superglue-gateway -n 40 --no-pager" >&2 || true
+if [[ "${LOCAL_OK}" -ne 1 ]]; then
+  echo "error: gateway health check failed on ${TS_IP}:${PORT}" >&2
+  ssh "${SSH_OPTS[@]}" "${REMOTE}" "sudo journalctl -u superglue-gateway -n 40 --no-pager" >&2 || true
   exit 1
 fi
 
-echo "Waiting for public HTTPS health..."
-HTTPS_OK=0
-for i in $(seq 1 36); do
-  if curl -sf "https://${DOMAIN}/health" >/dev/null 2>&1; then
-    HTTPS_OK=1
+echo "Verifying MagicDNS health from this machine (http://${TS_DNS}:${PORT}/health)..."
+TS_OK=0
+for _ in $(seq 1 15); do
+  if curl -sf "http://${TS_DNS}:${PORT}/health" >/dev/null 2>&1; then
+    TS_OK=1
     break
   fi
-  sleep 5
+  sleep 2
 done
+if [[ "${TS_OK}" -ne 1 ]]; then
+  echo "error: MagicDNS health check failed from local host (http://${TS_DNS}:${PORT}/health)" >&2
+  exit 1
+fi
 
-# Persist master key locally for operator use
+echo "Verifying Tailscale SSH (${REMOTE_USER}@${TS_DNS})..."
+TS_SSH_OK=0
+for _ in $(seq 1 12); do
+  if ssh "${SSH_OPTS[@]}" "${REMOTE_USER}@${TS_DNS}" "echo ok" >/dev/null 2>&1; then
+    TS_SSH_OK=1
+    break
+  fi
+  sleep 2
+done
+if [[ "${TS_SSH_OK}" -ne 1 ]]; then
+  echo "warning: Tailscale SSH not ready yet; keeping bootstrap SG rule until Tailscale SSH works" >&2
+elif [[ -n "${SUPERGLUE_EC2_SG_ID:-}" && "${SUPERGLUE_CLOSE_PUBLIC_SG:-1}" == "1" ]]; then
+  REGION="${SUPERGLUE_EC2_REGION:-${AWS_REGION:-us-west-2}}"
+  if aws sts get-caller-identity --region "${REGION}" >/dev/null 2>&1; then
+    echo "Revoking public ingress rules on security group ${SUPERGLUE_EC2_SG_ID}..."
+    PERMS_JSON="$(aws ec2 describe-security-groups \
+      --region "${REGION}" \
+      --group-ids "${SUPERGLUE_EC2_SG_ID}" \
+      --query 'SecurityGroups[0].IpPermissions' \
+      --output json 2>/dev/null || echo '[]')"
+    if [[ "${PERMS_JSON}" != "[]" && -n "${PERMS_JSON}" ]]; then
+      aws ec2 revoke-security-group-ingress \
+        --region "${REGION}" \
+        --group-id "${SUPERGLUE_EC2_SG_ID}" \
+        --ip-permissions "${PERMS_JSON}" >/dev/null
+      echo "Security group ${SUPERGLUE_EC2_SG_ID} now has zero public inbound rules."
+    else
+      echo "Security group ${SUPERGLUE_EC2_SG_ID} already has zero public inbound rules."
+    fi
+  else
+    echo "warning: AWS credentials unavailable; revoke port 22 on ${SUPERGLUE_EC2_SG_ID} manually" >&2
+  fi
+fi
+
+# Persist operator env locally
 mkdir -p "${HOME}/.superglue"
+GATEWAY_URL="http://${TS_DNS}:${PORT}"
 LOCAL_ENV="${HOME}/.superglue/gateway.env"
+umask 077
 cat > "${LOCAL_ENV}" <<EOF
-export SUPERGLUE_GATEWAY_URL=https://${DOMAIN}
-export SUPERGLUE_GATEWAY_DOMAIN=${DOMAIN}
+export SUPERGLUE_GATEWAY_URL=${GATEWAY_URL}
+export SUPERGLUE_GATEWAY_DOMAIN=${TS_DNS}
 export GATEWAY_MASTER_KEY=${MASTER_KEY}
-export SUPERGLUE_REMOTE=${REMOTE}
+export SUPERGLUE_REMOTE=${REMOTE_USER}@${TS_DNS}
 EOF
 chmod 600 "${LOCAL_ENV}"
+
+if [[ -f "${EC2_STATE_FILE}" ]]; then
+  cat > "${EC2_STATE_FILE}" <<EOF
+SUPERGLUE_EC2_INSTANCE_ID=${SUPERGLUE_EC2_INSTANCE_ID:-}
+SUPERGLUE_EC2_PUBLIC_IP=${SUPERGLUE_EC2_PUBLIC_IP:-}
+SUPERGLUE_EC2_SG_ID=${SUPERGLUE_EC2_SG_ID:-}
+SUPERGLUE_EC2_REGION=${SUPERGLUE_EC2_REGION:-${AWS_REGION:-us-west-2}}
+SUPERGLUE_EC2_KEY_NAME=${SUPERGLUE_EC2_KEY_NAME:-superglue-deploy}
+SUPERGLUE_EC2_USER=${REMOTE_USER}
+SUPERGLUE_TAILSCALE_HOSTNAME=${TS_HOSTNAME}
+SUPERGLUE_TAILSCALE_IP=${TS_IP}
+SUPERGLUE_TAILSCALE_DNS=${TS_DNS}
+EOF
+  chmod 600 "${EC2_STATE_FILE}"
+fi
 
 upsert_env_kv() {
   local file="$1"
@@ -347,112 +430,23 @@ upsert_env_kv() {
   chmod 600 "${file}"
 }
 
-sync_harn_gateway_env() {
-  local gateway_url="https://${DOMAIN}"
-  local origin_url="http://${REMOTE_HOST}"
-  if [[ "${INTERNAL_HTTP_PORT}" != "80" ]]; then
-    origin_url="http://${REMOTE_HOST}:${INTERNAL_HTTP_PORT}"
-  fi
-  local harn_env="${HOME}/.harn/server.env"
-  echo "Syncing GATEWAY_MASTER_KEY into ${harn_env}"
-  # Local cargo-run Harn is not on INTERNAL_ALLOW_IP. Origin :80 301s those
-  # clients to Cloudflare and /v1/models then fails JSON parse.
-  upsert_env_kv "${harn_env}" SUPERGLUE_GATEWAY_URL "${gateway_url}"
-  upsert_env_kv "${harn_env}" SUPERGLUE_GATEWAY_ORIGIN_URL "${gateway_url}"
-  upsert_env_kv "${harn_env}" GATEWAY_MASTER_KEY "${MASTER_KEY}"
-  upsert_env_kv "${harn_env}" OPENAI_BASE_URL "${gateway_url}"
-  upsert_env_kv "${harn_env}" HARN_GATEWAY_ALLOWED_MODELS \
-    "${DEFAULT_ALLOWED_MODELS}"
-
+DEFAULT_ALLOWED_MODELS="openai:*,anthropic:*,xai:*,groq:*,openrouter:*,runinfra:*,vercel:*,typesafe:*"
+HARN_ENV="${HOME}/.harn/server.env"
+if [[ -f "${HARN_ENV}" ]] || systemctl --user is-active --quiet harn-server 2>/dev/null; then
+  echo "Syncing Tailscale gateway URL and master key into ${HARN_ENV}..."
+  upsert_env_kv "${HARN_ENV}" SUPERGLUE_GATEWAY_URL "${GATEWAY_URL}"
+  upsert_env_kv "${HARN_ENV}" SUPERGLUE_GATEWAY_ORIGIN_URL "${GATEWAY_URL}"
+  upsert_env_kv "${HARN_ENV}" GATEWAY_MASTER_KEY "${MASTER_KEY}"
+  upsert_env_kv "${HARN_ENV}" OPENAI_BASE_URL "${GATEWAY_URL}"
+  upsert_env_kv "${HARN_ENV}" HARN_GATEWAY_ALLOWED_MODELS "${DEFAULT_ALLOWED_MODELS}"
   if systemctl --user is-active --quiet harn-server 2>/dev/null; then
-    echo "Restarting local systemd user unit harn-server"
     systemctl --user restart harn-server
   fi
-
-  local harn_remote=""
-  if [[ -f "${HOME}/.harn/ec2-instance.env" ]]; then
-    # shellcheck source=/dev/null
-    source "${HOME}/.harn/ec2-instance.env"
-    if [[ -n "${HARN_EC2_PUBLIC_IP:-}" ]]; then
-      harn_remote="${HARN_EC2_USER:-ubuntu}@${HARN_EC2_PUBLIC_IP}"
-    fi
-  fi
-  if [[ -z "${harn_remote}" && -f "${HOME}/.harn/remote-server.env" ]]; then
-    # shellcheck source=/dev/null
-    source "${HOME}/.harn/remote-server.env"
-    harn_remote="${HARN_REMOTE:-}"
-    if [[ -z "${harn_remote}" && -n "${HARN_REMOTE_HOST:-}" ]]; then
-      harn_remote="${HARN_REMOTE_USER:-ubuntu}@${HARN_REMOTE_HOST}"
-    fi
-  fi
-  if [[ -z "${harn_remote}" ]]; then
-    echo "note: no Harn remote host in ~/.harn/ec2-instance.env or ~/.harn/remote-server.env"
-    return
-  fi
-
-  echo "Syncing GATEWAY_MASTER_KEY to Harn host ${harn_remote}"
-  if ! ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new "${harn_remote}" bash -s <<REMOTE_HARN_ENV
-set -euo pipefail
-FILE="\$HOME/.harn/server.env"
-mkdir -p "\$HOME/.harn"
-touch "\$FILE"
-chmod 600 "\$FILE"
-upsert() {
-  local key="\$1"
-  local value="\$2"
-  local tmp found=0 line
-  tmp="\$(mktemp)"
-  chmod 600 "\$tmp"
-  while IFS= read -r line || [[ -n "\$line" ]]; do
-    if [[ "\$line" == "\${key}="* ]]; then
-      printf '%s=%s\n' "\$key" "\$value"
-      found=1
-    else
-      printf '%s\n' "\$line"
-    fi
-  done < "\$FILE" > "\$tmp"
-  if [[ "\$found" -eq 0 ]]; then
-    printf '%s=%s\n' "\$key" "\$value" >> "\$tmp"
-  fi
-  mv "\$tmp" "\$FILE"
-  chmod 600 "\$FILE"
-}
-upsert SUPERGLUE_GATEWAY_URL '${gateway_url}'
-upsert SUPERGLUE_GATEWAY_ORIGIN_URL '${origin_url}'
-upsert GATEWAY_MASTER_KEY '${MASTER_KEY}'
-upsert OPENAI_BASE_URL '${origin_url}'
-upsert HARN_GATEWAY_ALLOWED_MODELS '${DEFAULT_ALLOWED_MODELS}'
-if systemctl is-active --quiet harn-server 2>/dev/null; then
-  sudo systemctl restart harn-server
 fi
-REMOTE_HARN_ENV
-  then
-    echo "warning: could not sync GATEWAY_MASTER_KEY to Harn host ${harn_remote}" >&2
-  else
-    echo "Synced Harn host ${harn_remote}"
-  fi
-}
-
-sync_harn_gateway_env
 
 echo ""
-echo "Gateway configured on ${REMOTE}"
-echo "  Local health: OK (http://127.0.0.1:8080/health)"
-echo "  Harn origin:  http://${REMOTE_HOST}:${INTERNAL_HTTP_PORT} (allow ${INTERNAL_ALLOW_IP})"
-if [[ "${HTTPS_OK}" -eq 1 ]]; then
-  echo "  Public URL:   https://${DOMAIN}/health OK"
-else
-  echo "  Public URL:   https://${DOMAIN}/health not ready yet"
-  echo "  Check:        Cloudflare proxied A -> ${REMOTE_HOST}, SSL/TLS mode Full"
-  echo "  Debug:        ssh ${REMOTE} 'sudo journalctl -u caddy -n 40 --no-pager'"
-fi
+echo "Gateway configured on ${TS_DNS} (${TS_IP})"
+echo "  Gateway URL:  ${GATEWAY_URL}"
+echo "  Admin UI:     ${GATEWAY_URL}/admin"
+echo "  Tailscale SSH: ssh ${REMOTE_USER}@${TS_DNS}"
 echo "  Operator env: ${LOCAL_ENV}"
-echo "  Harn env:     ${HOME}/.harn/server.env (synced; remote Harn restarted when reachable)"
-echo "  If local Harn is cargo run, restart it in a clean shell so it loads ~/.harn/server.env"
-echo ""
-echo "Create a virtual key (example):"
-echo "  source ${LOCAL_ENV}"
-echo "  curl -sS -X POST \"\${SUPERGLUE_GATEWAY_URL}/v1/budgets\" \\"
-echo "    -H \"X-Superglue-Key: Bearer \${GATEWAY_MASTER_KEY}\" \\"
-echo "    -H 'Content-Type: application/json' \\"
-echo "    -d '{\"max_budget\": 50.0, \"duration_sec\": 2592000, \"enforce\": true}'"
