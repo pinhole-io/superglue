@@ -148,7 +148,7 @@ client.registerTool("get_time", "UTC time", "{}", callback, staticTool = true)
 - Python: `uv run examples/32_context_optimization.py`
 - JS: `node examples/32_context_optimization.mjs`
 
-Integration tests: `tests/context_optimization_wiremock.rs`.
+Integration tests: `tests/context_optimization_wiremock/main.rs`.
 
 ## Benchmarks
 
@@ -227,7 +227,7 @@ Examples **33** and **34** also print a **multi-turn conversation** section afte
 
 ## Reference
 
-- Dynamic routing: `src/tools/router.rs`
+- Dynamic routing: `src/tools/router/mod.rs`
 - Round condensing: `src/context/condense.rs`
-- AAAK encoding: `src/context/aaak.rs`
+- AAAK encoding: `src/context/aaak/mod.rs`
 - History summary: `src/context/summarize.rs`

@@ -98,7 +98,7 @@ The first delay is `initial_delay_ms`. Each later delay doubles.
 ## Tests
 
 `tools::harness` runs a scripted plan with no network.
-`tests/chat_tool_loop_wiremock.rs` serves fake tool-call responses.
+`tests/chat_tool_loop_wiremock/main.rs` serves fake tool-call responses.
 
 ## See also
 

@@ -5,9 +5,9 @@ on:
     branches: [main]
     paths: &mutated
       - src/gateway/model_access.rs
-      - src/http/sse.rs
+      - src/http/sse/**
       - src/http/retry.rs
-      - src/audit/jsonl.rs
+      - src/audit/jsonl/**
       - src/gateway/budget.rs
       - src/providers/model_ref.rs
       - tests/audit.rs

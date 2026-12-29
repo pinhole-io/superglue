@@ -32,7 +32,19 @@ rust-version.workspace = true
 description = "Superglue library and CLI"
 
 [workspace.lints.clippy]
+dbg_macro = "warn"
+exit = "warn"
 expect_used = "warn"
+get_unwrap = "warn"
+indexing_slicing = "warn"
+mem_forget = "warn"
+panic = "warn"
+string_slice = "warn"
+todo = "warn"
+too_many_arguments = "warn"
+type_complexity = "warn"
+unimplemented = "warn"
+unwrap_in_result = "warn"
 unwrap_used = "warn"
 
 [features]
@@ -153,12 +165,12 @@ proptest = { version = "1.12", default-features = false, features = ["std"] }
 
 [[test]]
 name = "gateway"
-path = "tests/gateway.rs"
+path = "tests/gateway/main.rs"
 required-features = ["gateway"]
 
 [[test]]
 name = "gateway_capture"
-path = "tests/gateway_capture.rs"
+path = "tests/gateway_capture/main.rs"
 required-features = ["capture"]
 
 [[test]]
@@ -168,7 +180,7 @@ required-features = ["gateway"]
 
 [[test]]
 name = "context_optimization_wiremock"
-path = "tests/context_optimization_wiremock.rs"
+path = "tests/context_optimization_wiremock/main.rs"
 required-features = ["code"]
 
 [[test]]

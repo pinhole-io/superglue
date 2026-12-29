@@ -13,7 +13,7 @@ No feature means the default build.
 | `tower`, `tower-http`, `axum` | `gateway` | HTTP gateway and middleware |
 | `tokio-tungstenite`, `rustls`, `url` | `realtime` | Voice WebSocket |
 
-SSE parsing is in `src/http/sse.rs`. It is not a separate crate.
+SSE parsing is in `src/http/sse/mod.rs`. It is not a separate crate.
 
 ## Serialization
 

@@ -415,6 +415,7 @@ The full parity table is in [examples/README.md](examples/README.md).
 ```bash
 cargo fmt
 cargo clippy --all-targets --all-features -- -D warnings
+bash scripts/check-max-lines.sh
 cargo test
 ```
 
