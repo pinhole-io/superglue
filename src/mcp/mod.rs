@@ -357,6 +357,8 @@ impl Tool for McpTool {
 mod tests {
     use super::*;
 
+    use crate::fixture::Fixture as _;
+
     #[test]
     fn prefixed_tool_name_avoids_collisions() {
         assert_eq!(prefixed_tool_name("srv", "echo"), "srv__echo");
@@ -373,7 +375,7 @@ mod tests {
         };
         assert_eq!(config.auth_header.as_deref(), Some("access-token"));
         let transport_config = StreamableHttpClientTransportConfig::with_uri(config.url.clone())
-            .auth_header(config.auth_header.unwrap());
+            .auth_header(config.auth_header.or_fail());
         assert_eq!(
             transport_config.auth_header.as_deref(),
             Some("access-token")
@@ -389,7 +391,7 @@ mod tests {
     #[test]
     fn mcp_tool_to_spec_uses_registered_name() {
         let schema: rmcp::model::JsonObject =
-            serde_json::from_value(json!({"type": "object"})).unwrap();
+            serde_json::from_value(json!({"type": "object"})).or_fail();
         let tool = McpToolDef::new("echo", "echo args", schema);
         let spec = mcp_tool_to_spec(&tool, "srv__echo");
         assert_eq!(spec.name, "srv__echo");

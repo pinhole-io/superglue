@@ -3,6 +3,7 @@
 use superglue::Client;
 use superglue::agents::AgentSpec;
 use superglue::chat::ChatOptions;
+use superglue::fixture::Fixture as _;
 use superglue::graph::Graph;
 use superglue::guardrails::GuardrailRegistry;
 use superglue::hooks::HookRegistry;
@@ -61,7 +62,7 @@ async fn agent_graph_writes_the_second_node() {
         std::sync::Arc::new(ToolRegistry::new()),
         std::sync::Arc::new(HookRegistry::new()),
         std::sync::Arc::new(GuardrailRegistry::new()),
-        std::sync::Arc::new(HttpClient::new(http_config).unwrap()),
+        std::sync::Arc::new(HttpClient::new(http_config).or_fail()),
     );
     let spec = AgentSpec::new("writer", "a careful writer");
     let graph = Graph::builder("review")
@@ -71,11 +72,11 @@ async fn agent_graph_writes_the_second_node() {
         .depends("polish", ["draft"])
         .output("polish")
         .build()
-        .unwrap();
+        .or_fail();
 
     let answer = client
         .run_graph(&graph, serde_json::json!({"question": "ownership"}))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(answer, serde_json::json!("POLISHED"));
 }

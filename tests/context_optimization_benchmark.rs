@@ -8,21 +8,23 @@ use wiremock_scenario::{
     run_scenario_with_raw,
 };
 
+use superglue::fixture::Fixture as _;
+
 #[tokio::test]
 async fn fat_payloads_code_mode_uses_fewer_tokens_than_standard() {
     for profile in ConversationProfile::ALL {
         let standard_cfg = BENCH_CONFIGS
             .iter()
             .find(|cfg| cfg.label == "standard")
-            .expect("standard config");
+            .or_fail_with("standard config");
         let code_cfg = BENCH_CONFIGS
             .iter()
             .find(|cfg| cfg.label == "code")
-            .expect("code config");
+            .or_fail_with("code config");
         let code_condense_cfg = BENCH_CONFIGS
             .iter()
             .find(|cfg| cfg.label == "code_condense")
-            .expect("code_condense config");
+            .or_fail_with("code_condense config");
 
         let (_std_out, standard) = run_scenario_with_raw(
             chat_options_for_fat_run(standard_cfg, *profile),

@@ -115,6 +115,8 @@ pub fn wire_model_id(model_ref: &ModelRef, base_url: &str, provider: ProviderId)
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
 
     #[test]
@@ -132,6 +134,18 @@ mod tests {
         assert_eq!(r.capability, Some(ModelCapability::Embedding));
         assert_eq!(r.model, "text-embedding-3-small");
         assert_eq!(r.qualified(), "openai:embedding:text-embedding-3-small");
+    }
+
+    #[test]
+    fn empty_embedding_model_is_not_tagged() {
+        let r = parse_model_ref("openai:embedding:");
+        assert_eq!(r.capability, None);
+        assert_eq!(r.model, "embedding:");
+    }
+
+    #[test]
+    fn capability_displays_its_tag() {
+        assert_eq!(ModelCapability::Embedding.to_string(), "embedding");
     }
 
     #[test]
@@ -225,5 +239,40 @@ mod tests {
             ProviderId::OpenAi,
         );
         assert_eq!(wired, "text-embedding-3-small");
+    }
+
+    fn reference() -> impl Strategy<Value = String> {
+        prop_oneof![
+            any::<String>(),
+            "( ?|openai|anthropic|bedrock|unknown)(:|/)(embedding:)?[a-z0-9:/ é-]{0,12}",
+        ]
+    }
+
+    proptest! {
+        #[test]
+        fn parse_keeps_trimmed_input(input in reference()) {
+            let parsed = parse_model_ref(&input);
+            prop_assert_eq!(parsed.raw.as_str(), input.trim());
+            prop_assert!(parsed.raw.ends_with(&parsed.model));
+        }
+
+        #[test]
+        fn qualified_reference_round_trips(input in reference()) {
+            let parsed = parse_model_ref(&input);
+            let reparsed = parse_model_ref(&parsed.qualified());
+            prop_assert_eq!(reparsed.provider, parsed.provider);
+            prop_assert_eq!(reparsed.capability, parsed.capability);
+            prop_assert_eq!(reparsed.model, parsed.model);
+        }
+
+        #[test]
+        fn direct_provider_receives_bare_model(input in reference()) {
+            let parsed = parse_model_ref(&input);
+            let base = parsed.provider.default_base_url();
+            prop_assert_eq!(wire_model_id(&parsed, base, parsed.provider), parsed.model.clone());
+            let proxied = wire_model_id(&parsed, "https://gateway.invalid", parsed.provider);
+            let expected = if parsed.raw.contains(':') { &parsed.raw } else { &parsed.model };
+            prop_assert_eq!(&proxied, expected);
+        }
     }
 }

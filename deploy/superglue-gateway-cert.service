@@ -1,0 +1,9 @@
+[Unit]
+Description=Renew Superglue gateway Tailscale HTTPS certificate
+After=network-online.target tailscaled.service
+Wants=network-online.target
+Requires=tailscaled.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/renew-gateway-cert.sh

@@ -22,18 +22,18 @@ pub async fn create_response(
     if stream {
         let byte_stream = proxy::proxy_response_stream(&state, auth, body).await?;
         let body = Body::from_stream(byte_stream);
-        Ok(Response::builder()
+        Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "text/event-stream")
             .header(header::CACHE_CONTROL, "no-cache")
             .body(body)
-            .unwrap())
+            .map_err(|err| GatewayError::Internal(err.to_string()))
     } else {
         let (bytes, _request_id) = proxy::proxy_response(&state, &auth, body).await?;
-        Ok(Response::builder()
+        Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(bytes))
-            .unwrap())
+            .map_err(|err| GatewayError::Internal(err.to_string()))
     }
 }

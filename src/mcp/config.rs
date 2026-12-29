@@ -229,6 +229,8 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    use crate::fixture::Fixture as _;
+
     #[test]
     fn resolve_env_value_expands_dollar_prefix() {
         let lookup = |name: &str| {
@@ -244,10 +246,10 @@ mod tests {
 
     #[test]
     fn ensure_servers_file_writes_defaults() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = TempDir::new().or_fail();
         let path = tmp.path().join("servers.json");
-        ensure_servers_file(&path).unwrap();
-        let loaded = load_servers_file(&path).unwrap();
+        ensure_servers_file(&path).or_fail();
+        let loaded = load_servers_file(&path).or_fail();
         assert_eq!(loaded.servers.len(), 1);
     }
 

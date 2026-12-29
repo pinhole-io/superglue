@@ -6,6 +6,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use superglue::chat::{ChatOptions, complete_with_tools};
 use superglue::fallback::{FallbackPolicy, ModelFallbackChain};
+use superglue::fixture::{Fixture as _, FixtureError as _};
 use superglue::guardrails::GuardrailRegistry;
 use superglue::hooks::HookRegistry;
 use superglue::http::{ClientConfig, HttpClient, RetryPolicy};
@@ -20,7 +21,7 @@ fn http_no_retry() -> HttpClient {
         },
         ..Default::default()
     };
-    HttpClient::new(cfg).unwrap()
+    HttpClient::new(cfg).or_fail()
 }
 
 fn ok_body(content: &str) -> serde_json::Value {
@@ -70,7 +71,7 @@ async fn fallback_on_429_uses_secondary_model() {
         &options,
     )
     .await
-    .expect("backup should succeed");
+    .or_fail_with("backup should succeed");
 
     assert_eq!(outcome.content.as_deref(), Some("from backup"));
     assert_eq!(outcome.model_used, "backup");
@@ -104,7 +105,7 @@ async fn default_policy_does_not_fallback_on_401() {
         &options,
     )
     .await
-    .expect_err("401 should not fallback");
+    .err_or_fail_with("401 should not fallback");
 
     assert!(err.to_string().contains("401") || err.to_string().contains("Unauthorized"));
 }
@@ -149,7 +150,7 @@ async fn custom_policy_fallback_on_401() {
         &options,
     )
     .await
-    .expect("auth fallback should succeed");
+    .or_fail_with("auth fallback should succeed");
 
     assert_eq!(outcome.model_used, "backup");
 }

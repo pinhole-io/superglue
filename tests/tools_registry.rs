@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
+use superglue::fixture::{Fixture as _, FixtureError as _};
 use superglue::tools::{
     PlanStep, RunEvent, Tool, ToolInvocation, ToolInvokeError, ToolRegistry, ToolSpec, run_plan,
 };
@@ -50,15 +51,15 @@ impl Tool for FailTool {
 #[tokio::test]
 async fn invoke_unknown_tool() {
     let reg = ToolRegistry::new();
-    let err = reg.invoke("missing", json!({})).await.unwrap_err();
+    let err = reg.invoke("missing", json!({})).await.err_or_fail();
     assert!(matches!(err, ToolInvokeError::UnknownTool { .. }));
 }
 
 #[tokio::test]
 async fn register_duplicate_rejected() {
     let reg = ToolRegistry::new();
-    reg.register(Arc::new(EchoTool)).await.unwrap();
-    let err = reg.register(Arc::new(EchoTool)).await.unwrap_err();
+    reg.register(Arc::new(EchoTool)).await.or_fail();
+    let err = reg.register(Arc::new(EchoTool)).await.err_or_fail();
     assert!(matches!(
         err,
         ToolInvokeError::DuplicateRegistration { name } if name == "echo"
@@ -68,16 +69,16 @@ async fn register_duplicate_rejected() {
 #[tokio::test]
 async fn invoke_success() {
     let reg = ToolRegistry::new();
-    reg.register(Arc::new(EchoTool)).await.unwrap();
-    let out = reg.invoke("echo", json!({"a": 1})).await.unwrap();
+    reg.register(Arc::new(EchoTool)).await.or_fail();
+    let out = reg.invoke("echo", json!({"a": 1})).await.or_fail();
     assert_eq!(out, json!({"echo": {"a": 1}}));
 }
 
 #[tokio::test]
 async fn handler_error_surfaces() {
     let reg = ToolRegistry::new();
-    reg.register(Arc::new(FailTool)).await.unwrap();
-    let err = reg.invoke("fail", json!({})).await.unwrap_err();
+    reg.register(Arc::new(FailTool)).await.or_fail();
+    let err = reg.invoke("fail", json!({})).await.err_or_fail();
     assert!(matches!(err, ToolInvokeError::HandlerFailed { .. }));
     let j = err.to_json();
     assert_eq!(j["error"], "intentional failure");
@@ -87,7 +88,7 @@ async fn handler_error_surfaces() {
 #[tokio::test]
 async fn harness_plan_round_trip() {
     let reg = ToolRegistry::new();
-    reg.register(Arc::new(EchoTool)).await.unwrap();
+    reg.register(Arc::new(EchoTool)).await.or_fail();
     let steps = vec![
         PlanStep::ToolCall(ToolInvocation {
             tool_name: "echo".into(),
@@ -97,7 +98,7 @@ async fn harness_plan_round_trip() {
             message: "done".into(),
         },
     ];
-    let events = run_plan(&reg, &steps).await.unwrap();
+    let events = run_plan(&reg, &steps).await.or_fail();
     assert_eq!(
         events,
         vec![
@@ -115,11 +116,11 @@ async fn harness_plan_round_trip() {
 #[tokio::test]
 async fn harness_aborts_on_tool_error() {
     let reg = ToolRegistry::new();
-    reg.register(Arc::new(FailTool)).await.unwrap();
+    reg.register(Arc::new(FailTool)).await.or_fail();
     let steps = vec![PlanStep::ToolCall(ToolInvocation {
         tool_name: "fail".into(),
         arguments: json!({}),
     })];
-    let err = run_plan(&reg, &steps).await.unwrap_err();
+    let err = run_plan(&reg, &steps).await.err_or_fail();
     assert!(matches!(err, ToolInvokeError::HandlerFailed { .. }));
 }

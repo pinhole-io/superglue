@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use superglue::chat::stream_tools::StreamingToolDispatch;
 use superglue::chat::{ChatOptions, condense_chat_tool_round, parse_fast_chat_delta};
 use superglue::content_quality::is_low_signal_web_text;
+use superglue::fixture::Fixture as _;
 use superglue::guardrails::{
     GuardrailHandler, GuardrailStage, PiiRedactGuardrail, SecretRedactGuardrail,
 };
@@ -37,7 +38,7 @@ fn bench_sse_parser(c: &mut Criterion) {
             let mut parser = SseParser::new();
             let mut count = 0usize;
             for chunk in &small_chunks {
-                count += parser.push_str(black_box(chunk)).unwrap().len();
+                count += parser.push_str(black_box(chunk)).or_fail().len();
             }
             black_box(count)
         });
@@ -49,7 +50,7 @@ fn bench_sse_parser(c: &mut Criterion) {
     let split_chunks: Vec<&str> = large_frame
         .as_bytes()
         .chunks(512)
-        .map(|bytes| std::str::from_utf8(bytes).unwrap())
+        .map(|bytes| std::str::from_utf8(bytes).or_fail())
         .collect();
 
     group.bench_function("split_large_frame_64kb", |b| {
@@ -57,7 +58,7 @@ fn bench_sse_parser(c: &mut Criterion) {
             let mut parser = SseParser::new();
             let mut count = 0usize;
             for chunk in &split_chunks {
-                count += parser.push_str(black_box(chunk)).unwrap().len();
+                count += parser.push_str(black_box(chunk)).or_fail().len();
             }
             black_box(count)
         });
@@ -74,7 +75,7 @@ fn bench_sse_parser(c: &mut Criterion) {
                         count += 1;
                         Ok::<_, std::convert::Infallible>(ControlFlow::Continue(()))
                     })
-                    .unwrap();
+                    .or_fail();
             }
             black_box(count)
         });
@@ -95,7 +96,7 @@ fn bench_sse_parser(c: &mut Criterion) {
                         count += 1;
                         Ok::<_, std::convert::Infallible>(ControlFlow::Continue(()))
                     })
-                    .unwrap();
+                    .or_fail();
             }
             black_box(count)
         });
@@ -142,7 +143,7 @@ fn bench_responses_sse_text_delta(c: &mut Criterion) {
                         }
                         Ok::<_, std::convert::Infallible>(ControlFlow::Continue(()))
                     })
-                    .unwrap();
+                    .or_fail();
             }
             black_box(content.len())
         });
@@ -155,7 +156,7 @@ fn bench_streaming_tool_dispatch(c: &mut Criterion) {
     let chunk_strs: Vec<String> = full_args
         .as_bytes()
         .chunks(64)
-        .map(|b| std::str::from_utf8(b).unwrap().to_string())
+        .map(|b| std::str::from_utf8(b).or_fail().to_string())
         .collect();
     let deltas: Vec<Vec<StreamToolCallDelta>> = chunk_strs
         .into_iter()
@@ -286,7 +287,7 @@ fn bench_guardrails_and_content_quality(c: &mut Criterion) {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .unwrap();
+        .or_fail();
     let clean_text =
         "The server handled 1024 requests smoothly without leaks or errors. ".repeat(400);
     let dirty_text =
@@ -344,7 +345,7 @@ fn bench_wave3_json_and_stream_paths(c: &mut Criterion) {
         b.iter(|| {
             let mut content = String::new();
             for data in &chat_events {
-                let chunk: ChatCompletionChunk = serde_json::from_str(black_box(data)).unwrap();
+                let chunk: ChatCompletionChunk = serde_json::from_str(black_box(data)).or_fail();
                 for choice in &chunk.choices {
                     if let Some(delta) = &choice.delta.content {
                         content.push_str(delta);
@@ -357,7 +358,7 @@ fn bench_wave3_json_and_stream_paths(c: &mut Criterion) {
     sse_group.finish();
 
     let model_ref = parse_model_ref("openai:gpt-4o");
-    let provider = resolve_provider(&model_ref).unwrap();
+    let provider = resolve_provider(&model_ref).or_fail();
     let sample_resp = serde_json::to_vec(&json!({
         "id": "chatcmpl-resp",
         "object": "chat.completion",
@@ -374,20 +375,20 @@ fn bench_wave3_json_and_stream_paths(c: &mut Criterion) {
         }],
         "usage": {"prompt_tokens": 1200, "completion_tokens": 300, "total_tokens": 1500}
     }))
-    .unwrap();
+    .or_fail();
 
     let mut parse_group = c.benchmark_group("chat_response_parse");
     parse_group.bench_function("single_pass_bytes", |b| {
         b.iter(|| {
             provider
                 .parse_chat_response_bytes(black_box(&sample_resp))
-                .unwrap()
+                .or_fail()
         });
     });
     parse_group.bench_function("double_parse_value", |b| {
         b.iter(|| {
-            let val: Value = serde_json::from_slice(black_box(&sample_resp)).unwrap();
-            provider.parse_chat_response(&val).unwrap()
+            let val: Value = serde_json::from_slice(black_box(&sample_resp)).or_fail();
+            provider.parse_chat_response(&val).or_fail()
         });
     });
     parse_group.finish();

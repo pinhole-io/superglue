@@ -8,6 +8,7 @@ use tower::ServiceExt;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+use superglue::fixture::Fixture as _;
 use superglue::gateway::{router, test_state, test_state_with_openai};
 
 const MASTER_KEY: &str = "test-master-key-12345";
@@ -26,15 +27,15 @@ fn auth_request(
     if let Some(body) = body {
         builder = builder.header("content-type", "application/json");
         builder
-            .body(Body::from(serde_json::to_vec(&body).unwrap()))
-            .unwrap()
+            .body(Body::from(serde_json::to_vec(&body).or_fail()))
+            .or_fail()
     } else {
-        builder.body(Body::empty()).unwrap()
+        builder.body(Body::empty()).or_fail()
     }
 }
 
 async fn body_json(body: Body) -> serde_json::Value {
-    let bytes = body.collect().await.unwrap().to_bytes();
+    let bytes = body.collect().await.or_fail().to_bytes();
     serde_json::from_slice(&bytes).unwrap_or(json!({ "raw": String::from_utf8_lossy(&bytes) }))
 }
 
@@ -48,7 +49,7 @@ async fn create_user(app: &axum::Router, user_id: &str) {
             Some(json!({ "user_id": user_id })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(response.status(), StatusCode::OK);
 }
 
@@ -65,11 +66,11 @@ async fn create_virtual_key(app: &axum::Router, user_id: &str, models: &[&str]) 
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(response.status(), StatusCode::OK);
     body_json(response.into_body()).await["key"]
         .as_str()
-        .unwrap()
+        .or_fail()
         .to_string()
 }
 
@@ -96,7 +97,7 @@ async fn create_proxy(
             Some(body),
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(response.status(), StatusCode::OK, "create proxy failed");
     body_json(response.into_body()).await
 }
@@ -131,7 +132,7 @@ async fn proxy_chat_forwards_the_bare_model_and_stored_bearer() {
         .mount(&server)
         .await;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let state = test_state_with_openai(
         MASTER_KEY,
         &dir.path().join("gw.db"),
@@ -157,23 +158,23 @@ async fn proxy_chat_forwards_the_bare_model_and_stored_bearer() {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(response.status(), StatusCode::OK);
 
-    let requests = server.received_requests().await.unwrap();
+    let requests = server.received_requests().await.or_fail();
     assert_eq!(requests.len(), 1);
     let authorization = requests[0]
         .headers
         .get("authorization")
-        .unwrap()
+        .or_fail()
         .to_str()
-        .unwrap();
+        .or_fail();
     assert_eq!(authorization, format!("Bearer {PROXY_KEY}"));
     assert_ne!(authorization, format!("Bearer {key}"));
-    let sent: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+    let sent: serde_json::Value = serde_json::from_slice(&requests[0].body).or_fail();
     assert_eq!(sent["model"], "org/model:tag");
 
-    let usage = state.db.list_usage(None, None, 10).unwrap();
+    let usage = state.db.list_usage(None, None, 10).or_fail();
     assert_eq!(usage.len(), 1);
     assert_eq!(usage[0].model, "homelab:org/model:tag");
     assert_eq!(usage[0].cost_usd, 1.5);
@@ -197,7 +198,7 @@ async fn proxy_chat_stream_records_usage() {
         .mount(&server)
         .await;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let state = test_state(MASTER_KEY, &dir.path().join("gw.db"));
     let app = router(state.clone());
     create_user(&app, "alice").await;
@@ -216,11 +217,11 @@ async fn proxy_chat_stream_records_usage() {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(response.status(), StatusCode::OK);
-    let _ = response.into_body().collect().await.unwrap();
+    let _ = response.into_body().collect().await.or_fail();
 
-    let usage = state.db.list_usage(None, None, 10).unwrap();
+    let usage = state.db.list_usage(None, None, 10).or_fail();
     assert_eq!(usage.len(), 1);
     assert_eq!(usage[0].prompt_tokens, 3);
     assert_eq!(usage[0].completion_tokens, 1);
@@ -251,7 +252,7 @@ async fn proxy_responses_and_embeddings_forward_the_bare_model() {
         .mount(&server)
         .await;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let state = test_state(MASTER_KEY, &dir.path().join("gw.db"));
     let app = router(state);
     create_user(&app, "alice").await;
@@ -270,7 +271,7 @@ async fn proxy_responses_and_embeddings_forward_the_bare_model() {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(responses.status(), StatusCode::OK);
 
     let embeddings = app
@@ -284,23 +285,23 @@ async fn proxy_responses_and_embeddings_forward_the_bare_model() {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(embeddings.status(), StatusCode::OK);
 
-    let requests = server.received_requests().await.unwrap();
+    let requests = server.received_requests().await.or_fail();
     assert_eq!(requests.len(), 2);
     for request in &requests {
         assert_eq!(
             request
                 .headers
                 .get("authorization")
-                .unwrap()
+                .or_fail()
                 .to_str()
-                .unwrap(),
+                .or_fail(),
             format!("Bearer {PROXY_KEY}")
         );
-        let sent: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
-        let model = sent["model"].as_str().unwrap();
+        let sent: serde_json::Value = serde_json::from_slice(&request.body).or_fail();
+        let model = sent["model"].as_str().or_fail();
         assert!(model == "llama3.1" || model == "bge-m3", "{model}");
     }
 }
@@ -315,7 +316,7 @@ async fn missing_proxy_slug_is_400_and_does_not_call_openai() {
         .mount(&server)
         .await;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let state = test_state_with_openai(
         MASTER_KEY,
         &dir.path().join("gw.db"),
@@ -337,7 +338,7 @@ async fn missing_proxy_slug_is_400_and_does_not_call_openai() {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let body = body_json(response.into_body()).await;
     assert!(
@@ -350,7 +351,7 @@ async fn missing_proxy_slug_is_400_and_does_not_call_openai() {
 
 #[tokio::test]
 async fn builtin_slug_is_rejected_at_create() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let state = test_state(MASTER_KEY, &dir.path().join("gw.db"));
     let app = router(state);
     let response = app
@@ -364,7 +365,7 @@ async fn builtin_slug_is_rejected_at_create() {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
 
@@ -377,7 +378,7 @@ async fn proxy_without_api_key_omits_authorization() {
         .mount(&server)
         .await;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let app = router(test_state(MASTER_KEY, &dir.path().join("gw.db")));
     create_user(&app, "alice").await;
     create_proxy(&app, "homelab", &server.uri(), None).await;
@@ -394,9 +395,9 @@ async fn proxy_without_api_key_omits_authorization() {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(response.status(), StatusCode::OK);
-    let requests = server.received_requests().await.unwrap();
+    let requests = server.received_requests().await.or_fail();
     assert!(requests[0].headers.get("authorization").is_none());
 }
 
@@ -418,7 +419,7 @@ async fn proxy_redirect_is_not_followed() {
         .mount(&server)
         .await;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let app = router(test_state(MASTER_KEY, &dir.path().join("gw.db")));
     create_user(&app, "alice").await;
     create_proxy(&app, "homelab", &server.uri(), Some(PROXY_KEY)).await;
@@ -435,9 +436,9 @@ async fn proxy_redirect_is_not_followed() {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_ne!(response.status(), StatusCode::OK);
-    let requests = server.received_requests().await.unwrap();
+    let requests = server.received_requests().await.or_fail();
     assert!(
         requests
             .iter()
@@ -456,7 +457,7 @@ async fn proxy_model_list_prefixes_upstream_ids() {
         .mount(&server)
         .await;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let app = router(test_state_with_openai(
         MASTER_KEY,
         &dir.path().join("gw.db"),
@@ -468,12 +469,12 @@ async fn proxy_model_list_prefixes_upstream_ids() {
     let response = app
         .oneshot(auth_request("GET", "/v1/models", MASTER_KEY, None))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(response.status(), StatusCode::OK);
     let body = body_json(response.into_body()).await;
     let ids: Vec<&str> = body["data"]
         .as_array()
-        .unwrap()
+        .or_fail()
         .iter()
         .filter_map(|row| row["id"].as_str())
         .collect();
@@ -490,7 +491,7 @@ async fn disabled_proxy_returns_403() {
         .mount(&server)
         .await;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let app = router(test_state(MASTER_KEY, &dir.path().join("gw.db")));
     create_user(&app, "alice").await;
     create_proxy(&app, "homelab", &server.uri(), Some(PROXY_KEY)).await;
@@ -503,7 +504,7 @@ async fn disabled_proxy_returns_403() {
             Some(json!({ "enabled": false })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(updated.status(), StatusCode::OK);
     let key = create_virtual_key(&app, "alice", &["homelab:*"]).await;
 
@@ -518,7 +519,7 @@ async fn disabled_proxy_returns_403() {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
 }
 
@@ -533,7 +534,7 @@ async fn proxy_admin_list_returns_a_suffix_and_not_the_key() {
         .mount(&server)
         .await;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let app = router(test_state_with_openai(
         MASTER_KEY,
         &dir.path().join("gw.db"),
@@ -546,24 +547,24 @@ async fn proxy_admin_list_returns_a_suffix_and_not_the_key() {
         .clone()
         .oneshot(auth_request("GET", "/v1/proxy-providers", MASTER_KEY, None))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(response.status(), StatusCode::OK);
-    let bytes = response.into_body().collect().await.unwrap().to_bytes();
-    let text = String::from_utf8(bytes.to_vec()).unwrap();
+    let bytes = response.into_body().collect().await.or_fail().to_bytes();
+    let text = String::from_utf8(bytes.to_vec()).or_fail();
     assert!(!text.contains(PROXY_KEY));
     assert!(text.contains("...zzz9"));
 
     let providers = app
         .oneshot(auth_request("GET", "/v1/providers", MASTER_KEY, None))
         .await
-        .unwrap();
+        .or_fail();
     let listed = body_json(providers.into_body()).await;
     let proxy = listed["providers"]
         .as_array()
-        .unwrap()
+        .or_fail()
         .iter()
         .find(|row| row["id"] == "homelab")
-        .unwrap();
+        .or_fail();
     assert_eq!(proxy["kind"], "proxy");
     assert_eq!(proxy["key_suffix"], "...zzz9");
     assert!(!listed.to_string().contains(PROXY_KEY));

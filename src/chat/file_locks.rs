@@ -94,6 +94,8 @@ mod tests {
     use serde_json::json;
     use std::sync::atomic::{AtomicU32, Ordering};
 
+    use crate::fixture::Fixture as _;
+
     #[test]
     fn only_mutating_tools_lock() {
         assert!(is_file_mutating_tool("edit"));
@@ -138,7 +140,7 @@ mod tests {
             })
             .collect();
         for t in tasks {
-            t.await.unwrap();
+            t.await.or_fail();
         }
         assert_eq!(overlaps.load(Ordering::SeqCst), 0);
     }

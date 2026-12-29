@@ -1,6 +1,7 @@
 use serde_json::json;
 use superglue::Client;
 use superglue::embeddings::{EmbedError, EmbeddingInput, EmbeddingRequest, embed};
+use superglue::fixture::{Fixture as _, FixtureError as _};
 use superglue::http::{ClientConfig, HttpClient};
 use superglue::providers::{ProviderCredentials, ProviderId};
 use wiremock::matchers::{body_json, method, path};
@@ -33,16 +34,16 @@ async fn client_returns_embedding_and_usage() {
         .api_key("sk-test")
         .base_url(server.uri())
         .build()
-        .expect("client");
+        .or_fail_with("client");
     let outcome = client
         .embed("text-embedding-3-small", "hello", Some(3))
         .await
-        .expect("embedding");
+        .or_fail_with("embedding");
 
     assert_eq!(outcome.model, "text-embedding-3-small");
     assert_eq!(outcome.embeddings.len(), 1);
     assert_eq!(outcome.embeddings[0].vector, vec![0.1, 0.2, 0.3]);
-    assert_eq!(outcome.usage.expect("usage").total_tokens, 1);
+    assert_eq!(outcome.usage.or_fail_with("usage").total_tokens, 1);
 }
 
 #[tokio::test]
@@ -75,7 +76,7 @@ async fn batch_input_returns_indexed_vectors() {
         },
     )
     .await
-    .expect("batch embeddings");
+    .or_fail_with("batch embeddings");
 
     assert_eq!(outcome.embeddings.len(), 2);
     assert_eq!(outcome.embeddings[0].index, 0);
@@ -84,7 +85,7 @@ async fn batch_input_returns_indexed_vectors() {
 
 #[tokio::test]
 async fn anthropic_is_unsupported() {
-    let http = HttpClient::new(ClientConfig::default()).expect("http client");
+    let http = HttpClient::new(ClientConfig::default()).or_fail_with("http client");
     let mut credentials = ProviderCredentials::new();
     credentials.insert_key(ProviderId::Anthropic, "sk-ant");
 
@@ -98,7 +99,7 @@ async fn anthropic_is_unsupported() {
         },
     )
     .await
-    .expect_err("Anthropic has no embeddings endpoint");
+    .err_or_fail_with("Anthropic has no embeddings endpoint");
 
     assert!(matches!(
         error,
@@ -108,7 +109,7 @@ async fn anthropic_is_unsupported() {
 
 #[tokio::test]
 async fn empty_input_is_rejected_before_http() {
-    let http = HttpClient::new(ClientConfig::default()).expect("http client");
+    let http = HttpClient::new(ClientConfig::default()).or_fail_with("http client");
     let credentials = ProviderCredentials::new();
 
     let error = embed(
@@ -121,7 +122,7 @@ async fn empty_input_is_rejected_before_http() {
         },
     )
     .await
-    .expect_err("empty text must fail");
+    .err_or_fail_with("empty text must fail");
 
     assert!(matches!(error, EmbedError::EmptyInput));
 }
@@ -142,7 +143,7 @@ async fn bedrock_titan_invoke_returns_a_vector() {
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).expect("http client");
+    let http = HttpClient::new(ClientConfig::default()).or_fail_with("http client");
     let mut credentials = ProviderCredentials::new();
     credentials.insert_key(ProviderId::Bedrock, "bedrock-test");
     credentials.insert_base_url(ProviderId::Bedrock, format!("{}/openai", server.uri()));
@@ -156,11 +157,11 @@ async fn bedrock_titan_invoke_returns_a_vector() {
         },
     )
     .await
-    .expect("titan embedding");
+    .or_fail_with("titan embedding");
 
     assert_eq!(outcome.model, "amazon.titan-embed-text-v2:0");
     assert_eq!(outcome.embeddings[0].vector, vec![0.1, 0.2, 0.3]);
-    assert_eq!(outcome.usage.expect("token count").prompt_tokens, 2);
+    assert_eq!(outcome.usage.or_fail_with("token count").prompt_tokens, 2);
 }
 
 #[tokio::test]
@@ -178,7 +179,7 @@ async fn bedrock_cohere_invoke_returns_a_batch() {
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).expect("http client");
+    let http = HttpClient::new(ClientConfig::default()).or_fail_with("http client");
     let mut credentials = ProviderCredentials::new();
     credentials.insert_key(ProviderId::Bedrock, "bedrock-test");
     credentials.insert_base_url(ProviderId::Bedrock, format!("{}/openai", server.uri()));
@@ -192,7 +193,7 @@ async fn bedrock_cohere_invoke_returns_a_batch() {
         },
     )
     .await
-    .expect("cohere embeddings");
+    .or_fail_with("cohere embeddings");
 
     assert_eq!(outcome.embeddings.len(), 2);
     assert_eq!(outcome.embeddings[1].vector, vec![0.2]);
@@ -200,7 +201,7 @@ async fn bedrock_cohere_invoke_returns_a_batch() {
 }
 
 fn test_client(server: &MockServer) -> (HttpClient, ProviderCredentials) {
-    let http = HttpClient::new(ClientConfig::default()).expect("http client");
+    let http = HttpClient::new(ClientConfig::default()).or_fail_with("http client");
     let mut credentials = ProviderCredentials::new();
     credentials.insert_key(ProviderId::OpenAi, "sk-test");
     credentials.insert_base_url(ProviderId::OpenAi, server.uri());

@@ -160,6 +160,7 @@ mod tests {
     use secrecy::ExposeSecret;
 
     use super::*;
+    use crate::fixture::Fixture as _;
     use crate::providers::ProviderId;
 
     #[test]
@@ -170,7 +171,7 @@ mod tests {
         assert_eq!(
             creds
                 .key_for(ProviderId::OpenAi)
-                .expect("openai key")
+                .or_fail_with("openai key")
                 .expose_secret(),
             "sk-invalid-key"
         );
@@ -185,12 +186,15 @@ mod tests {
             provider_credentials: Some(explicit),
             ..BindingBootstrapConfig::default()
         })
-        .expect("client builds");
-        let creds = bootstrap.options.provider_credentials.expect("credentials");
+        .or_fail_with("client builds");
+        let creds = bootstrap
+            .options
+            .provider_credentials
+            .or_fail_with("credentials");
         assert_eq!(
             creds
                 .key_for(ProviderId::OpenAi)
-                .expect("openai key")
+                .or_fail_with("openai key")
                 .expose_secret(),
             "sk-from-map"
         );

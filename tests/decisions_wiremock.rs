@@ -3,6 +3,7 @@
 use serde_json::json;
 use superglue::client::Client;
 use superglue::decisions::{ChoiceOption, DecisionError, DecisionRequest, Question, decisions};
+use superglue::fixture::{Fixture as _, FixtureError as _};
 use superglue::http::{ClientConfig, HttpClient, RetryPolicy};
 use superglue::providers::{ProviderCredentials, ProviderId};
 use wiremock::matchers::{body_partial_json, method, path};
@@ -51,7 +52,7 @@ fn no_retry_http() -> HttpClient {
         },
         ..ClientConfig::default()
     };
-    HttpClient::new(config).expect("http")
+    HttpClient::new(config).or_fail_with("http")
 }
 
 #[tokio::test]
@@ -70,8 +71,8 @@ async fn decisions_success() {
         action_request(),
     )
     .await
-    .expect("decisions");
-    let answer = response.answer("action").expect("action");
+    .or_fail_with("decisions");
+    let answer = response.answer("action").or_fail_with("action");
     assert_eq!(answer.choice_text(), Some("bet"));
     assert_eq!(answer.confidence(), Some(0.7));
     assert_eq!(response.usage.input_tokens, Some(20));
@@ -94,7 +95,7 @@ async fn decisions_validation_error() {
         action_request(),
     )
     .await
-    .expect_err("422");
+    .err_or_fail_with("422");
     assert!(matches!(err, DecisionError::Validation(_)));
 }
 
@@ -106,7 +107,7 @@ async fn decisions_rejects_an_empty_question_list() {
         DecisionRequest::new("Hero holds 3.", Vec::new()),
     )
     .await
-    .expect_err("empty");
+    .err_or_fail_with("empty");
     assert!(matches!(err, DecisionError::Validation(_)));
 }
 
@@ -128,7 +129,7 @@ async fn decisions_rate_limit_without_retry() {
         action_request(),
     )
     .await
-    .expect_err("429");
+    .err_or_fail_with("429");
     assert!(matches!(err, DecisionError::Http(_)));
     server.verify().await;
 }
@@ -141,7 +142,7 @@ async fn decisions_missing_key() {
         action_request(),
     )
     .await
-    .expect_err("missing key");
+    .err_or_fail_with("missing key");
     assert!(matches!(err, DecisionError::Credentials(_)));
 }
 
@@ -159,11 +160,11 @@ async fn client_decisions_uses_provider_key() {
         .api_key_for(ProviderId::OpenAi, "sk-test")
         .base_url_for(ProviderId::OpenAi, server.uri())
         .build()
-        .expect("client");
+        .or_fail_with("client");
     let response = client
         .decisions(action_request())
         .await
-        .expect("client decisions");
+        .or_fail_with("client decisions");
     assert_eq!(
         response
             .answer("action")

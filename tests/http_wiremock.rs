@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use futures_util::StreamExt;
+use superglue::fixture::{Fixture as _, FixtureError as _};
 use superglue::http::{ClientConfig, HttpClient, RetryPolicy, SseParser};
 use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -16,8 +17,8 @@ async fn get_succeeds_on_200() {
         .mount(&server)
         .await;
 
-    let client = HttpClient::new(ClientConfig::default()).unwrap();
-    let body = client.get(&server.uri()).await.unwrap();
+    let client = HttpClient::new(ClientConfig::default()).or_fail();
+    let body = client.get(&server.uri()).await.or_fail();
     assert_eq!(body.as_ref(), b"hello");
 }
 
@@ -47,8 +48,8 @@ async fn get_retries_then_succeeds() {
         },
         ..ClientConfig::default()
     };
-    let client = HttpClient::new(cfg).unwrap();
-    let body = client.get(&server.uri()).await.unwrap();
+    let client = HttpClient::new(cfg).or_fail();
+    let body = client.get(&server.uri()).await.or_fail();
     assert_eq!(body.as_ref(), b"ok");
     assert_eq!(count.load(Ordering::SeqCst), 3);
 }
@@ -70,8 +71,8 @@ async fn get_exhausts_retries_on_persistent_503() {
         },
         ..ClientConfig::default()
     };
-    let client = HttpClient::new(cfg).unwrap();
-    let err = client.get(&server.uri()).await.unwrap_err();
+    let client = HttpClient::new(cfg).or_fail();
+    let err = client.get(&server.uri()).await.err_or_fail();
     let msg = err.to_string();
     assert!(
         msg.contains("retry") || msg.contains("503") || msg.contains("Retries"),
@@ -92,16 +93,16 @@ async fn stream_collects_sse_events() {
         .mount(&server)
         .await;
 
-    let client = HttpClient::new(ClientConfig::default()).unwrap();
+    let client = HttpClient::new(ClientConfig::default()).or_fail();
     let url = server.uri();
-    let mut stream = client.get_stream(&url).await.unwrap();
+    let mut stream = client.get_stream(&url).await.or_fail();
     let mut buf = String::new();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.unwrap();
+        let chunk = chunk.or_fail();
         buf.push_str(&String::from_utf8_lossy(&chunk));
     }
     let mut parser = SseParser::new();
-    let events = parser.push_str(&buf).unwrap();
+    let events = parser.push_str(&buf).or_fail();
     assert_eq!(events.len(), 2);
     assert_eq!(events[0].data, "one");
     assert_eq!(events[1].data, "two");

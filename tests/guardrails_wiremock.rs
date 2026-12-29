@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use serde_json::json;
 use superglue::batch::{BatchConfig, BatchRequest, ErrorStrategy, batch_complete};
 use superglue::chat::{ChatError, ChatOptions, complete_with_tools, stream_complete};
+use superglue::fixture::{Fixture as _, FixtureError as _};
 use superglue::guardrails::{
     BlocklistAction, BlocklistGuardrail, GuardrailConfig, GuardrailError, GuardrailHandler,
     GuardrailOutcome, GuardrailRegistry, GuardrailStage, LengthStrategy, MaxLengthGuardrail,
@@ -40,7 +41,7 @@ fn opts(base_url: impl Into<String>) -> ChatOptions {
 }
 
 fn http() -> Arc<HttpClient> {
-    Arc::new(HttpClient::new(ClientConfig::default()).unwrap())
+    Arc::new(HttpClient::new(ClientConfig::default()).or_fail())
 }
 
 // ---------------------------------------------------------------------------
@@ -61,7 +62,7 @@ async fn input_guardrail_blocks_before_llm_call() {
             name: "blocklist".into(),
             handler: Arc::new(
                 BlocklistGuardrail::new(&["badword"], BlocklistAction::Block)
-                    .unwrap()
+                    .or_fail()
                     .for_stages([GuardrailStage::Input]),
             ),
         })
@@ -79,7 +80,7 @@ async fn input_guardrail_blocks_before_llm_call() {
     .await;
 
     assert!(result.is_err());
-    let err = result.unwrap_err();
+    let err = result.err_or_fail();
     assert!(
         matches!(
             err.root_cause(),
@@ -92,7 +93,7 @@ async fn input_guardrail_blocks_before_llm_call() {
     );
 
     // Verify zero HTTP calls were made.
-    assert_eq!(server.received_requests().await.unwrap().len(), 0);
+    assert_eq!(server.received_requests().await.or_fail().len(), 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -115,7 +116,7 @@ async fn input_guardrail_transforms_content() {
             name: "redact-secret".into(),
             handler: Arc::new(
                 BlocklistGuardrail::new(&[r"SECRET-\w+"], BlocklistAction::Redact)
-                    .unwrap()
+                    .or_fail()
                     .for_stages([GuardrailStage::Input]),
             ),
         })
@@ -137,7 +138,7 @@ async fn input_guardrail_transforms_content() {
 
     assert!(result.is_ok(), "expected Ok, got: {result:?}");
     // The LLM was called (one HTTP request).
-    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    assert_eq!(server.received_requests().await.or_fail().len(), 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -162,7 +163,7 @@ async fn output_guardrail_blocks_after_response() {
             name: "no-badword".into(),
             handler: Arc::new(
                 BlocklistGuardrail::new(&["badword"], BlocklistAction::Block)
-                    .unwrap()
+                    .or_fail()
                     .for_stages([GuardrailStage::Output]),
             ),
         })
@@ -180,7 +181,7 @@ async fn output_guardrail_blocks_after_response() {
     .await;
 
     assert!(result.is_err());
-    let err = result.unwrap_err();
+    let err = result.err_or_fail();
     assert!(
         matches!(
             err.root_cause(),
@@ -224,7 +225,7 @@ async fn output_guardrail_retries_and_succeeds() {
             name: "no-badword".into(),
             handler: Arc::new(
                 BlocklistGuardrail::new(&["badword"], BlocklistAction::Block)
-                    .unwrap()
+                    .or_fail()
                     .for_stages([GuardrailStage::Output]),
             ),
         })
@@ -241,7 +242,7 @@ async fn output_guardrail_retries_and_succeeds() {
     )
     .await;
 
-    let outcome = result.expect("should succeed after retry");
+    let outcome = result.or_fail_with("should succeed after retry");
     assert_eq!(outcome.content.as_deref(), Some("clean response"));
 }
 
@@ -267,7 +268,7 @@ async fn output_guardrail_transforms_content() {
             name: "redact-phone".into(),
             handler: Arc::new(
                 BlocklistGuardrail::new(&[r"\b\d{3}-\d{3}-\d{4}\b"], BlocklistAction::Redact)
-                    .unwrap()
+                    .or_fail()
                     .for_stages([GuardrailStage::Output]),
             ),
         })
@@ -283,7 +284,7 @@ async fn output_guardrail_transforms_content() {
         &opts(server.uri()),
     )
     .await
-    .unwrap();
+    .or_fail();
 
     assert_eq!(outcome.content.as_deref(), Some("call me at [REDACTED]"));
 }
@@ -325,7 +326,7 @@ async fn max_length_guardrail_blocks_long_input() {
     .await;
 
     assert!(result.is_err());
-    let err = result.unwrap_err();
+    let err = result.err_or_fail();
     assert!(matches!(
         err.root_cause(),
         ChatError::Guardrail(GuardrailError {
@@ -333,7 +334,7 @@ async fn max_length_guardrail_blocks_long_input() {
             ..
         })
     ));
-    assert_eq!(server.received_requests().await.unwrap().len(), 0);
+    assert_eq!(server.received_requests().await.or_fail().len(), 0);
 }
 // ---------------------------------------------------------------------------
 // 7. max_length_guardrail_truncates_output
@@ -373,9 +374,9 @@ async fn max_length_guardrail_truncates_output() {
         &opts(server.uri()),
     )
     .await
-    .unwrap();
+    .or_fail();
 
-    let content = outcome.content.unwrap();
+    let content = outcome.content.or_fail();
     assert!(
         content.len() <= 10,
         "content should be truncated to 10 chars, got: {content:?}"
@@ -398,7 +399,7 @@ async fn stream_input_guardrail_blocks() {
             name: "blocklist".into(),
             handler: Arc::new(
                 BlocklistGuardrail::new(&["forbidden"], BlocklistAction::Block)
-                    .unwrap()
+                    .or_fail()
                     .for_stages([GuardrailStage::Input]),
             ),
         })
@@ -416,7 +417,7 @@ async fn stream_input_guardrail_blocks() {
     .await;
 
     assert!(result.is_err());
-    let err = result.unwrap_err();
+    let err = result.err_or_fail();
     assert!(matches!(
         err.root_cause(),
         ChatError::Guardrail(GuardrailError {
@@ -424,7 +425,7 @@ async fn stream_input_guardrail_blocks() {
             ..
         })
     ));
-    assert_eq!(server.received_requests().await.unwrap().len(), 0);
+    assert_eq!(server.received_requests().await.or_fail().len(), 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -448,7 +449,7 @@ async fn batch_input_guardrail_blocks_item() {
             name: "blocklist".into(),
             handler: Arc::new(
                 BlocklistGuardrail::new(&["blocked"], BlocklistAction::Block)
-                    .unwrap()
+                    .or_fail()
                     .for_stages([GuardrailStage::Input]),
             ),
         })
@@ -465,7 +466,7 @@ async fn batch_input_guardrail_blocks_item() {
         error_strategy: ErrorStrategy::Continue,
         ..Default::default()
     };
-    let http = Arc::new(HttpClient::new(ClientConfig::default()).unwrap());
+    let http = Arc::new(HttpClient::new(ClientConfig::default()).or_fail());
     let registry = Arc::new(ToolRegistry::new());
     let hooks = Arc::new(HookRegistry::new());
 
@@ -479,7 +480,7 @@ async fn batch_input_guardrail_blocks_item() {
         config,
     )
     .await
-    .unwrap();
+    .or_fail();
 
     assert_eq!(resp.total_requests, 3);
     assert_eq!(resp.successful, 2, "two items should succeed");
@@ -487,7 +488,7 @@ async fn batch_input_guardrail_blocks_item() {
 
     let blocked = resp.results.iter().find(|r| r.error.is_some());
     assert!(blocked.is_some(), "one result should have an error");
-    let err_msg = blocked.unwrap().error.as_deref().unwrap();
+    let err_msg = blocked.or_fail().error.as_deref().or_fail();
     assert!(
         err_msg.contains("guardrail") || err_msg.contains("blocked"),
         "error should mention guardrail: {err_msg}"
@@ -536,7 +537,7 @@ async fn custom_handler_blocks() {
     .await;
 
     assert!(result.is_err());
-    let err = result.unwrap_err();
+    let err = result.err_or_fail();
     assert!(matches!(
         err.root_cause(),
         ChatError::Guardrail(GuardrailError {
@@ -544,5 +545,5 @@ async fn custom_handler_blocks() {
             ..
         })
     ));
-    assert_eq!(server.received_requests().await.unwrap().len(), 0);
+    assert_eq!(server.received_requests().await.or_fail().len(), 0);
 }

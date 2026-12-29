@@ -235,24 +235,26 @@ fn map_http_error(err: HttpError) -> SystemOneError {
 mod tests {
     use super::*;
 
+    use crate::fixture::{Fixture as _, FixtureError as _};
+
     #[test]
     fn qualify_defaults_bare_model_id() {
-        let model_ref = qualify_model(None).expect("default");
+        let model_ref = qualify_model(None).or_fail_with("default");
         assert_eq!(model_ref.provider, ProviderId::TypeSafe);
         assert_eq!(model_ref.model, DEFAULT_MODEL);
     }
 
     #[test]
     fn qualify_accepts_bare_and_prefixed() {
-        let bare = qualify_model(Some("jev-latest")).expect("bare");
-        let prefixed = qualify_model(Some("typesafe:jev-latest")).expect("prefixed");
+        let bare = qualify_model(Some("jev-latest")).or_fail_with("bare");
+        let prefixed = qualify_model(Some("typesafe:jev-latest")).or_fail_with("prefixed");
         assert_eq!(bare.provider, ProviderId::TypeSafe);
         assert_eq!(prefixed.model, "jev-latest");
     }
 
     #[test]
     fn qualify_rejects_chat_providers() {
-        let err = qualify_model(Some("openai:gpt-4o")).expect_err("reject");
+        let err = qualify_model(Some("openai:gpt-4o")).err_or_fail_with("reject");
         assert!(matches!(
             err,
             SystemOneError::UnsupportedProvider(ProviderId::OpenAi)
@@ -280,7 +282,7 @@ mod tests {
         let mut creds = ProviderCredentials::new();
         creds.insert_key(ProviderId::TypeSafe, "ts-direct");
         creds.set_gateway("https://gateway.example.com/v1", "sgw-test");
-        let (base_url, key) = system_one_auth(&creds, ProviderId::TypeSafe).expect("auth");
+        let (base_url, key) = system_one_auth(&creds, ProviderId::TypeSafe).or_fail_with("auth");
         assert_eq!(base_url, ProviderId::TypeSafe.default_base_url());
         assert_eq!(key.expose_secret(), "ts-direct");
         assert_eq!(
@@ -293,7 +295,7 @@ mod tests {
     fn gateway_key_is_used_when_no_direct_key_is_stored() {
         let mut creds = ProviderCredentials::new();
         creds.set_gateway("https://gateway.example.com/v1", "sgw-test");
-        let (base_url, key) = system_one_auth(&creds, ProviderId::TypeSafe).expect("auth");
+        let (base_url, key) = system_one_auth(&creds, ProviderId::TypeSafe).or_fail_with("auth");
         assert_eq!(base_url, "https://gateway.example.com");
         assert_eq!(key.expose_secret(), "sgw-test");
     }

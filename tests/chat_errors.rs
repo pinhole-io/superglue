@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use superglue::chat::{ChatError, ChatOptions, complete_with_tools};
+use superglue::fixture::{Fixture as _, FixtureError as _};
 use superglue::guardrails::GuardrailRegistry;
 use superglue::hooks::HookRegistry;
 use superglue::http::{ClientConfig, HttpClient};
@@ -133,7 +134,7 @@ async fn http_401_returns_error() {
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let reg = ToolRegistry::new();
     let err = complete_with_tools(
         &http,
@@ -144,7 +145,7 @@ async fn http_401_returns_error() {
         &default_opts(server.uri()),
     )
     .await
-    .unwrap_err();
+    .err_or_fail();
     assert!(
         matches!(err.root_cause(), ChatError::Http(_)),
         "expected Http error, got {err:?}"
@@ -165,7 +166,7 @@ async fn http_403_returns_error_not_retried() {
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let reg = ToolRegistry::new();
     let err = complete_with_tools(
         &http,
@@ -176,7 +177,7 @@ async fn http_403_returns_error_not_retried() {
         &default_opts(server.uri()),
     )
     .await
-    .unwrap_err();
+    .err_or_fail();
     assert!(matches!(err.root_cause(), ChatError::Http(_)));
     assert_eq!(count.load(Ordering::SeqCst), 1, "403 must not be retried");
 }
@@ -195,7 +196,7 @@ async fn http_500_returns_error_not_retried() {
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let reg = ToolRegistry::new();
     complete_with_tools(
         &http,
@@ -206,7 +207,7 @@ async fn http_500_returns_error_not_retried() {
         &default_opts(server.uri()),
     )
     .await
-    .unwrap_err();
+    .err_or_fail();
     assert_eq!(count.load(Ordering::SeqCst), 1, "500 must not be retried");
 }
 
@@ -228,7 +229,7 @@ async fn http_429_is_retried_and_eventually_succeeds() {
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let reg = ToolRegistry::new();
     let out = complete_with_tools(
         &http,
@@ -239,7 +240,7 @@ async fn http_429_is_retried_and_eventually_succeeds() {
         &default_opts(server.uri()),
     )
     .await
-    .unwrap();
+    .or_fail();
     assert_eq!(out.content.as_deref(), Some("ok"));
     assert_eq!(count.load(Ordering::SeqCst), 2);
 }
@@ -261,7 +262,7 @@ async fn empty_choices_returns_no_choice_error() {
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let reg = ToolRegistry::new();
     let err = complete_with_tools(
         &http,
@@ -272,7 +273,7 @@ async fn empty_choices_returns_no_choice_error() {
         &default_opts(server.uri()),
     )
     .await
-    .unwrap_err();
+    .err_or_fail();
     assert!(
         matches!(err.root_cause(), ChatError::NoChoice),
         "got {err:?}"
@@ -302,9 +303,9 @@ async fn malformed_tool_args_returns_error_to_model_not_turn_failure() {
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let reg = ToolRegistry::new();
-    reg.register(Arc::new(EchoTool)).await.unwrap();
+    reg.register(Arc::new(EchoTool)).await.or_fail();
     let result = complete_with_tools(
         &http,
         &reg,
@@ -353,9 +354,9 @@ async fn unknown_tool_returns_error_to_model() {
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let reg = ToolRegistry::new();
-    reg.register(Arc::new(EchoTool)).await.unwrap();
+    reg.register(Arc::new(EchoTool)).await.or_fail();
     let outcome = complete_with_tools(
         &http,
         &reg,
@@ -365,7 +366,7 @@ async fn unknown_tool_returns_error_to_model() {
         &default_opts(server.uri()),
     )
     .await
-    .expect("unknown tool must not end the turn");
+    .or_fail_with("unknown tool must not end the turn");
 
     assert_eq!(outcome.content.as_deref(), Some("recovered"));
     assert!(
@@ -401,9 +402,9 @@ async fn tool_handler_error_propagates() {
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let reg = ToolRegistry::new();
-    reg.register(Arc::new(ErrorTool)).await.unwrap();
+    reg.register(Arc::new(ErrorTool)).await.or_fail();
     let err = complete_with_tools(
         &http,
         &reg,
@@ -413,7 +414,7 @@ async fn tool_handler_error_propagates() {
         &default_opts(server.uri()),
     )
     .await
-    .unwrap_err();
+    .err_or_fail();
     assert!(
         matches!(
             err.root_cause(),
@@ -440,13 +441,13 @@ async fn temperature_forwarded_to_request() {
         .and(path("/v1/chat/completions"))
         .respond_with(move |req: &Request| {
             let body: Value = serde_json::from_slice(&req.body).unwrap_or_default();
-            *cap.lock().unwrap() = Some(body);
+            *cap.lock().or_fail() = Some(body);
             ResponseTemplate::new(200).set_body_json(text_response("hi"))
         })
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let reg = ToolRegistry::new();
     let opts = ChatOptions {
         base_url: server.uri(),
@@ -467,10 +468,10 @@ async fn temperature_forwarded_to_request() {
         &opts,
     )
     .await
-    .unwrap();
+    .or_fail();
 
-    let body = captured.lock().unwrap().take().unwrap();
-    let temp = body["temperature"].as_f64().unwrap();
+    let body = captured.lock().or_fail().take().or_fail();
+    let temp = body["temperature"].as_f64().or_fail();
     assert!((temp - 0.42).abs() < 1e-3, "temperature={temp}");
     assert_eq!(body["max_completion_tokens"], 100);
     assert_eq!(body["seed"], 99);
@@ -489,13 +490,13 @@ async fn no_tools_means_tools_field_absent() {
         .and(path("/v1/chat/completions"))
         .respond_with(move |req: &Request| {
             let body: Value = serde_json::from_slice(&req.body).unwrap_or_default();
-            *cap.lock().unwrap() = Some(body);
+            *cap.lock().or_fail() = Some(body);
             ResponseTemplate::new(200).set_body_json(text_response("hi"))
         })
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let reg = ToolRegistry::new(); // empty
     complete_with_tools(
         &http,
@@ -506,9 +507,9 @@ async fn no_tools_means_tools_field_absent() {
         &default_opts(server.uri()),
     )
     .await
-    .unwrap();
+    .or_fail();
 
-    let body = captured.lock().unwrap().take().unwrap();
+    let body = captured.lock().or_fail().take().or_fail();
     assert!(
         body.get("tools").is_none(),
         "tools should be absent when registry is empty"
@@ -528,13 +529,13 @@ async fn system_prompt_prepended_as_first_message() {
         .and(path("/v1/chat/completions"))
         .respond_with(move |req: &Request| {
             let body: Value = serde_json::from_slice(&req.body).unwrap_or_default();
-            *cap.lock().unwrap() = Some(body);
+            *cap.lock().or_fail() = Some(body);
             ResponseTemplate::new(200).set_body_json(text_response("hi"))
         })
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let reg = ToolRegistry::new();
     let opts = ChatOptions {
         base_url: server.uri(),
@@ -553,10 +554,10 @@ async fn system_prompt_prepended_as_first_message() {
         &opts,
     )
     .await
-    .unwrap();
+    .or_fail();
 
-    let body = captured.lock().unwrap().take().unwrap();
-    let messages = body["messages"].as_array().unwrap();
+    let body = captured.lock().or_fail().take().or_fail();
+    let messages = body["messages"].as_array().or_fail();
     assert!(messages.len() >= 2);
     assert_eq!(messages[0]["role"], "system");
     assert_eq!(messages[0]["content"], "Be concise.");
@@ -585,7 +586,7 @@ async fn usage_and_finish_reason_extracted() {
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let reg = ToolRegistry::new();
     let out = complete_with_tools(
         &http,
@@ -596,10 +597,10 @@ async fn usage_and_finish_reason_extracted() {
         &default_opts(server.uri()),
     )
     .await
-    .unwrap();
+    .or_fail();
 
     assert_eq!(out.finish_reason.as_deref(), Some("stop"));
-    let u = out.usage.as_ref().unwrap();
+    let u = out.usage.as_ref().or_fail();
     assert_eq!(u.prompt_tokens, 12);
     assert_eq!(u.completion_tokens, 3);
     assert_eq!(u.total_tokens, 15);
@@ -622,7 +623,7 @@ async fn finish_reason_length_surfaced() {
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let reg = ToolRegistry::new();
     let out = complete_with_tools(
         &http,
@@ -633,7 +634,7 @@ async fn finish_reason_length_surfaced() {
         &default_opts(server.uri()),
     )
     .await
-    .unwrap();
+    .or_fail();
     assert_eq!(out.finish_reason.as_deref(), Some("length"));
 }
 
@@ -661,9 +662,9 @@ async fn finish_reason_length_with_tool_call_returns_truncation_error_to_model()
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let reg = ToolRegistry::new();
-    reg.register(Arc::new(EchoTool)).await.unwrap();
+    reg.register(Arc::new(EchoTool)).await.or_fail();
     let out = complete_with_tools(
         &http,
         &reg,
@@ -673,7 +674,7 @@ async fn finish_reason_length_with_tool_call_returns_truncation_error_to_model()
         &default_opts(server.uri()),
     )
     .await
-    .expect("should not fail — truncation must be soft-errored to model, not kill the turn");
+    .or_fail_with("should not fail — truncation must be soft-errored to model, not kill the turn");
 
     assert_eq!(out.content.as_deref(), Some("I'll retry"));
 }
@@ -696,7 +697,7 @@ async fn concurrent_completions_all_succeed() {
         .mount(&server)
         .await;
 
-    let http = Arc::new(HttpClient::new(ClientConfig::default()).unwrap());
+    let http = Arc::new(HttpClient::new(ClientConfig::default()).or_fail());
     let reg = Arc::new(ToolRegistry::new());
     let opts = Arc::new(default_opts(server.uri()));
 
@@ -715,7 +716,7 @@ async fn concurrent_completions_all_succeed() {
                     &opts,
                 )
                 .await
-                .unwrap()
+                .or_fail()
             })
         })
         .collect();
@@ -723,7 +724,7 @@ async fn concurrent_completions_all_succeed() {
     let results = futures_util::future::join_all(handles).await;
     assert_eq!(results.len(), 8);
     for r in results {
-        assert_eq!(r.unwrap().content.as_deref(), Some("hi"));
+        assert_eq!(r.or_fail().content.as_deref(), Some("hi"));
     }
     assert_eq!(count.load(Ordering::SeqCst), 8);
 }

@@ -203,6 +203,8 @@ mod tests {
     use rmcp::model::CallToolRequestParams;
     use rmcp::{RoleClient, ServiceExt};
 
+    use crate::fixture::{Fixture as _, FixtureError as _};
+
     fn echo_server() -> ToolServer {
         ToolServer::new("probe").tool(ToolDef {
             name: "echo".to_string(),
@@ -218,9 +220,11 @@ mod tests {
         assert_eq!(server.names(), vec!["echo".to_string()]);
         let value = server
             .call("echo", serde_json::json!({"n": 1}))
-            .expect("echo");
+            .or_fail_with("echo");
         assert_eq!(value["n"], 1);
-        let missing = server.call("missing", Value::Null).expect_err("missing");
+        let missing = server
+            .call("missing", Value::Null)
+            .err_or_fail_with("missing");
         assert!(missing.contains("unknown tool"));
     }
 
@@ -237,8 +241,8 @@ mod tests {
                 client_write,
             ))
             .await
-            .expect("client");
-        let tools = client.peer().list_all_tools().await.expect("list");
+            .or_fail_with("client");
+        let tools = client.peer().list_all_tools().await.or_fail_with("list");
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].name, "echo");
         let result = client
@@ -249,11 +253,11 @@ mod tests {
                 args
             }))
             .await
-            .expect("call");
+            .or_fail_with("call");
         assert_ne!(result.is_error, Some(true));
-        let text = serde_json::to_string(&result).expect("result json");
+        let text = serde_json::to_string(&result).or_fail_with("result json");
         assert!(text.contains('2'), "{text}");
-        client.cancel().await.expect("cancel");
-        served.await.expect("join").expect("server");
+        client.cancel().await.or_fail_with("cancel");
+        served.await.or_fail_with("join").or_fail_with("server");
     }
 }

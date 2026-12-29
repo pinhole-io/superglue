@@ -4,7 +4,7 @@ import { LinkButton } from '../../components/AppShell'
 import { userLabel } from '../../components/compactDisplay'
 import { InfoTip } from '../../components/InfoTip'
 import { PageHeader } from '../../components/PageHeader'
-import type { CaptureStatus, GatewayUser } from '../../types'
+import type { CaptureStatus, CaptureSyncResult, GatewayUser } from '../../types'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
@@ -20,6 +20,8 @@ export function GatewayCapturePage() {
   const [status, setStatus] = useState<CaptureStatus | null>(null)
   const [users, setUsers] = useState<GatewayUser[]>([])
   const [error, setError] = useState<string | null>(null)
+  const [syncing, setSyncing] = useState(false)
+  const [syncResult, setSyncResult] = useState<CaptureSyncResult | null>(null)
 
   const load = () => {
     setError(null)
@@ -29,6 +31,18 @@ export function GatewayCapturePage() {
         setUsers(u.users)
       })
       .catch((e) => setError(errorText(e)))
+  }
+
+  const syncNow = () => {
+    setError(null)
+    setSyncing(true)
+    api.captureSync()
+      .then((result) => {
+        setSyncResult(result)
+        setStatus(result.status)
+      })
+      .catch((e) => setError(errorText(e)))
+      .finally(() => setSyncing(false))
   }
 
   useEffect(() => { load() }, [])
@@ -83,6 +97,17 @@ export function GatewayCapturePage() {
           </Card>
         </div>
       )}
+      {syncResult && (
+        <Alert>
+          <AlertDescription>
+            {syncResult.failed > 0
+              ? `Sync finished with ${syncResult.failed} failed upload${syncResult.failed === 1 ? '' : 's'}. ${syncResult.uploaded} file${syncResult.uploaded === 1 ? '' : 's'} uploaded.`
+              : syncResult.rotated || syncResult.uploaded > 0
+                ? `Sync finished. ${syncResult.uploaded} file${syncResult.uploaded === 1 ? '' : 's'} uploaded.`
+                : 'Sync finished. No spool files were waiting to upload.'}
+          </AlertDescription>
+        </Alert>
+      )}
       {status?.stats && status.stats.dropped_records > 0 && (
         <Alert variant="destructive">
           <AlertDescription>
@@ -118,7 +143,12 @@ export function GatewayCapturePage() {
                 }
               />
             </dl>
-            <Button className="w-fit" onClick={load}>Refresh</Button>
+            <div className="flex gap-2">
+              <Button className="w-fit" onClick={load}>Refresh</Button>
+              <Button className="w-fit" onClick={syncNow} disabled={syncing}>
+                {syncing ? 'Syncing…' : 'Sync now'}
+              </Button>
+            </div>
           </CardContent>
         </Card>
       )}

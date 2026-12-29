@@ -10,6 +10,7 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use superglue::client::{CallOptions, Client};
+use superglue::fixture::{Fixture as _, FixtureError as _};
 use superglue::tools::{Tool, ToolInvokeError, ToolSpec};
 
 struct EchoTool;
@@ -40,7 +41,7 @@ fn mock_client(base_url: String) -> Client {
         .base_url(base_url)
         .max_retries(0)
         .build()
-        .expect("client")
+        .or_fail_with("client")
 }
 
 #[tokio::test]
@@ -65,7 +66,7 @@ async fn client_complete_smoke() {
     let outcome = client
         .complete("hi", CallOptions::default())
         .await
-        .expect("complete");
+        .or_fail_with("complete");
 
     assert_eq!(outcome.content.as_deref(), Some("hello"));
     assert_eq!(outcome.rounds, 1);
@@ -120,12 +121,12 @@ async fn client_tool_round() {
     client
         .register_tool(Arc::new(EchoTool) as Arc<dyn Tool>)
         .await
-        .expect("register");
+        .or_fail_with("register");
 
     let outcome = client
         .complete("use echo", CallOptions::default())
         .await
-        .expect("complete with tool");
+        .or_fail_with("complete with tool");
 
     assert_eq!(outcome.content.as_deref(), Some("done"));
     assert!(outcome.rounds >= 2);
@@ -168,8 +169,8 @@ async fn jsonl_audit_keeps_tool_round_when_next_call_fails() {
         .mount(&server)
         .await;
 
-    let dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(JsonlRunStore::open(dir.path()).unwrap());
+    let dir = tempfile::tempdir().or_fail();
+    let store = Arc::new(JsonlRunStore::open(dir.path()).or_fail());
     let client = Client::builder()
         .api_key("sk-test")
         .model("mock-model")
@@ -177,11 +178,11 @@ async fn jsonl_audit_keeps_tool_round_when_next_call_fails() {
         .max_retries(0)
         .audit(store.clone())
         .build()
-        .expect("client");
+        .or_fail_with("client");
     client
         .register_tool(Arc::new(EchoTool) as Arc<dyn Tool>)
         .await
-        .expect("register");
+        .or_fail_with("register");
 
     let call = CallOptions {
         request_id: Some("failed-run".into()),
@@ -190,13 +191,13 @@ async fn jsonl_audit_keeps_tool_round_when_next_call_fails() {
     client
         .complete("use echo", call)
         .await
-        .expect_err("second model call fails");
+        .err_or_fail_with("second model call fails");
 
-    let text = std::fs::read_to_string(dir.path().join("failed-run.jsonl")).unwrap();
-    let last: serde_json::Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+    let text = std::fs::read_to_string(dir.path().join("failed-run.jsonl")).or_fail();
+    let last: serde_json::Value = serde_json::from_str(text.lines().last().or_fail()).or_fail();
     assert_eq!(last["kind"], "run_failed");
 
-    let record = store.get("failed-run").await.expect("partial run");
+    let record = store.get("failed-run").await.or_fail_with("partial run");
     let roles: Vec<&str> = record.messages.iter().map(|m| m.role.as_str()).collect();
     assert_eq!(roles, ["user", "assistant", "tool"]);
     assert!(record.outcome.is_none());

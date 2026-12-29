@@ -131,17 +131,19 @@ pub(crate) fn tool_definitions(tools: &[crate::tools::ToolSpec]) -> Value {
 
 #[cfg(test)]
 mod tests {
+    use crate::fixture::Fixture as _;
+
     #[test]
     fn default_provider_prefers_x25519_mlkem768() {
         let provider = rustls::crypto::aws_lc_rs::default_provider();
         let first_group = provider
             .kx_groups
             .first()
-            .expect("aws-lc-rs must configure key exchange groups");
+            .or_fail_with("aws-lc-rs must configure key exchange groups");
         assert_eq!(first_group.name(), rustls::NamedGroup::X25519MLKEM768);
         let _ = provider.install_default();
         let active = rustls::crypto::CryptoProvider::get_default()
-            .expect("default rustls crypto provider should be installed");
+            .or_fail_with("default rustls crypto provider should be installed");
         assert_eq!(
             active.kx_groups.first().map(|group| group.name()),
             Some(rustls::NamedGroup::X25519MLKEM768)

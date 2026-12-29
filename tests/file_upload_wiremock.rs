@@ -2,6 +2,7 @@
 
 use serde_json::json;
 use superglue::files::{FilePurpose, upload_file};
+use superglue::fixture::Fixture as _;
 use superglue::http::{ClientConfig, HttpClient};
 use superglue::openai::{ChatMessage, ContentPart, FileContent, MessageContent};
 use superglue::providers::ProviderCredentials;
@@ -20,7 +21,7 @@ async fn openai_upload_returns_file_id() {
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let mut creds = ProviderCredentials::new();
     creds.insert_key(superglue::providers::ProviderId::OpenAi, "sk-test");
     creds.insert_base_url(superglue::providers::ProviderId::OpenAi, server.uri());
@@ -34,7 +35,7 @@ async fn openai_upload_returns_file_id() {
         1024,
     )
     .await
-    .unwrap();
+    .or_fail();
 
     assert_eq!(uploaded.file_id, "file-abc");
 }
@@ -60,7 +61,7 @@ async fn anthropic_inline_document_in_request() {
     creds.insert_key(superglue::providers::ProviderId::Anthropic, "sk-ant");
     creds.insert_base_url(superglue::providers::ProviderId::Anthropic, server.uri());
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let opts = ChatOptions {
         base_url: server.uri(),
         api_key: secrecy::SecretString::from("legacy"),
@@ -100,7 +101,7 @@ async fn anthropic_inline_document_in_request() {
         &opts,
     )
     .await
-    .unwrap();
+    .or_fail();
 
     assert_eq!(out.content.as_deref(), Some("summary"));
 }

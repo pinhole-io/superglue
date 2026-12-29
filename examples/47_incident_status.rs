@@ -130,10 +130,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn summary_and_judged_graphs_build() {
+    fn summary_and_judged_graphs_build() -> Result<(), Box<dyn std::error::Error>> {
         let scribe = AgentSpec::new("scribe", "an on-call scribe");
-        summary_graph(scribe.clone()).unwrap();
-        judged_graph(scribe, grounded_judge().unwrap()).unwrap();
+        summary_graph(scribe.clone())?;
+        judged_graph(scribe, grounded_judge()?)?;
+        Ok(())
     }
 }
 

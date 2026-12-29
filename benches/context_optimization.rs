@@ -3,6 +3,7 @@ use std::hint::black_box;
 use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
 use superglue::context::AaakCompressor;
 use superglue::context::condense_tool_round;
+use superglue::fixture::Fixture as _;
 use superglue::openai::{ChatMessage, FunctionCall, MessageContent, ToolCall};
 
 fn multi_tool_round_messages() -> Vec<ChatMessage> {
@@ -110,7 +111,7 @@ fn bench_condense_encoding(c: &mut Criterion) {
 
 fn bench_aaak_encode(c: &mut Criterion) {
     let messages = multi_tool_round_messages();
-    let tool_calls = messages[0].tool_calls.clone().unwrap();
+    let tool_calls = messages[0].tool_calls.clone().or_fail();
     let tool_msgs: Vec<ChatMessage> = messages[1..].to_vec();
     let mut id_to_name = std::collections::HashMap::new();
     for tc in &tool_calls {

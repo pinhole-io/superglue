@@ -55,7 +55,82 @@ fn glob_match(pattern: &str, value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
+
+    /// Spec for `glob_match`: `*` matches any substring, other characters match
+    /// literally, and the match covers the whole value.
+    fn reference_glob(pattern: &[char], value: &[char]) -> bool {
+        match pattern.split_first() {
+            None => value.is_empty(),
+            Some(('*', rest)) => (0..=value.len()).any(|skip| reference_glob(rest, &value[skip..])),
+            Some((literal, rest)) => value
+                .split_first()
+                .is_some_and(|(ch, tail)| ch == literal && reference_glob(rest, tail)),
+        }
+    }
+
+    /// A small alphabet makes partial matches common.
+    fn glob_pattern() -> impl Strategy<Value = String> {
+        "[ab:*é]{0,8}"
+    }
+
+    fn glob_value() -> impl Strategy<Value = String> {
+        "[ab:é]{0,8}"
+    }
+
+    proptest! {
+        #[test]
+        fn empty_allowlist_denies_every_model(model in any::<String>()) {
+            prop_assert!(!is_allowed(&model, &[]));
+        }
+
+        #[test]
+        fn star_allows_every_model(model in any::<String>()) {
+            prop_assert!(is_allowed(&model, &["*".to_string()]));
+        }
+
+        #[test]
+        fn literal_pattern_matches_only_itself(
+            pattern in glob_value(),
+            value in glob_value(),
+        ) {
+            prop_assert_eq!(glob_match(&pattern, &value), pattern == value);
+            prop_assert!(glob_match(&pattern, &pattern));
+        }
+
+        #[test]
+        fn glob_match_follows_reference(pattern in glob_pattern(), value in glob_value()) {
+            let pattern_chars: Vec<char> = pattern.chars().collect();
+            let value_chars: Vec<char> = value.chars().collect();
+            prop_assert_eq!(
+                glob_match(&pattern, &value),
+                reference_glob(&pattern_chars, &value_chars)
+            );
+        }
+
+        #[test]
+        fn allowlist_allows_when_any_pattern_matches(
+            patterns in prop::collection::vec(glob_pattern(), 1..4),
+            value in glob_value(),
+        ) {
+            let expected = patterns.iter().any(|pattern| {
+                reference_glob(
+                    &pattern.chars().collect::<Vec<_>>(),
+                    &value.chars().collect::<Vec<_>>(),
+                )
+            });
+            prop_assert_eq!(is_allowed(&value, &patterns), expected);
+        }
+    }
+
+    #[test]
+    fn only_missing_allowlist_is_unrestricted() {
+        assert!(is_unrestricted(&None));
+        assert!(!is_unrestricted(&Some(Vec::new())));
+        assert!(!is_unrestricted(&Some(vec!["*".into()])));
+    }
 
     #[test]
     fn exact_match() {

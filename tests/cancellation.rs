@@ -6,6 +6,7 @@ use serde_json::json;
 use superglue::batch::{BatchConfig, BatchError, BatchRequest, ErrorStrategy, batch_complete};
 use superglue::cancel::CancellationToken;
 use superglue::chat::{ChatError, ChatOptions, complete_with_tools};
+use superglue::fixture::{Fixture as _, FixtureError as _};
 use superglue::guardrails::GuardrailRegistry;
 use superglue::hooks::HookRegistry;
 use superglue::http::{ClientConfig, HttpClient};
@@ -65,7 +66,7 @@ async fn chat_options_pre_cancelled_returns_cancelled() {
     let token = CancellationToken::new();
     token.cancel(); // already cancelled before the call
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let opts = ChatOptions {
         base_url: server.uri(),
         api_key: secrecy::SecretString::from("sk-test".to_string()),
@@ -84,7 +85,7 @@ async fn chat_options_pre_cancelled_returns_cancelled() {
         &opts,
     )
     .await
-    .unwrap_err();
+    .err_or_fail();
 
     assert!(
         matches!(err, ChatError::Cancelled),
@@ -108,7 +109,7 @@ async fn batch_pre_cancelled_returns_cancelled() {
     let token = CancellationToken::new();
     token.cancel(); // already cancelled
 
-    let http = Arc::new(HttpClient::new(ClientConfig::default()).unwrap());
+    let http = Arc::new(HttpClient::new(ClientConfig::default()).or_fail());
     let opts = ChatOptions {
         base_url: server.uri(),
         api_key: secrecy::SecretString::from("sk-test".to_string()),
@@ -134,7 +135,7 @@ async fn batch_pre_cancelled_returns_cancelled() {
         config,
     )
     .await
-    .unwrap_err();
+    .err_or_fail();
 
     assert!(
         matches!(err, BatchError::Cancelled),
@@ -155,7 +156,7 @@ async fn batch_without_cancel_completes_normally() {
         .mount(&server)
         .await;
 
-    let http = Arc::new(HttpClient::new(ClientConfig::default()).unwrap());
+    let http = Arc::new(HttpClient::new(ClientConfig::default()).or_fail());
     let opts = ChatOptions {
         base_url: server.uri(),
         api_key: secrecy::SecretString::from("sk-test".to_string()),
@@ -184,7 +185,7 @@ async fn batch_without_cancel_completes_normally() {
         config,
     )
     .await
-    .unwrap();
+    .or_fail();
 
     assert_eq!(response.successful, 2);
     assert_eq!(response.failed, 0);

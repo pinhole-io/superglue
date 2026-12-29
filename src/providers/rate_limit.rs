@@ -13,7 +13,10 @@ use super::provider_id::ProviderId;
 pub const TYPESAFE_DEFAULT_QPS: u32 = 20;
 
 /// Default for providers that have no explicit cap. High enough to stay unused.
-const SHARED_DEFAULT_QPS: u32 = 10_000;
+const SHARED_DEFAULT_QPS: NonZeroU32 = match NonZeroU32::new(10_000) {
+    Some(value) => value,
+    None => panic!("shared default qps must be nonzero"),
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RateLimitKey {
@@ -49,12 +52,18 @@ impl RateLimitRegistry {
     }
 
     pub fn set_default_qps_for_provider(&self, provider: ProviderId, qps: NonZeroU32) {
-        let mut inner = self.inner.write().expect("rate limit registry lock");
+        let mut inner = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         inner.default_qps_by_provider.insert(provider, qps);
     }
 
     pub fn set_qps_for_key_id(&self, key_id: ApiKeyId, qps: NonZeroU32) {
-        let mut inner = self.inner.write().expect("rate limit registry lock");
+        let mut inner = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         inner.qps_by_key_id.insert(key_id, qps);
     }
 
@@ -69,7 +78,7 @@ impl RateLimitRegistry {
         static REGISTRY: OnceLock<Arc<RateLimitRegistry>> = OnceLock::new();
         REGISTRY
             .get_or_init(|| {
-                let registry = Self::new(nonzero_qps(SHARED_DEFAULT_QPS));
+                let registry = Self::new(SHARED_DEFAULT_QPS);
                 registry.apply_typesafe_default();
                 Arc::new(registry)
             })
@@ -79,19 +88,28 @@ impl RateLimitRegistry {
     /// Resolve the QPS that [`acquire`] will use for `key`.
     #[must_use]
     pub fn qps_for(&self, key: RateLimitKey) -> NonZeroU32 {
-        let inner = self.inner.read().expect("rate limit registry lock");
+        let inner = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         resolve_qps(&inner, &key)
     }
 
     pub async fn acquire(&self, key: RateLimitKey) {
         let cached = {
-            let inner = self.inner.read().expect("rate limit registry lock");
+            let inner = self
+                .inner
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             inner.limiters.get(&key).cloned()
         };
         let limiter = if let Some(lim) = cached {
             lim
         } else {
-            let mut inner = self.inner.write().expect("rate limit registry lock");
+            let mut inner = self
+                .inner
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(lim) = inner.limiters.get(&key) {
                 Arc::clone(lim)
             } else {
@@ -106,11 +124,12 @@ impl RateLimitRegistry {
 }
 
 fn typesafe_qps() -> NonZeroU32 {
-    nonzero_qps(TYPESAFE_DEFAULT_QPS)
-}
-
-fn nonzero_qps(qps: u32) -> NonZeroU32 {
-    NonZeroU32::new(qps).expect("qps must be nonzero")
+    const {
+        match NonZeroU32::new(TYPESAFE_DEFAULT_QPS) {
+            Some(value) => value,
+            None => panic!("typesafe default qps must be nonzero"),
+        }
+    }
 }
 
 fn resolve_qps(inner: &RegistryInner, key: &RateLimitKey) -> NonZeroU32 {
@@ -125,12 +144,13 @@ fn resolve_qps(inner: &RegistryInner, key: &RateLimitKey) -> NonZeroU32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixture::Fixture as _;
     use crate::providers::api_key_id;
     use secrecy::SecretString;
 
     #[tokio::test]
     async fn different_keys_use_independent_buckets() {
-        let registry = RateLimitRegistry::new(NonZeroU32::new(10).unwrap());
+        let registry = RateLimitRegistry::new(NonZeroU32::new(10).or_fail());
         let k1 = RateLimitKey {
             provider: ProviderId::OpenAi,
             key_id: api_key_id(&SecretString::from("key-a")),
@@ -141,13 +161,13 @@ mod tests {
         };
         registry.acquire(k1).await;
         registry.acquire(k2).await;
-        let inner = registry.inner.read().unwrap();
+        let inner = registry.inner.read().or_fail();
         assert_eq!(inner.limiters.len(), 2);
     }
 
     #[tokio::test]
     async fn same_key_shares_bucket() {
-        let registry = RateLimitRegistry::new(NonZeroU32::new(10).unwrap());
+        let registry = RateLimitRegistry::new(NonZeroU32::new(10).or_fail());
         let secret = SecretString::from("same-key");
         let k = RateLimitKey {
             provider: ProviderId::OpenAi,
@@ -155,13 +175,13 @@ mod tests {
         };
         registry.acquire(k).await;
         registry.acquire(k).await;
-        let inner = registry.inner.read().unwrap();
+        let inner = registry.inner.read().or_fail();
         assert_eq!(inner.limiters.len(), 1);
     }
 
     #[test]
     fn typesafe_default_is_20_qps() {
-        let registry = RateLimitRegistry::new(NonZeroU32::new(10).unwrap());
+        let registry = RateLimitRegistry::new(NonZeroU32::new(10).or_fail());
         registry.apply_typesafe_default();
         let typesafe = RateLimitKey {
             provider: ProviderId::TypeSafe,

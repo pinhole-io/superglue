@@ -7,10 +7,14 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use superglue::Client;
+use superglue::fixture::{Fixture as _, FixtureError as _};
 use superglue::graph::{Graph, GraphCall, GraphError, GraphSpec};
 
 fn client() -> Client {
-    Client::builder().api_key("test").build().expect("client")
+    Client::builder()
+        .api_key("test")
+        .build()
+        .or_fail_with("client")
 }
 
 struct Slow {
@@ -49,9 +53,9 @@ async fn exclusive_join_runs_after_the_taken_branch() {
         .otherwise("grade", "no")
         .output("join")
         .build()
-        .unwrap();
+        .or_fail();
 
-    let answer = client().run_graph(&graph, json!({})).await.unwrap();
+    let answer = client().run_graph(&graph, json!({})).await.or_fail();
     assert_eq!(answer, json!("yes"));
     assert_eq!(skipped.load(Ordering::SeqCst), 0);
 }
@@ -68,9 +72,9 @@ async fn exclusive_join_skips_when_both_branches_skip() {
         .when("grade", "pass", json!("nope"), "no")
         .output("join")
         .build()
-        .unwrap();
+        .or_fail();
 
-    let error = client().run_graph(&graph, json!({})).await.unwrap_err();
+    let error = client().run_graph(&graph, json!({})).await.err_or_fail();
     assert!(matches!(error, GraphError::OutputSkipped(path) if path == "join"));
 }
 
@@ -97,9 +101,9 @@ async fn routed_node_waits_for_parallel_deps() {
         .write("reply", "answer")
         .output("answer")
         .build()
-        .unwrap();
+        .or_fail();
 
-    let answer = client().run_graph(&graph, json!({})).await.unwrap();
+    let answer = client().run_graph(&graph, json!({})).await.or_fail();
     assert_eq!(answer, json!("calm+yes"));
 }
 
@@ -120,9 +124,9 @@ async fn loop_leaves_before_the_visit_cap() {
         .visits("tick", 5)
         .output("done")
         .build()
-        .unwrap();
+        .or_fail();
 
-    let answer = client().run_graph(&graph, json!({})).await.unwrap();
+    let answer = client().run_graph(&graph, json!({})).await.or_fail();
     assert_eq!(answer, json!("done"));
     assert_eq!(hits.load(Ordering::SeqCst), 2);
 }
@@ -149,9 +153,9 @@ async fn loop_does_not_wait_again_for_a_finished_dep() {
         .when_fn("body", "body", |_| true)
         .output("body")
         .build()
-        .unwrap();
+        .or_fail();
 
-    let answer = client().run_graph(&graph, json!({})).await.unwrap();
+    let answer = client().run_graph(&graph, json!({})).await.or_fail();
     assert_eq!(answer, json!("body"));
     assert_eq!(setup_hits.load(Ordering::SeqCst), 1);
     assert_eq!(body_hits.load(Ordering::SeqCst), 2);
@@ -188,9 +192,9 @@ async fn when_all_starts_both_targets_in_one_wave() {
         .when_all("gate", "", json!("go"), ["left", "right"])
         .output("pair")
         .build()
-        .unwrap();
+        .or_fail();
 
-    let run = client().run_graph_traced(&graph, json!({})).await.unwrap();
+    let run = client().run_graph_traced(&graph, json!({})).await.or_fail();
     assert_eq!(run.value(), &json!("LR"));
     assert!(max_in_flight.load(Ordering::SeqCst) >= 2);
     let diagram = run.mermaid();
@@ -209,8 +213,8 @@ async fn when_all_same_write_key_conflicts() {
         .write("y", "out")
         .output("out")
         .build()
-        .unwrap();
-    let error = client().run_graph(&graph, json!({})).await.unwrap_err();
+        .or_fail();
+    let error = client().run_graph(&graph, json!({})).await.err_or_fail();
     assert!(matches!(error, GraphError::StateConflict(key) if key == "out"));
 }
 
@@ -238,9 +242,9 @@ async fn exhausted_target_does_not_block_the_other_target() {
         .visits("chooser", 2)
         .output("tail")
         .build()
-        .unwrap();
+        .or_fail();
 
-    let answer = client().run_graph(&graph, json!({})).await.unwrap();
+    let answer = client().run_graph(&graph, json!({})).await.or_fail();
     assert_eq!(answer, json!("t"));
     assert_eq!(again.load(Ordering::SeqCst), 1);
     assert_eq!(tail.load(Ordering::SeqCst), 1);
@@ -252,13 +256,13 @@ async fn subgraph_writes_only_the_child_output() {
         .call("inner", |_client, _state| Ok(json!("secret")))
         .output("inner")
         .build()
-        .unwrap();
+        .or_fail();
     let graph = Graph::builder("parent")
         .subgraph("box", child)
         .output("box")
         .build()
-        .unwrap();
-    let answer = client().run_graph(&graph, json!({})).await.unwrap();
+        .or_fail();
+    let answer = client().run_graph(&graph, json!({})).await.or_fail();
     assert_eq!(answer, json!("secret"));
 }
 
@@ -268,15 +272,15 @@ async fn parent_read_of_a_child_key_is_missing() {
         .call("inner", |_client, _state| Ok(json!("secret")))
         .output("inner")
         .build()
-        .unwrap();
+        .or_fail();
     let graph = Graph::builder("parent")
         .subgraph("box", child)
         .map("after", "{inner}")
         .depends("after", ["box"])
         .output("after")
         .build()
-        .unwrap();
-    let error = client().run_graph(&graph, json!({})).await.unwrap_err();
+        .or_fail();
+    let error = client().run_graph(&graph, json!({})).await.err_or_fail();
     assert!(matches!(error, GraphError::MissingKey(path) if path == "inner"));
 }
 
@@ -286,16 +290,16 @@ async fn fanout_preserves_item_order() {
         .map("line", "{index}:{item}")
         .output("line")
         .build()
-        .unwrap();
+        .or_fail();
     let graph = Graph::builder("spread")
         .fanout("each", "rows", body)
         .output("each")
         .build()
-        .unwrap();
+        .or_fail();
     let answer = client()
         .run_graph(&graph, json!({"rows": ["a", "b", "c"]}))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(answer, json!(["0:a", "1:b", "2:c"]));
 }
 
@@ -305,16 +309,16 @@ async fn fanout_empty_array_writes_empty() {
         .map("line", "{item}")
         .output("line")
         .build()
-        .unwrap();
+        .or_fail();
     let graph = Graph::builder("spread")
         .fanout("each", "rows", body)
         .output("each")
         .build()
-        .unwrap();
+        .or_fail();
     let answer = client()
         .run_graph(&graph, json!({"rows": []}))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(answer, json!([]));
 }
 
@@ -324,16 +328,16 @@ async fn fanout_rejects_a_non_array() {
         .map("line", "{item}")
         .output("line")
         .build()
-        .unwrap();
+        .or_fail();
     let graph = Graph::builder("spread")
         .fanout("each", "rows", body)
         .output("each")
         .build()
-        .unwrap();
+        .or_fail();
     let error = client()
         .run_graph(&graph, json!({"rows": "no"}))
         .await
-        .unwrap_err();
+        .err_or_fail();
     assert!(matches!(error, GraphError::BadType(path) if path == "rows"));
 }
 
@@ -343,17 +347,17 @@ async fn fanout_rejects_more_than_256_items() {
         .map("line", "{item}")
         .output("line")
         .build()
-        .unwrap();
+        .or_fail();
     let graph = Graph::builder("spread")
         .fanout("each", "rows", body)
         .output("each")
         .build()
-        .unwrap();
+        .or_fail();
     let rows = vec![json!(1); 257];
     let error = client()
         .run_graph(&graph, json!({"rows": rows}))
         .await
-        .unwrap_err();
+        .err_or_fail();
     assert!(matches!(error, GraphError::FanoutLimit(256)));
 }
 
@@ -363,16 +367,16 @@ async fn fanout_child_error_fails_the_node() {
         .call("bad", |_client, _state| Err(GraphError::BadTemplate))
         .output("bad")
         .build()
-        .unwrap();
+        .or_fail();
     let graph = Graph::builder("spread")
         .fanout("each", "rows", body)
         .output("each")
         .build()
-        .unwrap();
+        .or_fail();
     let error = client()
         .run_graph(&graph, json!({"rows": ["a"]}))
         .await
-        .unwrap_err();
+        .err_or_fail();
     assert!(matches!(error, GraphError::BadTemplate));
 }
 
@@ -382,15 +386,15 @@ async fn subgraph_depth_nine_returns_graph_depth() {
         .map("v", "ok")
         .output("v")
         .build()
-        .unwrap();
+        .or_fail();
     for _ in 0..9 {
         graph = Graph::builder("nest")
             .subgraph("box", graph)
             .output("box")
             .build()
-            .unwrap();
+            .or_fail();
     }
-    let error = client().run_graph(&graph, json!({})).await.unwrap_err();
+    let error = client().run_graph(&graph, json!({})).await.err_or_fail();
     assert!(matches!(error, GraphError::GraphDepth(8)));
 }
 
@@ -401,7 +405,7 @@ fn empty_route_and_repeated_target_fail_at_build() {
         .when_all("a", "", json!("a"), Vec::<String>::new())
         .output("a")
         .build()
-        .unwrap_err();
+        .err_or_fail();
     assert!(matches!(empty, GraphError::EmptyRoute(id) if id == "a"));
 
     let repeated = Graph::builder("repeat")
@@ -410,7 +414,7 @@ fn empty_route_and_repeated_target_fail_at_build() {
         .when_all("a", "", json!("a"), ["b", "b"])
         .output("a")
         .build()
-        .unwrap_err();
+        .err_or_fail();
     assert!(matches!(repeated, GraphError::DuplicateTarget(id) if id == "b"));
 }
 
@@ -420,12 +424,12 @@ async fn spec_round_trip_keeps_targets_fanout_and_subgraph() {
         .map("line", "{index}:{item}")
         .output("line")
         .build()
-        .unwrap();
+        .or_fail();
     let child = Graph::builder("child")
         .map("label", "box")
         .output("label")
         .build()
-        .unwrap();
+        .or_fail();
     let graph = Graph::builder("spec")
         .map("gate", "go")
         .map("left", "L")
@@ -438,9 +442,9 @@ async fn spec_round_trip_keeps_targets_fanout_and_subgraph() {
         .otherwise_all("gate", ["tail", "other"])
         .output("each")
         .build()
-        .unwrap();
-    let spec = graph.to_spec().unwrap();
-    let gate = spec.nodes.iter().find(|node| node.id == "gate").unwrap();
+        .or_fail();
+    let spec = graph.to_spec().or_fail();
+    let gate = spec.nodes.iter().find(|node| node.id == "gate").or_fail();
     assert!(gate.when[0].target.is_none());
     assert_eq!(
         gate.when[0].targets,
@@ -450,32 +454,32 @@ async fn spec_round_trip_keeps_targets_fanout_and_subgraph() {
         gate.otherwise.as_ref().map(|spec| spec.targets().to_vec()),
         Some(vec!["tail".to_string(), "other".to_string()])
     );
-    let encoded = spec.to_json().unwrap();
+    let encoded = spec.to_json().or_fail();
     assert!(encoded.contains("\"targets\":[\"left\",\"right\"]"));
     assert!(encoded.contains("\"otherwise\":[\"tail\",\"other\"]"));
     assert!(encoded.contains("\"kind\":\"fanout\""));
     assert!(encoded.contains("\"kind\":\"subgraph\""));
 
-    let loaded = Graph::from_spec(GraphSpec::from_json(&encoded).unwrap()).unwrap();
+    let loaded = Graph::from_spec(GraphSpec::from_json(&encoded).or_fail()).or_fail();
     let answer = client()
         .run_graph(&loaded, json!({"rows": ["a", "b"]}))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(answer, json!(["0:a", "1:b"]));
 }
 
 #[tokio::test]
 async fn old_when_target_string_still_loads() {
     let raw = r#"{"name":"old","output":"yes","nodes":[{"id":"grade","step":{"kind":"map","template":"yes"},"when":[{"path":"","equals":"yes","target":"yes"}],"otherwise":"no"},{"id":"yes","step":{"kind":"map","template":"yes"}},{"id":"no","step":{"kind":"map","template":"no"}}]}"#;
-    let graph = Graph::from_spec(GraphSpec::from_json(raw).unwrap()).unwrap();
-    let answer = client().run_graph(&graph, json!({})).await.unwrap();
+    let graph = Graph::from_spec(GraphSpec::from_json(raw).or_fail()).or_fail();
+    let answer = client().run_graph(&graph, json!({})).await.or_fail();
     assert_eq!(answer, json!("yes"));
 }
 
 #[test]
 fn when_with_target_and_targets_is_invalid() {
     let raw = r#"{"name":"bad","output":"yes","nodes":[{"id":"grade","step":{"kind":"map","template":"yes"},"when":[{"path":"","equals":"yes","target":"yes","targets":["no"]}]},{"id":"yes","step":{"kind":"map","template":"yes"}},{"id":"no","step":{"kind":"map","template":"no"}}]}"#;
-    let spec = GraphSpec::from_json(raw).unwrap();
-    let error = Graph::from_spec(spec).unwrap_err();
+    let spec = GraphSpec::from_json(raw).or_fail();
+    let error = Graph::from_spec(spec).err_or_fail();
     assert!(matches!(error, GraphError::InvalidSpec));
 }

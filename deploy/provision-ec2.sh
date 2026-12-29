@@ -10,6 +10,7 @@ VOLUME_SIZE="${SUPERGLUE_EC2_VOLUME_GB:-8}"
 KEY_NAME="${SUPERGLUE_EC2_KEY_NAME:-superglue-deploy}"
 SG_NAME="${SUPERGLUE_EC2_SG_NAME:-superglue-gateway-sg}"
 INSTANCE_NAME="${SUPERGLUE_EC2_INSTANCE_NAME:-superglue-gateway}"
+INSTANCE_PROFILE="${SUPERGLUE_EC2_INSTANCE_PROFILE:-superglue-gateway-ec2}"
 TS_HOSTNAME="${SUPERGLUE_TAILSCALE_HOSTNAME:-superglue-gateway}"
 
 MY_IP="$(curl -sf ifconfig.me || curl -sf icanhazip.com)"
@@ -95,6 +96,7 @@ INSTANCE_ID="$(aws ec2 run-instances \
   --instance-type "${INSTANCE_TYPE}" \
   --key-name "${KEY_NAME}" \
   --security-group-ids "${SG_ID}" \
+  --iam-instance-profile "Name=${INSTANCE_PROFILE}" \
   --associate-public-ip-address \
   --block-device-mappings "[{\"DeviceName\":\"/dev/sda1\",\"Ebs\":{\"VolumeSize\":${VOLUME_SIZE},\"VolumeType\":\"gp3\",\"DeleteOnTermination\":true}}]" \
   --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=${INSTANCE_NAME}}]" \

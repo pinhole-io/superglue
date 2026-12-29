@@ -10,6 +10,7 @@ use superglue::audit::{
 use superglue::chat::ChatOptions;
 use superglue::client::{CallOptions, Client};
 use superglue::events::{ProcessEvent, ProcessEventKind, StatusEmitter, StatusSubscriber};
+use superglue::fixture::Fixture as _;
 use superglue::guardrails::GuardrailRegistry;
 use superglue::hooks::HookRegistry;
 use superglue::http::{ClientConfig, HttpClient};
@@ -62,7 +63,7 @@ async fn runrecorder_process_events_via_status_subscriber() {
         )
         .await;
 
-    let record = store.get("req-pe").await.expect("record stored");
+    let record = store.get("req-pe").await.or_fail_with("record stored");
     assert_eq!(record.process_events.len(), 2);
     assert_eq!(
         record.process_events[0].kind,
@@ -84,7 +85,7 @@ async fn resume_chat_mid_tool_round() {
             let messages = body
                 .get("messages")
                 .and_then(|m| m.as_array())
-                .expect("messages");
+                .or_fail_with("messages");
             assert!(
                 messages
                     .iter()
@@ -160,7 +161,7 @@ async fn resume_chat_mid_tool_round() {
         previous_response_id: None,
     };
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let out = resume_chat(
         &http,
         &ToolRegistry::new(),
@@ -174,7 +175,7 @@ async fn resume_chat_mid_tool_round() {
         },
     )
     .await
-    .unwrap();
+    .or_fail();
 
     assert_eq!(out.content.as_deref(), Some("finished"));
 }
@@ -205,7 +206,7 @@ fn resume_response_opts_carry_previous_response_id() {
         model_used: Some("mock".into()),
         previous_response_id: Some("resp_tool".into()),
     };
-    let ctx = resume_context_from_record(&record, ChatOptions::default()).unwrap();
+    let ctx = resume_context_from_record(&record, ChatOptions::default()).or_fail();
     assert_eq!(ctx.previous_response_id.as_deref(), Some("resp_tool"));
     let mut opts = ctx.options;
     if let Some(id) = ctx.previous_response_id {
@@ -277,7 +278,7 @@ async fn resume_response_threads_previous_response_id() {
         previous_response_id: Some("resp_tool".into()),
     };
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let out = resume_response(
         &http,
         &ToolRegistry::new(),
@@ -291,7 +292,7 @@ async fn resume_response_threads_previous_response_id() {
         },
     )
     .await
-    .unwrap();
+    .or_fail();
 
     assert_eq!(out.content.as_deref(), Some("resumed"));
 }
@@ -320,17 +321,17 @@ async fn client_builder_audit_records_chat_completion() {
         .model("mock")
         .audit(store.clone())
         .build()
-        .unwrap();
+        .or_fail();
 
     let out = client
         .complete("hello audit", CallOptions::default())
         .await
-        .unwrap();
+        .or_fail();
 
     let record = store
         .get(&out.request_id)
         .await
-        .expect("audit record stored");
+        .or_fail_with("audit record stored");
     assert_eq!(
         record.outcome.as_ref().and_then(|o| o.content.as_deref()),
         Some("recorded")
@@ -367,8 +368,8 @@ async fn client_jsonl_audit_writes_steps_without_secrets() {
         .mount(&server)
         .await;
 
-    let dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(JsonlRunStore::open(dir.path()).unwrap());
+    let dir = tempfile::tempdir().or_fail();
+    let store = Arc::new(JsonlRunStore::open(dir.path()).or_fail());
     let api_key = "sk-jsonl-secret-value";
     let client = Client::builder()
         .api_key(api_key)
@@ -376,22 +377,22 @@ async fn client_jsonl_audit_writes_steps_without_secrets() {
         .model("mock")
         .audit(store.clone())
         .build()
-        .unwrap();
+        .or_fail();
 
     let out = client
         .complete("hello disk", CallOptions::default())
         .await
-        .unwrap();
+        .or_fail();
 
     let file = dir.path().join(format!("{}.jsonl", out.request_id));
-    let text = std::fs::read_to_string(&file).unwrap();
+    let text = std::fs::read_to_string(&file).or_fail();
     assert!(
         !text.contains(api_key),
         "audit log must not hold the API key"
     );
     let kinds: Vec<String> = text
         .lines()
-        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap()["kind"].to_string())
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).or_fail()["kind"].to_string())
         .collect();
     assert_eq!(
         kinds,
@@ -403,7 +404,10 @@ async fn client_jsonl_audit_writes_steps_without_secrets() {
         ]
     );
 
-    let record = store.get(&out.request_id).await.expect("record replayed");
+    let record = store
+        .get(&out.request_id)
+        .await
+        .or_fail_with("record replayed");
     let contents: Vec<_> = record
         .messages
         .iter()
@@ -417,7 +421,7 @@ async fn client_jsonl_audit_writes_steps_without_secrets() {
         record.outcome.and_then(|o| o.content).as_deref(),
         Some("on disk")
     );
-    let options_json = record.options_json.expect("options on run_started");
+    let options_json = record.options_json.or_fail_with("options on run_started");
     assert!(options_json.contains("mock"));
     assert!(!options_json.contains(api_key));
 }

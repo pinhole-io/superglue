@@ -5,6 +5,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde_json::json;
 use superglue::chat::{ChatOptions, complete_with_tools};
+use superglue::fixture::Fixture as _;
 use superglue::guardrails::GuardrailRegistry;
 use superglue::hooks::HookRegistry;
 use superglue::http::{ClientConfig, HttpClient};
@@ -88,7 +89,7 @@ async fn anthropic_text_completion() {
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let out = complete_with_tools(
         &http,
         &ToolRegistry::new(),
@@ -98,7 +99,7 @@ async fn anthropic_text_completion() {
         &anthropic_opts(&server.uri()),
     )
     .await
-    .unwrap();
+    .or_fail();
 
     assert_eq!(out.content.as_deref(), Some("hello anthropic"));
     assert_eq!(out.rounds, 1);
@@ -114,7 +115,7 @@ async fn anthropic_request_includes_prompt_cache_markers() {
             let system = body
                 .get("system")
                 .and_then(|s| s.as_array())
-                .expect("system blocks");
+                .or_fail_with("system blocks");
             assert_eq!(
                 system[0]["cache_control"]["type"].as_str(),
                 Some("ephemeral")
@@ -135,7 +136,7 @@ async fn anthropic_request_includes_prompt_cache_markers() {
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let out = complete_with_tools(
         &http,
         &ToolRegistry::new(),
@@ -145,7 +146,7 @@ async fn anthropic_request_includes_prompt_cache_markers() {
         &anthropic_opts(&server.uri()),
     )
     .await
-    .unwrap();
+    .or_fail();
 
     assert_eq!(out.content.as_deref(), Some("cached ok"));
     assert_eq!(out.usage.as_ref().and_then(|u| u.cached_tokens), Some(80));
@@ -169,9 +170,9 @@ async fn anthropic_tool_round_then_text() {
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let reg = ToolRegistry::new();
-    reg.register(Arc::new(EchoTool)).await.unwrap();
+    reg.register(Arc::new(EchoTool)).await.or_fail();
     let out = complete_with_tools(
         &http,
         &reg,
@@ -181,7 +182,7 @@ async fn anthropic_tool_round_then_text() {
         &anthropic_opts(&server.uri()),
     )
     .await
-    .unwrap();
+    .or_fail();
 
     assert_eq!(out.content.as_deref(), Some("hello anthropic"));
     assert_eq!(out.rounds, 2);
@@ -205,7 +206,7 @@ async fn anthropic_thinking_in_request_when_reasoning_effort_set() {
     opts.reasoning_effort = Some("low".into());
     opts.max_completion_tokens = Some(4096);
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     complete_with_tools(
         &http,
         &ToolRegistry::new(),
@@ -215,7 +216,7 @@ async fn anthropic_thinking_in_request_when_reasoning_effort_set() {
         &opts,
     )
     .await
-    .unwrap();
+    .or_fail();
 }
 
 #[tokio::test]
@@ -244,7 +245,7 @@ async fn anthropic_tool_round_preserves_thinking_blocks_in_history() {
                 let messages = body
                     .get("messages")
                     .and_then(|m| m.as_array())
-                    .expect("messages");
+                    .or_fail_with("messages");
                 let has_thinking = messages.iter().any(|msg| {
                     msg.get("role").and_then(|r| r.as_str()) == Some("assistant")
                         && msg
@@ -275,9 +276,9 @@ async fn anthropic_tool_round_preserves_thinking_blocks_in_history() {
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let reg = ToolRegistry::new();
-    reg.register(Arc::new(EchoTool)).await.unwrap();
+    reg.register(Arc::new(EchoTool)).await.or_fail();
     let out = complete_with_tools(
         &http,
         &reg,
@@ -287,7 +288,7 @@ async fn anthropic_tool_round_preserves_thinking_blocks_in_history() {
         &anthropic_opts(&server.uri()),
     )
     .await
-    .unwrap();
+    .or_fail();
 
     assert_eq!(out.content.as_deref(), Some("hello anthropic"));
     assert_eq!(out.rounds, 2);

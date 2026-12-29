@@ -123,6 +123,8 @@ fn hash_json_value<H: Hasher>(value: &Value, hasher: &mut H) {
 mod tests {
     use super::*;
 
+    use crate::fixture::Fixture as _;
+
     #[test]
     fn read_after_edit_is_not_suppressed() {
         let mut guard = ToolLoopGuard::default();
@@ -174,8 +176,8 @@ mod tests {
         assert!(guard.check_suppressed("edit", &args).is_none());
         let suppressed = guard
             .check_suppressed("edit", &args)
-            .expect("identical edit should be suppressed");
-        let parsed: Value = serde_json::from_str(&suppressed).expect("valid json");
+            .or_fail_with("identical edit should be suppressed");
+        let parsed: Value = serde_json::from_str(&suppressed).or_fail_with("valid json");
         assert_eq!(parsed.get("ok").and_then(Value::as_bool), Some(false));
         assert_eq!(
             parsed.get("suppressed").and_then(Value::as_bool),
@@ -204,12 +206,12 @@ mod tests {
         assert!(guard.check_suppressed("edit", &args).is_none());
         let suppressed = guard
             .check_suppressed("edit", &args)
-            .expect("identical failing edit should be suppressed");
+            .or_fail_with("identical failing edit should be suppressed");
         assert!(
             !suppressed.contains("old_string not found"),
             "suppression must not copy a prior failure"
         );
-        let parsed: Value = serde_json::from_str(&suppressed).expect("valid json");
+        let parsed: Value = serde_json::from_str(&suppressed).or_fail_with("valid json");
         assert_eq!(
             parsed.get("reason").and_then(Value::as_str),
             Some("identical_file_mutation")

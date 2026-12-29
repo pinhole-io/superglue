@@ -7,7 +7,10 @@ mod spool;
 mod tap;
 mod uploader;
 
-pub use admin::{CaptureStatusResponse, capture_status, get_capture_record, list_capture_records};
+pub use admin::{
+    CaptureStatusResponse, CaptureSyncResponse, capture_status, get_capture_record,
+    list_capture_records, sync_capture,
+};
 pub use envelope::{CaptureKeyPair, CapturePrivateKey, CapturePublicKey};
 pub use record::{CaptureApi, CaptureRecord};
 pub use tap::{CaptureTap, CaptureTapContext};
@@ -26,9 +29,12 @@ use uuid::Uuid;
 use crate::gateway::error::{GatewayError, GatewayResult};
 
 use self::spool::{SpoolWriter, recover_orphan_spool_files, seal_spool_file};
-use self::uploader::{MAX_CONCURRENT_UPLOADS, build_s3_client, upload_spool_file_background};
+use self::uploader::{
+    MAX_CONCURRENT_UPLOADS, build_s3_client, upload_spool_file, upload_spool_file_background,
+};
 
 pub(crate) const DEFAULT_CHANNEL_CAPACITY: usize = 256;
+const SYNC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 const DEFAULT_S3_PREFIX: &str = "gateway-capture";
 const DEFAULT_ROTATE_BYTES: u64 = 64 * 1024 * 1024;
@@ -192,9 +198,25 @@ fn parse_exclude_users(raw: Option<&str>) -> HashSet<String> {
     .unwrap_or_default()
 }
 
+/// Messages for the capture writer thread.
+pub(crate) enum WriterMsg {
+    Record(Box<CaptureRecord>),
+    Sync {
+        reply: tokio::sync::oneshot::Sender<Result<CaptureSyncOutcome, String>>,
+    },
+}
+
+/// Result of one forced spool seal and upload pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CaptureSyncOutcome {
+    pub rotated: bool,
+    pub uploaded: u64,
+    pub failed: u64,
+}
+
 /// Non-blocking capture sink; drops records when the writer falls behind.
 pub struct CaptureSink {
-    tx: mpsc::Sender<CaptureRecord>,
+    tx: mpsc::Sender<WriterMsg>,
     dropped: AtomicU64,
     exclude_users: HashSet<String>,
     max_response_bytes: usize,
@@ -215,7 +237,11 @@ impl CaptureSink {
         if self.should_exclude(&record.user_id) {
             return;
         }
-        if self.tx.try_send(record).is_err() {
+        if self
+            .tx
+            .try_send(WriterMsg::Record(Box::new(record)))
+            .is_err()
+        {
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -229,6 +255,7 @@ impl CaptureSink {
 /// Live capture pipeline: sink for writes plus config/S3 client for admin reads.
 pub struct CaptureRuntime {
     sink: Arc<CaptureSink>,
+    tx: mpsc::Sender<WriterMsg>,
     pub(crate) config: CaptureConfig,
     pub(crate) s3: S3Client,
 }
@@ -237,6 +264,21 @@ impl CaptureRuntime {
     #[must_use]
     pub fn sink(&self) -> Arc<CaptureSink> {
         self.sink.clone()
+    }
+
+    /// Seal the open spool when it has data, then upload every sealed spool file.
+    pub(crate) async fn sync(&self) -> GatewayResult<CaptureSyncOutcome> {
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        self.tx
+            .send(WriterMsg::Sync { reply: reply_tx })
+            .await
+            .map_err(|_| GatewayError::Internal("capture writer stopped".into()))?;
+        match tokio::time::timeout(SYNC_TIMEOUT, reply_rx).await {
+            Ok(Ok(Ok(outcome))) => Ok(outcome),
+            Ok(Ok(Err(err))) => Err(GatewayError::Internal(err)),
+            Ok(Err(_)) => Err(GatewayError::Internal("capture sync cancelled".into())),
+            Err(_) => Err(GatewayError::Internal("capture sync timed out".into())),
+        }
     }
 }
 
@@ -261,6 +303,7 @@ pub async fn spawn_capture_pipeline(
 
     let runtime = Arc::new(CaptureRuntime {
         sink: sink.clone(),
+        tx: sink.tx.clone(),
         config: config.clone(),
         s3: s3_client.clone(),
     });
@@ -306,7 +349,7 @@ fn prepare_for_upload(path: PathBuf, config: &CaptureConfig) -> Option<PathBuf> 
 }
 
 fn capture_writer_loop(
-    mut rx: mpsc::Receiver<CaptureRecord>,
+    mut rx: mpsc::Receiver<WriterMsg>,
     config: CaptureConfig,
     writer_id: String,
     s3_client: aws_sdk_s3::Client,
@@ -344,27 +387,35 @@ fn capture_writer_loop(
         ));
     }
 
-    while let Some(record) = rx.blocking_recv() {
-        if let Err(err) = spool.append(&record) {
-            warn!(%err, "failed to append capture record");
-            continue;
-        }
-        if spool.should_rotate() {
-            match spool.rotate() {
-                Ok(rotated) => {
-                    if let Some(upload_path) = prepare_for_upload(rotated, &config) {
-                        let cfg = config.clone();
-                        let client = s3_client.clone();
-                        let permits = Arc::clone(&upload_permits);
-                        handle.spawn(upload_spool_file_background(
-                            client,
-                            cfg,
-                            upload_path,
-                            permits,
-                        ));
+    while let Some(msg) = rx.blocking_recv() {
+        match msg {
+            WriterMsg::Record(record) => {
+                if let Err(err) = spool.append(record.as_ref()) {
+                    warn!(%err, "failed to append capture record");
+                    continue;
+                }
+                if spool.should_rotate() {
+                    match spool.rotate() {
+                        Ok(rotated) => {
+                            if let Some(upload_path) = prepare_for_upload(rotated, &config) {
+                                let cfg = config.clone();
+                                let client = s3_client.clone();
+                                let permits = Arc::clone(&upload_permits);
+                                handle.spawn(upload_spool_file_background(
+                                    client,
+                                    cfg,
+                                    upload_path,
+                                    permits,
+                                ));
+                            }
+                        }
+                        Err(err) => warn!(%err, "failed to rotate capture spool"),
                     }
                 }
-                Err(err) => warn!(%err, "failed to rotate capture spool"),
+            }
+            WriterMsg::Sync { reply } => {
+                let result = sync_open_spool(&mut spool, &config, &s3_client, &handle);
+                let _ = reply.send(result);
             }
         }
     }
@@ -387,6 +438,49 @@ fn capture_writer_loop(
         drop(spool);
         let _ = std::fs::remove_file(empty_current);
     }
+}
+
+/// Seal the open spool when it has data, then upload every finished spool file.
+fn sync_open_spool(
+    spool: &mut SpoolWriter,
+    config: &CaptureConfig,
+    s3_client: &aws_sdk_s3::Client,
+    handle: &tokio::runtime::Handle,
+) -> Result<CaptureSyncOutcome, String> {
+    let mut rotated = false;
+    if spool.has_data() {
+        spool
+            .rotate()
+            .map_err(|err| format!("failed to rotate capture spool: {err}"))?;
+        rotated = true;
+    }
+
+    let mut uploaded = 0;
+    let mut failed = 0;
+    let files = SpoolWriter::list_orphan_files(&config.spool_dir)
+        .map_err(|err| format!("failed to list capture spool files: {err}"))?;
+    for path in files {
+        if path == spool.current_path() {
+            continue;
+        }
+        let Some(upload_path) = prepare_for_upload(path, config) else {
+            failed += 1;
+            continue;
+        };
+        match handle.block_on(upload_spool_file(s3_client, config, &upload_path)) {
+            Ok(()) => uploaded += 1,
+            Err(err) => {
+                warn!(%err, path = %upload_path.display(), "capture spool upload failed; leaving file on disk");
+                failed += 1;
+            }
+        }
+    }
+    info!(rotated, uploaded, failed, "capture sync finished");
+    Ok(CaptureSyncOutcome {
+        rotated,
+        uploaded,
+        failed,
+    })
 }
 
 #[cfg(test)]
@@ -435,5 +529,40 @@ mod tests {
             error: None,
         });
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn sink_sends_records_on_the_writer_channel() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let sink = CaptureSink {
+            tx,
+            dropped: AtomicU64::new(0),
+            exclude_users: HashSet::new(),
+            max_response_bytes: 1024,
+        };
+        sink.try_send(CaptureRecord {
+            schema: CAPTURE_SCHEMA,
+            request_id: "keep-me".into(),
+            ts_start: "t".into(),
+            duration_ms: 0,
+            user_id: "user-1".into(),
+            key_id: None,
+            api: CaptureApi::Responses,
+            model_requested: "m".into(),
+            model_resolved: None,
+            stream: false,
+            request: serde_json::json!({}),
+            response: None,
+            sse: Vec::new(),
+            sse_truncated: false,
+            usage: None,
+            cost_usd: None,
+            error: None,
+        });
+        match rx.try_recv() {
+            Ok(WriterMsg::Record(record)) => assert_eq!(record.request_id, "keep-me"),
+            Ok(WriterMsg::Sync { .. }) => panic!("expected a capture record, got sync"),
+            Err(err) => panic!("expected a capture record, got {err}"),
+        }
     }
 }

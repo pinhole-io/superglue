@@ -1,5 +1,5 @@
-fn main() {
-    let protoc = protoc_bin_vendored::protoc_bin_path().expect("vendored protoc not found");
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let protoc = protoc_bin_vendored::protoc_bin_path()?;
     let mut config = prost_build::Config::new();
     config.protoc_executable(protoc);
 
@@ -9,11 +9,9 @@ fn main() {
         tonic_prost_build::configure()
             .build_server(true)
             .build_client(true)
-            .compile_with_config(config, &["proto/superglue.proto"], &["proto/"])
-            .expect("tonic+prost codegen failed");
+            .compile_with_config(config, &["proto/superglue.proto"], &["proto/"])?;
     } else {
-        config
-            .compile_protos(&["proto/superglue.proto"], &["proto/"])
-            .expect("prost codegen failed");
+        config.compile_protos(&["proto/superglue.proto"], &["proto/"])?;
     }
+    Ok(())
 }

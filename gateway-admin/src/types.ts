@@ -151,6 +151,13 @@ export interface CaptureStatus {
   stats?: CaptureStats
 }
 
+export interface CaptureSyncResult {
+  rotated: boolean
+  uploaded: number
+  failed: number
+  status: CaptureStatus
+}
+
 export interface CaptureRecordSummary {
   request_id: string
   ts_start: string

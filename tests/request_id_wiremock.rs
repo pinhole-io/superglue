@@ -14,6 +14,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use superglue::batch::{BatchConfig, BatchRequest, batch_complete};
 use superglue::chat::{ChatOptions, complete_with_tools, stream_complete};
+use superglue::fixture::Fixture as _;
 use superglue::guardrails::GuardrailRegistry;
 use superglue::hooks::HookRegistry;
 use superglue::http::{ClientConfig, HttpClient};
@@ -32,7 +33,7 @@ fn http() -> HttpClient {
         },
         ..ClientConfig::default()
     };
-    HttpClient::new(cfg).unwrap()
+    HttpClient::new(cfg).or_fail()
 }
 
 fn opts(base_url: String) -> ChatOptions {
@@ -94,7 +95,7 @@ async fn auto_generated_request_id() {
 
     let outcome = complete_with_tools(&http, &registry, &hooks, &guardrails, messages, &opts)
         .await
-        .expect("complete_with_tools failed");
+        .or_fail_with("complete_with_tools failed");
 
     // Must be a non-empty string that looks like a UUID (contains hyphens).
     assert!(
@@ -129,7 +130,7 @@ async fn caller_supplied_request_id_is_preserved() {
 
     let outcome = complete_with_tools(&http, &registry, &hooks, &guardrails, messages, &opts)
         .await
-        .expect("complete_with_tools failed");
+        .or_fail_with("complete_with_tools failed");
 
     assert_eq!(
         outcome.request_id, "my-custom-trace-id",
@@ -157,7 +158,7 @@ async fn stream_auto_generated_request_id() {
 
     let outcome = stream_complete(&http, &hooks, &guardrails, messages, &opts, |_| {})
         .await
-        .expect("stream_complete failed");
+        .or_fail_with("stream_complete failed");
 
     assert!(
         !outcome.request_id.is_empty(),
@@ -202,7 +203,7 @@ async fn batch_uses_item_id_as_request_id() {
         BatchConfig::default(),
     )
     .await
-    .expect("batch_complete failed");
+    .or_fail_with("batch_complete failed");
 
     assert_eq!(resp.results.len(), 2);
 

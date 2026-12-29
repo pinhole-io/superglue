@@ -874,12 +874,8 @@ pub async fn proxy_response_stream(
                         }
                         Ok(std::ops::ControlFlow::Continue(()))
                     });
-                    if tx
-                        .as_ref()
-                        .expect("sender active")
-                        .send(Ok(bytes))
-                        .await
-                        .is_err()
+                    if let Some(sender) = tx.as_ref()
+                        && sender.send(Ok(bytes)).await.is_err()
                     {
                         hold.release().await;
                         #[cfg(feature = "capture")]
@@ -1439,12 +1435,8 @@ pub async fn proxy_completion_stream(
                         }
                         Ok(std::ops::ControlFlow::Continue(()))
                     });
-                    if tx
-                        .as_ref()
-                        .expect("sender active")
-                        .send(Ok(bytes))
-                        .await
-                        .is_err()
+                    if let Some(sender) = tx.as_ref()
+                        && sender.send(Ok(bytes)).await.is_err()
                     {
                         hold.release().await;
                         #[cfg(feature = "capture")]
@@ -2034,6 +2026,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixture::{Fixture as _, FixtureError as _};
     use crate::openai::ChatMessage;
 
     #[test]
@@ -2076,29 +2069,29 @@ mod tests {
 
     #[test]
     fn preflight_allows_a_routed_model_outside_the_key_allowlist() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = Database::open(dir.path().join("route.db")).unwrap();
-        db.create_user("user-1", None, None).unwrap();
+        let dir = tempfile::tempdir().or_fail();
+        let db = Database::open(dir.path().join("route.db")).or_fail();
+        db.create_user("user-1", None, None).or_fail();
         let auth = auth_with_models(&["anthropic:*"]);
         let denied = preflight(&db, &auth, "user-1", "openai:gpt-4o", "req-a", 0.0, false);
-        assert!(denied.unwrap_err().to_string().contains("not allowed"));
-        preflight(&db, &auth, "user-1", "openai:gpt-4o", "req-b", 0.0, true).unwrap();
+        assert!(denied.err_or_fail().to_string().contains("not allowed"));
+        preflight(&db, &auth, "user-1", "openai:gpt-4o", "req-b", 0.0, true).or_fail();
     }
 
     #[tokio::test]
     async fn preflight_async_rejects_disallowed_model_and_missing_prefix() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = Database::open(dir.path().join("async_route.db")).unwrap();
+        let dir = tempfile::tempdir().or_fail();
+        let db = Database::open(dir.path().join("async_route.db")).or_fail();
         let auth = auth_with_models(&["anthropic:*"]);
         let bad_prefix = preflight_async(&db, &auth, "missing", "gpt-4o", "req-1", 0.0, false)
             .await
             .err()
-            .expect("missing provider prefix should fail");
+            .or_fail_with("missing provider prefix should fail");
         assert!(bad_prefix.to_string().contains("provider:model"));
         let denied = preflight_async(&db, &auth, "missing", "openai:gpt-4o", "req-2", 0.0, false)
             .await
             .err()
-            .expect("disallowed model should fail");
+            .or_fail_with("disallowed model should fail");
         assert!(denied.to_string().contains("not allowed"));
     }
 
@@ -2122,7 +2115,7 @@ mod tests {
                 Ok::<_, std::convert::Infallible>(std::ops::ControlFlow::Continue(()))
             });
         }
-        let u = usage.expect("usage extracted across split");
+        let u = usage.or_fail_with("usage extracted across split");
         assert_eq!(u.prompt_tokens, 11);
         assert_eq!(u.completion_tokens, 5);
     }
@@ -2144,10 +2137,10 @@ mod tests {
             api_key: None,
         };
         let auth = auth_with_models(&["homelab:*"]);
-        let direct = encode_patched_proxy_completion(&req, &target, &auth).unwrap();
-        let direct_val: Value = serde_json::from_slice(&direct).unwrap();
+        let direct = encode_patched_proxy_completion(&req, &target, &auth).or_fail();
+        let direct_val: Value = serde_json::from_slice(&direct).or_fail();
 
-        let mut dom = serde_json::to_value(&req).unwrap();
+        let mut dom = serde_json::to_value(&req).or_fail();
         proxy_provider::prepare_chat_body(&mut dom, &target, &auth);
         assert_eq!(direct_val, dom);
     }

@@ -10,8 +10,8 @@
 //! use superglue::http::{ClientConfig, HttpClient, download::{DownloadConfig, download_throttled}};
 //! use std::path::Path;
 //!
-//! async fn example() {
-//!     let http = HttpClient::new(ClientConfig::default()).unwrap();
+//! async fn example() -> Result<(), Box<dyn std::error::Error>> {
+//!     let http = HttpClient::new(ClientConfig::default())?;
 //!     let bytes = download_throttled(
 //!         &http,
 //!         "https://example.com/model.bin",
@@ -25,9 +25,9 @@
 //!             })),
 //!         },
 //!     )
-//!     .await
-//!     .unwrap();
+//!     .await?;
 //!     println!("downloaded {bytes} bytes");
+//!     Ok(())
 //! }
 //! ```
 
@@ -79,7 +79,7 @@ fn make_byte_limiter(bytes_per_sec: u64) -> Arc<ByteLimiter> {
     // the quota within u32 limits (max ~4 TiB/s in theory).
     // The quota is rounded up to at least 1.
     let kib_per_sec = bytes_per_sec.div_ceil(1024).max(1).min(u32::MAX as u64) as u32;
-    let quota = Quota::per_second(NonZeroU32::new(kib_per_sec).expect("kib_per_sec > 0"));
+    let quota = Quota::per_second(NonZeroU32::new(kib_per_sec).unwrap_or(NonZeroU32::MIN));
     Arc::new(RateLimiter::direct(quota))
 }
 
@@ -138,7 +138,11 @@ pub async fn download_throttled(
             while remaining > 0 {
                 // Request up to the burst capacity in one call to avoid per-KiB timer wakes.
                 let ask = remaining.min(burst_cap as usize) as u32;
-                let tokens = NonZeroU32::new(ask).unwrap();
+                let Some(tokens) = NonZeroU32::new(ask) else {
+                    lim.until_ready().await;
+                    remaining -= 1;
+                    continue;
+                };
                 match lim.until_n_ready(tokens).await {
                     Ok(()) => {
                         remaining -= ask as usize;

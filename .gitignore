@@ -5,3 +5,6 @@
 *.db-shm
 *.db-wal
 
+proptest-regressions/
+mutants.out/
+mutants.out.old/

@@ -31,23 +31,25 @@ impl GuardrailHandler for CompetitorGuardrail {
     }
 }
 
-struct ApiKeyRedactGuardrail;
+struct ApiKeyRedactGuardrail(regex::Regex);
 
 #[async_trait]
 impl GuardrailHandler for ApiKeyRedactGuardrail {
     async fn check(&self, _stage: GuardrailStage, content: &str) -> GuardrailOutcome {
-        let re = regex::Regex::new(r"\bsk-[a-zA-Z0-9]{20,}\b").unwrap();
-        GuardrailOutcome::Allow(re.replace_all(content, "[API_KEY_REDACTED]").into_owned())
+        GuardrailOutcome::Allow(
+            self.0
+                .replace_all(content, "[API_KEY_REDACTED]")
+                .into_owned(),
+        )
     }
 }
 
-struct TokenRedactGuardrail;
+struct TokenRedactGuardrail(regex::Regex);
 
 #[async_trait]
 impl GuardrailHandler for TokenRedactGuardrail {
     async fn check(&self, _stage: GuardrailStage, content: &str) -> GuardrailOutcome {
-        let re = regex::Regex::new(r"token=[A-Za-z0-9]+").unwrap();
-        GuardrailOutcome::Allow(re.replace_all(content, "token=[REDACTED]").into_owned())
+        GuardrailOutcome::Allow(self.0.replace_all(content, "token=[REDACTED]").into_owned())
     }
 }
 
@@ -247,7 +249,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .register_guardrail(
                 &output_only,
                 "api-key-redact",
-                Arc::new(ApiKeyRedactGuardrail),
+                Arc::new(ApiKeyRedactGuardrail(regex::Regex::new(
+                    r"\bsk-[a-zA-Z0-9]{20,}\b",
+                )?)),
             )
             .await;
         match client
@@ -321,7 +325,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             )
             .await;
         client
-            .register_guardrail(&input_only, "token-redact", Arc::new(TokenRedactGuardrail))
+            .register_guardrail(
+                &input_only,
+                "token-redact",
+                Arc::new(TokenRedactGuardrail(regex::Regex::new(
+                    "token=[A-Za-z0-9]+",
+                )?)),
+            )
             .await;
         match client
             .complete(

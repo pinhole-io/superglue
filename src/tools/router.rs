@@ -75,7 +75,8 @@ fn build_llm_chat_tools_pair(
 ) -> (Vec<ChatTool>, Option<Box<serde_json::value::RawValue>>) {
     let tools: Vec<ChatTool> = specs.iter().map(|s| ChatTool::from(s.clone())).collect();
     let raw = (!tools.is_empty())
-        .then(|| serde_json::value::to_raw_value(&tools).expect("ChatTool slice serializes"));
+        .then(|| serde_json::value::to_raw_value(&tools).ok())
+        .flatten();
     (tools, raw)
 }
 
@@ -502,6 +503,8 @@ pub const DEFAULT_TOOL_ROUTE_MODEL: &str = "gpt-5.4-nano-2026-03-17-mini";
 mod tests {
     use super::*;
 
+    use crate::fixture::Fixture as _;
+
     #[test]
     fn build_router_spec_lists_dynamic_tools() {
         let specs = [
@@ -520,7 +523,7 @@ mod tests {
         ];
         let router = build_router_tool_spec(&[specs[0].clone()]);
         assert_eq!(router.name, ROUTER_TOOL_NAME);
-        assert!(router.description.unwrap().contains("get_weather"));
+        assert!(router.description.or_fail().contains("get_weather"));
     }
 
     #[test]
@@ -541,9 +544,9 @@ mod tests {
         ];
         let set = ActiveToolSet::new(specs, ToolMode::Dynamic);
         assert!(set.has_router());
-        assert_eq!(set.specs_for_llm().unwrap().len(), 2);
-        assert_eq!(set.specs_for_llm().unwrap()[0].name, ROUTER_TOOL_NAME);
-        assert_eq!(set.specs_for_llm().unwrap()[1].name, "pinned");
+        assert_eq!(set.specs_for_llm().or_fail().len(), 2);
+        assert_eq!(set.specs_for_llm().or_fail()[0].name, ROUTER_TOOL_NAME);
+        assert_eq!(set.specs_for_llm().or_fail()[1].name, "pinned");
     }
 
     #[test]
@@ -587,14 +590,14 @@ mod tests {
         assert!(set.has_router());
         let names: Vec<_> = set
             .specs_for_llm()
-            .unwrap()
+            .or_fail()
             .iter()
             .map(|s| s.name.as_str())
             .collect();
         assert_eq!(names, vec![ROUTER_TOOL_NAME, "pinned"]);
         assert!(
             set.specs_for_llm()
-                .unwrap()
+                .or_fail()
                 .iter()
                 .any(|s| s.description.as_deref().is_some_and(|d| d.contains("code")))
         );
@@ -620,7 +623,7 @@ mod tests {
         set.apply_route(vec![specs[1].clone()]);
         let names: Vec<_> = set
             .specs_for_llm()
-            .unwrap()
+            .or_fail()
             .iter()
             .map(|s| s.name.as_str())
             .collect();
@@ -630,7 +633,7 @@ mod tests {
         let catalog = set.route_catalog(&[specs[1].clone()]);
         assert_eq!(catalog["tools"][0]["name"], "get_weather");
         assert_eq!(catalog["static_tools"][0]["name"], "pinned");
-        let invoke = catalog["invoke"].as_str().unwrap();
+        let invoke = catalog["invoke"].as_str().or_fail();
         assert!(invoke.contains("async JavaScript"));
         assert!(invoke.contains("await tools."));
         assert!(invoke.contains("Promise.all"));
@@ -640,7 +643,7 @@ mod tests {
     #[test]
     fn code_tool_spec_teaches_async_await() {
         let spec = build_code_tool_spec();
-        let desc = spec.description.unwrap();
+        let desc = spec.description.or_fail();
         assert!(desc.contains("async JavaScript"));
         assert!(desc.contains("await tools."));
         assert!(desc.contains("Promise.all"));
@@ -660,7 +663,7 @@ mod tests {
         assert!(set.routed);
         let names: Vec<_> = set
             .specs_for_llm()
-            .unwrap()
+            .or_fail()
             .iter()
             .map(|s| s.name.as_str())
             .collect();
@@ -710,7 +713,7 @@ mod tests {
         assert!(!set.code_allowlist().contains("calculate"));
         let names: Vec<_> = set
             .specs_for_llm()
-            .unwrap()
+            .or_fail()
             .iter()
             .map(|s| s.name.as_str())
             .collect();

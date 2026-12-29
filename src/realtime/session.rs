@@ -498,18 +498,20 @@ mod tests {
     use tokio_tungstenite::accept_async;
     use tokio_tungstenite::tungstenite::Message;
 
+    use crate::fixture::Fixture as _;
+
     #[tokio::test]
     async fn connects_and_forwards_binary_audio() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.or_fail();
+        let address = listener.local_addr().or_fail();
         let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut socket = accept_async(stream).await.unwrap();
+            let (stream, _) = listener.accept().await.or_fail();
+            let mut socket = accept_async(stream).await.or_fail();
             let _ = socket.next().await;
             socket
                 .send(Message::Binary(Bytes::from_static(b"pcm")))
                 .await
-                .unwrap();
+                .or_fail();
             socket
                 .send(Message::Text(
                     json!({
@@ -520,21 +522,21 @@ mod tests {
                     .into(),
                 ))
                 .await
-                .unwrap();
+                .or_fail();
         });
 
         let mut credentials = crate::providers::ProviderCredentials::new();
         credentials.insert_key(crate::providers::ProviderId::Xai, "test-key");
         let mut config = VoiceConfig::xai(credentials);
         config.base_url = Some(format!("ws://{address}"));
-        let (session, mut events) = VoiceSession::connect(config).await.unwrap();
+        let (session, mut events) = VoiceSession::connect(config).await.or_fail();
 
         let mut audio = None;
         for _ in 0..3 {
             if let Some(VoiceEvent::OutputAudio(value)) =
                 timeout(Duration::from_secs(1), events.recv())
                     .await
-                    .unwrap()
+                    .or_fail()
             {
                 audio = Some(value);
                 break;
@@ -542,21 +544,21 @@ mod tests {
         }
         assert_eq!(audio, Some(Bytes::from_static(b"pcm")));
         let _ = session.close().await;
-        server.await.unwrap();
+        server.await.or_fail();
     }
 
     #[tokio::test]
     async fn openai_session_sends_ga_update_and_base64_audio() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.or_fail();
+        let address = listener.local_addr().or_fail();
         let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut socket = accept_async(stream).await.unwrap();
+            let (stream, _) = listener.accept().await.or_fail();
+            let mut socket = accept_async(stream).await.or_fail();
             let mut frames = Vec::new();
             for _ in 0..2 {
                 match socket.next().await {
                     Some(Ok(Message::Text(text))) => {
-                        frames.push(serde_json::from_str::<Value>(&text).unwrap());
+                        frames.push(serde_json::from_str::<Value>(&text).or_fail());
                     }
                     other => panic!("expected a text frame, got {other:?}"),
                 }
@@ -568,16 +570,16 @@ mod tests {
         credentials.insert_key(crate::providers::ProviderId::OpenAi, "test-key");
         let mut config = VoiceConfig::openai(credentials, "gpt-realtime");
         config.base_url = Some(format!("ws://{address}"));
-        let (session, _events) = VoiceSession::connect(config).await.unwrap();
+        let (session, _events) = VoiceSession::connect(config).await.or_fail();
         session
             .send_audio(Bytes::from_static(b"pcm"))
             .await
-            .unwrap();
+            .or_fail();
 
         let frames = timeout(Duration::from_secs(2), server)
             .await
-            .unwrap()
-            .unwrap();
+            .or_fail()
+            .or_fail();
         assert_eq!(frames[0]["type"], "session.update");
         assert_eq!(frames[0]["session"]["type"], "realtime");
         assert_eq!(frames[1]["type"], "input_audio_buffer.append");
@@ -586,7 +588,7 @@ mod tests {
     }
 
     fn normalize(payload: Value) -> Option<VoiceEvent> {
-        normalize_server_event(&payload, &mut DecodeState::new(24_000)).unwrap()
+        normalize_server_event(&payload, &mut DecodeState::new(24_000)).or_fail()
     }
 
     #[test]
@@ -645,7 +647,7 @@ mod tests {
             }),
             &mut decode,
         )
-        .unwrap();
+        .or_fail();
         assert!(skipped.is_none());
     }
 
@@ -663,7 +665,7 @@ mod tests {
                 }),
                 &mut decode,
             )
-            .unwrap();
+            .or_fail();
         }
         assert_eq!(
             decode.playback,
@@ -673,7 +675,7 @@ mod tests {
             }
         );
 
-        normalize_server_event(&json!({"type": "response.done"}), &mut decode).unwrap();
+        normalize_server_event(&json!({"type": "response.done"}), &mut decode).or_fail();
         assert_eq!(decode.playback, PlaybackState::default());
     }
 }

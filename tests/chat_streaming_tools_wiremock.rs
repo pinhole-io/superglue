@@ -10,6 +10,7 @@ use tokio::net::TcpListener;
 use async_trait::async_trait;
 use serde_json::json;
 use superglue::chat::{ChatOptions, StreamCallbacks, stream_complete_with_tools};
+use superglue::fixture::{Fixture as _, FixtureError as _};
 use superglue::guardrails::GuardrailRegistry;
 use superglue::hooks::HookRegistry;
 use superglue::http::{ClientConfig, HttpClient};
@@ -173,9 +174,9 @@ async fn stream_tool_round_then_text() {
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let reg = ToolRegistry::new();
-    reg.register(Arc::new(EchoTool)).await.unwrap();
+    reg.register(Arc::new(EchoTool)).await.or_fail();
     let opts = ChatOptions {
         base_url: server.uri(),
         api_key: secrecy::SecretString::from("sk-test".to_string()),
@@ -195,7 +196,7 @@ async fn stream_tool_round_then_text() {
         StreamCallbacks::new(|d| deltas.push(d), |_| {}),
     )
     .await
-    .unwrap();
+    .or_fail();
 
     assert_eq!(out.content, "done");
     assert_eq!(out.rounds, 2);
@@ -213,14 +214,17 @@ async fn stream_refreshes_available_tools_after_a_tool_call() {
         .and(path("/v1/chat/completions"))
         .respond_with(move |request: &wiremock::Request| {
             let body: serde_json::Value =
-                serde_json::from_slice(&request.body).expect("request JSON");
+                serde_json::from_slice(&request.body).or_fail_with("request JSON");
             let names = body["tools"]
                 .as_array()
                 .into_iter()
                 .flatten()
                 .filter_map(|tool| tool["function"]["name"].as_str().map(str::to_string))
                 .collect();
-            requests_for_mock.lock().expect("requests lock").push(names);
+            requests_for_mock
+                .lock()
+                .or_fail_with("requests lock")
+                .push(names);
             let sse = if calls_for_mock.fetch_add(1, Ordering::SeqCst) == 0 {
                 named_tool_round_sse("unlock")
             } else {
@@ -238,11 +242,11 @@ async fn stream_refreshes_available_tools_after_a_tool_call() {
             available: Arc::clone(&available),
         }))
         .await
-        .unwrap();
+        .or_fail();
     registry
         .register(Arc::new(UnlockedTool { available }))
         .await
-        .unwrap();
+        .or_fail();
     let options = ChatOptions {
         base_url: server.uri(),
         api_key: secrecy::SecretString::from("sk-test".to_string()),
@@ -252,7 +256,7 @@ async fn stream_refreshes_available_tools_after_a_tool_call() {
     };
 
     let outcome = stream_complete_with_tools(
-        &HttpClient::new(ClientConfig::default()).unwrap(),
+        &HttpClient::new(ClientConfig::default()).or_fail(),
         &registry,
         &HookRegistry::new(),
         &GuardrailRegistry::new(),
@@ -261,11 +265,11 @@ async fn stream_refreshes_available_tools_after_a_tool_call() {
         StreamCallbacks::new(|_| {}, |_| {}),
     )
     .await
-    .unwrap();
+    .or_fail();
 
     assert_eq!(outcome.rounds, 2);
     assert_eq!(
-        *requests.lock().expect("requests lock"),
+        *requests.lock().or_fail_with("requests lock"),
         vec![vec!["unlock".to_string()], vec!["unlocked".to_string()]]
     );
 }
@@ -312,7 +316,7 @@ async fn stream_forwards_chat_reasoning_deltas() {
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let opts = ChatOptions {
         base_url: server.uri(),
         api_key: secrecy::SecretString::from("sk-test".to_string()),
@@ -333,7 +337,7 @@ async fn stream_forwards_chat_reasoning_deltas() {
         StreamCallbacks::new(|d| content.push(d), |d| reasoning.push(d)),
     )
     .await
-    .unwrap();
+    .or_fail();
 
     assert_eq!(out.content, "hello");
     assert_eq!(content.join(""), "hello");
@@ -361,8 +365,8 @@ async fn provider_heartbeats_end_a_silent_tool_stream() {
     )
     .await;
     let err = result
-        .expect("stream hung on provider heartbeats")
-        .unwrap_err();
+        .or_fail_with("stream hung on provider heartbeats")
+        .err_or_fail();
     assert!(err.is_transient_stream_stall(), "{err}");
     assert!(started.elapsed() < Duration::from_secs(5));
 }
@@ -381,7 +385,7 @@ async fn provider_heartbeats_after_stop_finish_the_round() {
         },
         ..ClientConfig::default()
     })
-    .unwrap();
+    .or_fail();
     let opts = local_opts(&address);
     let result = tokio::time::timeout(
         Duration::from_secs(5),
@@ -397,8 +401,8 @@ async fn provider_heartbeats_after_stop_finish_the_round() {
     )
     .await;
     let out = result
-        .expect("stream hung after finish_reason")
-        .expect("round should finish without [DONE]");
+        .or_fail_with("stream hung after finish_reason")
+        .or_fail_with("round should finish without [DONE]");
     assert_eq!(out.content, "hello");
 }
 
@@ -422,13 +426,13 @@ fn short_idle_client() -> HttpClient {
         },
         ..ClientConfig::default()
     })
-    .unwrap()
+    .or_fail()
 }
 
 /// Write `preamble`, then `: OPENROUTER PROCESSING` until the client drops.
 async fn spawn_sse_server(preamble: Vec<u8>, heartbeats: bool) -> std::net::SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.or_fail();
+    let address = listener.local_addr().or_fail();
     tokio::spawn(async move {
         loop {
             let Ok((mut socket, _)) = listener.accept().await else {

@@ -326,7 +326,8 @@ pub(crate) async fn refresh_catalog(state: &GatewayState) {
 /// Build test gateway state with a temporary database (integration tests).
 pub fn test_state(master_key: &str, db_path: &std::path::Path) -> Arc<GatewayState> {
     let config = GatewayConfig::new("127.0.0.1:0", db_path.to_path_buf(), master_key);
-    Arc::new(GatewayState::new(config).expect("test gateway state"))
+    let state = GatewayState::new(config).unwrap_or_else(|err| panic!("test gateway state: {err}"));
+    Arc::new(state)
 }
 
 /// Test state with OpenAI credentials pointed at a mock server.
@@ -358,7 +359,9 @@ pub fn test_state_with_provider(
     let mut credentials = ProviderCredentials::new();
     credentials.insert_key(provider, api_key);
     credentials.insert_base_url(provider, base_url);
-    Arc::new(GatewayState::with_credentials(config, credentials).expect("test gateway state"))
+    let state = GatewayState::with_credentials(config, credentials)
+        .unwrap_or_else(|err| panic!("test gateway state: {err}"));
+    Arc::new(state)
 }
 
 #[cfg(feature = "capture")]
@@ -375,9 +378,11 @@ pub async fn test_state_with_openai_and_capture(
     let mut credentials = ProviderCredentials::new();
     credentials.insert_key(ProviderId::OpenAi, api_key);
     credentials.insert_base_url(ProviderId::OpenAi, base_url);
-    let mut state =
-        GatewayState::with_credentials(config, credentials).expect("test gateway state");
-    state.init_capture().await.expect("init capture");
+    let mut state = GatewayState::with_credentials(config, credentials)
+        .unwrap_or_else(|err| panic!("test gateway state: {err}"));
+    if let Err(err) = state.init_capture().await {
+        panic!("init capture: {err}");
+    }
     Arc::new(state)
 }
 
@@ -386,24 +391,26 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    use crate::fixture::Fixture as _;
+
     #[test]
     fn tls_config_requires_both_cert_and_key() {
-        assert_eq!(TlsConfig::from_parts(None, None).unwrap(), None);
+        assert_eq!(TlsConfig::from_parts(None, None).or_fail(), None);
         assert!(TlsConfig::from_parts(Some(PathBuf::from("cert.pem")), None).is_err());
         assert!(TlsConfig::from_parts(None, Some(PathBuf::from("key.pem"))).is_err());
         let paired = TlsConfig::from_parts(
             Some(PathBuf::from("cert.pem")),
             Some(PathBuf::from("key.pem")),
         )
-        .unwrap()
-        .unwrap();
+        .or_fail()
+        .or_fail();
         assert_eq!(paired.cert_path, PathBuf::from("cert.pem"));
         assert_eq!(paired.key_path, PathBuf::from("key.pem"));
     }
 
     #[test]
     fn build_tls_server_config_rejects_missing_or_empty_pem() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().or_fail();
         let missing = TlsConfig {
             cert_path: dir.path().join("missing.pem"),
             key_path: dir.path().join("missing.key"),
@@ -411,7 +418,7 @@ mod tests {
         assert!(build_tls_server_config(&missing).is_err());
 
         let empty_cert = dir.path().join("empty.pem");
-        std::fs::write(&empty_cert, b"").unwrap();
+        std::fs::write(&empty_cert, b"").or_fail();
         let empty = TlsConfig {
             cert_path: empty_cert.clone(),
             key_path: empty_cert,

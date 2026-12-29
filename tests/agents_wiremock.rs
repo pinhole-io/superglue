@@ -17,6 +17,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use superglue::agents::{AgentEngine, AgentSpec};
 use superglue::chat::ChatOptions;
+use superglue::fixture::{Fixture as _, FixtureError as _};
 use superglue::guardrails::{
     GuardrailConfig, GuardrailHandler, GuardrailOutcome, GuardrailRegistry, GuardrailStage,
 };
@@ -38,7 +39,7 @@ fn http() -> HttpClient {
         },
         ..ClientConfig::default()
     };
-    HttpClient::new(cfg).unwrap()
+    HttpClient::new(cfg).or_fail()
 }
 
 fn opts(base_url: String) -> ChatOptions {
@@ -166,24 +167,24 @@ async fn agent_runs_single_turn() {
     let result = engine
         .run(&http, &tools, "What is 6 × 7?", &opts(server.uri()))
         .await
-        .unwrap();
+        .or_fail();
 
     assert_eq!(result.content.as_deref(), Some("42"));
     assert_eq!(result.rounds, 1);
 
     // The server must have received exactly one POST (confirming it was called)
-    let calls = server.received_requests().await.unwrap();
+    let calls = server.received_requests().await.or_fail();
     assert_eq!(calls.len(), 1, "expected 1 LLM call, got {}", calls.len());
 
     // The request body should embed the compiled system prompt
-    let body: serde_json::Value = serde_json::from_slice(&calls[0].body).unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&calls[0].body).or_fail();
     let system_msg = body["messages"]
         .as_array()
-        .unwrap()
+        .or_fail()
         .iter()
         .find(|m| m["role"] == "system");
     assert!(system_msg.is_some(), "no system message found in request");
-    let system_content = system_msg.unwrap()["content"].as_str().unwrap_or("");
+    let system_content = system_msg.or_fail()["content"].as_str().unwrap_or("");
     assert!(
         system_content.contains("brilliant mathematician"),
         "expected persona in system prompt, got: {system_content}"
@@ -250,13 +251,13 @@ async fn agent_tool_loop() {
     let spec = AgentSpec::new("Calculator", "a precise calculator agent");
     let http = http();
     let tools = ToolRegistry::new();
-    tools.register(Arc::new(AddTool)).await.unwrap();
+    tools.register(Arc::new(AddTool)).await.or_fail();
 
     let engine = AgentEngine::new(spec);
     let result = engine
         .run(&http, &tools, "What is 3 + 4?", &opts(server.uri()))
         .await
-        .unwrap();
+        .or_fail();
 
     assert_eq!(result.content.as_deref(), Some("3 + 4 = 7"));
     assert_eq!(result.rounds, 2, "expected 2 rounds (tool call + final)");
@@ -311,7 +312,7 @@ async fn agent_respects_hooks() {
     let result = engine
         .run(&http, &tools, "Hello!", &opts(server.uri()))
         .await
-        .unwrap();
+        .or_fail();
 
     assert!(
         fired.load(Ordering::SeqCst),
@@ -373,7 +374,7 @@ async fn agent_respects_guardrails() {
         .await;
 
     assert!(err.is_err(), "expected error from guardrail block");
-    let err_str = format!("{}", err.unwrap_err());
+    let err_str = format!("{}", err.err_or_fail());
     assert!(
         err_str.contains("blocked") || err_str.contains("guardrail"),
         "unexpected error message: {err_str}"
@@ -383,7 +384,7 @@ async fn agent_respects_guardrails() {
     assert_eq!(guardrail_calls.load(Ordering::SeqCst), 1);
 
     // The LLM should NOT have been called
-    let calls = server.received_requests().await.unwrap();
+    let calls = server.received_requests().await.or_fail();
     assert_eq!(
         calls.len(),
         0,

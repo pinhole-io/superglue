@@ -15,10 +15,10 @@ use tracing::instrument;
 
 use crate::chat::{
     ChatError, ChatOptions, DispatchCtx, StreamCallbacks, StreamToolHandlers, StreamToolOutcome,
-    condense_tool_round, conversation_messages_for_client, credentials_for, dispatch_one,
-    effective_system_prompt, estimate_context_chars, fail_partial, injected_system_prefix_count,
-    into_conversation_messages_for_client, log_prefix_guard, maybe_summarize_messages,
-    messages_with_volatile_suffix, new_tool_loop_guard, notify_llm_payload, observation_hook_ctx,
+    TurnContext, condense_tool_round, conversation_messages_for_client, credentials_for,
+    dispatch_one, effective_system_prompt, estimate_context_chars, fail_partial,
+    injected_system_prefix_count, into_conversation_messages_for_client, log_prefix_guard,
+    maybe_summarize_messages, new_tool_loop_guard, notify_llm_payload, observation_hook_ctx,
     prepend_system_messages, refresh_available_tools, resolve_tool_route,
     should_retry_stalled_stream_round, stream_tools, tool_round_closes, user_context_for_route,
 };
@@ -326,6 +326,44 @@ fn reasoning_from_options(options: &ChatOptions) -> Option<ResponseReasoning> {
 
 fn response_cache_key(options: &ChatOptions) -> Option<String> {
     options.prompt_cache_key.clone()
+}
+
+/// Responses `instructions`, with the turn context when no user row carries it.
+///
+/// [`chat_messages_to_response_input`] drops every `system` row.
+fn response_instructions(options: &ChatOptions, turn_context: &TurnContext) -> Option<String> {
+    let stable = effective_system_prompt(options);
+    match (stable, turn_context.fallback_block()) {
+        (Some(stable), Some(block)) => Some(format!("{stable}\n\n{block}")),
+        (None, Some(block)) => Some(block.to_string()),
+        (stable, None) => stable,
+    }
+}
+
+/// [`next_response_input`] from the request copy that carries the turn context.
+///
+/// A chained round omits the context because the provider retains the earlier items.
+fn response_input_for(
+    supports_chaining: bool,
+    request_messages: &[ChatMessage],
+    previous_response_id: &Option<String>,
+    tool_input: &Option<Vec<ResponseInputItem>>,
+) -> ResponseInput {
+    if supports_chaining {
+        next_response_input(request_messages, previous_response_id, tool_input)
+    } else {
+        chat_messages_to_response_input(request_messages)
+    }
+}
+
+fn can_chain_tool_input(
+    previous_response_id: &Option<String>,
+    tool_input: &Option<Vec<ResponseInputItem>>,
+) -> bool {
+    previous_response_id
+        .as_ref()
+        .is_some_and(|id| !id.is_empty())
+        && tool_input.as_ref().is_some_and(|items| !items.is_empty())
 }
 
 #[doc(hidden)]
@@ -964,6 +1002,7 @@ async fn responses_tool_loop(
     let mut tool_input: Option<Vec<ResponseInputItem>> = None;
     let loop_guard = new_tool_loop_guard();
     let injected_prefix = injected_system_prefix_count(options);
+    let turn_context = TurnContext::new(options, &messages);
     let mut last_prefix_hash = None;
     crate::chat::transition::emit_start(
         options.transition_log.as_ref(),
@@ -1018,7 +1057,7 @@ async fn responses_tool_loop(
             active_set.specs_for_llm()
         };
         let tools_owned = active_specs.map(tools_from_registry);
-        let request_messages = messages_with_volatile_suffix(options, &messages);
+        let request_messages = turn_context.apply(&messages);
         log_prefix_guard(options, active_specs, &mut last_prefix_hash);
         notify_llm_payload(options, api_calls, &request_id, &request_messages);
 
@@ -1026,13 +1065,14 @@ async fn responses_tool_loop(
             &crate::providers::parse_model_ref(&options.model),
             &credentials,
         )?;
-        let input = if provider.supports_previous_response_id() {
-            next_response_input(&request_messages, &previous_response_id, &tool_input)
-        } else {
-            chat_messages_to_response_input(&request_messages)
-        };
+        let input = response_input_for(
+            provider.supports_previous_response_id(),
+            &request_messages,
+            &previous_response_id,
+            &tool_input,
+        );
 
-        let instructions = effective_system_prompt(options);
+        let instructions = response_instructions(options, &turn_context);
         let reasoning = reasoning_from_options(options);
         let cache_key = response_cache_key(options);
         let body = crate::providers::ProviderResponsesBody::Structured(
@@ -1050,7 +1090,7 @@ async fn responses_tool_loop(
         let (resp, round_model) = post_response(ResponsesPostCall {
             http,
             credentials: &credentials,
-            messages: &messages,
+            messages: &request_messages,
             tool_specs: active_specs,
             body,
             options,
@@ -1297,7 +1337,16 @@ where
     let mut messages = vec![ChatMessage::text("user", user_message.clone())];
     let _injected_prefix = prepend_system_messages(options, &mut messages);
 
-    let input = ResponseInput::Text(user_message);
+    let request_messages = TurnContext::new(options, &messages).apply(&messages);
+    let input = match &request_messages {
+        std::borrow::Cow::Borrowed(_) => ResponseInput::Text(user_message),
+        std::borrow::Cow::Owned(copy) => ResponseInput::Text(
+            copy.iter()
+                .find(|message| message.role == "user")
+                .and_then(|message| message.content.as_ref()?.as_text())
+                .map_or(user_message, str::to_string),
+        ),
+    };
     let instructions = effective_system_prompt(options);
     let reasoning = reasoning_from_options(options);
     let cache_key = response_cache_key(options);
@@ -1318,7 +1367,7 @@ where
         ResponsesPostCall {
             http,
             credentials: &credentials,
-            messages: &messages,
+            messages: &request_messages,
             tool_specs: None,
             body,
             options,
@@ -1514,11 +1563,7 @@ fn next_response_input(
     previous_response_id: &Option<String>,
     tool_input: &Option<Vec<ResponseInputItem>>,
 ) -> ResponseInput {
-    let can_chain = previous_response_id
-        .as_ref()
-        .is_some_and(|id| !id.is_empty())
-        && tool_input.as_ref().is_some_and(|items| !items.is_empty());
-    if can_chain {
+    if can_chain_tool_input(previous_response_id, tool_input) {
         return ResponseInput::Items(tool_input.clone().unwrap_or_default());
     }
     if tool_input.is_some() {
@@ -2515,6 +2560,7 @@ where
     let mut messages: Vec<ChatMessage> = Vec::with_capacity(caller_messages.len() + 1);
     let injected_prefix = prepend_system_messages(options, &mut messages);
     messages.extend(caller_messages);
+    let mut turn_context = TurnContext::new(options, &messages);
     let chain_input = messages
         .iter()
         .rev()
@@ -2624,6 +2670,7 @@ where
                 })?;
         }
 
+        let len_before_summary = messages.len();
         let mutated = maybe_summarize_messages(
             &mut messages,
             crate::chat::SummarizeMessagesCall {
@@ -2641,6 +2688,7 @@ where
         .await
         .map_err(|e| fail_response_partial(ResponseError::from(e), &messages, injected_prefix))?;
         if mutated {
+            turn_context.rebase_after_summary(len_before_summary, &messages);
             reset_chain_after_context_mutation(&mut previous_response_id, &mut tool_input);
         }
 
@@ -2659,7 +2707,7 @@ where
             active_set.specs_for_llm()
         };
         let tools_owned = active_specs.map(tools_from_registry);
-        let request_messages = messages_with_volatile_suffix(options, &messages);
+        let request_messages = turn_context.apply(&messages);
         log_prefix_guard(options, active_specs, &mut last_prefix_hash);
         notify_llm_payload(options, api_calls, &request_id, &request_messages);
 
@@ -2678,13 +2726,14 @@ where
             &crate::providers::parse_model_ref(&options.model),
             &credentials,
         )?;
-        let input = if provider.supports_previous_response_id() {
-            next_response_input(&request_messages, &previous_response_id, &tool_input)
-        } else {
-            chat_messages_to_response_input(&request_messages)
-        };
+        let input = response_input_for(
+            provider.supports_previous_response_id(),
+            &request_messages,
+            &previous_response_id,
+            &tool_input,
+        );
 
-        let instructions = effective_system_prompt(options);
+        let instructions = response_instructions(options, &turn_context);
         let reasoning = reasoning_from_options(options);
         let cache_key = response_cache_key(options);
         let body = crate::providers::ProviderResponsesBody::Structured(
@@ -3307,6 +3356,7 @@ pub async fn proxy_responses_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixture::Fixture as _;
     use crate::images::{ImageStore, resolve_message_content};
     use crate::providers::resolve_provider;
     use serde_json::json;
@@ -3856,7 +3906,7 @@ mod tests {
             "name": "echo",
             "arguments": "{\"x\":1}"
         });
-        let parsed: ResponseOutputItem = serde_json::from_value(item).expect("parse");
+        let parsed: ResponseOutputItem = serde_json::from_value(item).or_fail_with("parse");
         match parsed {
             ResponseOutputItem::FunctionCall {
                 id,
@@ -3883,7 +3933,7 @@ mod tests {
                 "finish_reason": null
             }]
         }))
-        .unwrap();
+        .or_fail();
         let mut round_state = ResponsesStreamRound::default();
         let mut deltas = Vec::new();
         assert!(apply_chat_completion_chunk_event(
@@ -3908,7 +3958,7 @@ mod tests {
         });
         let parsed = serde_json::from_value::<ResponseOutputItem>(j.clone());
         assert!(parsed.is_ok(), "parse failed: {:?}", parsed.err());
-        match parsed.unwrap() {
+        match parsed.or_fail() {
             ResponseOutputItem::FunctionCall {
                 id,
                 call_id,
@@ -4041,7 +4091,7 @@ mod tests {
             panic!("expected function call");
         };
         assert_eq!(call_id, "call_1");
-        let wire = serde_json::to_value(&items[0]).unwrap();
+        let wire = serde_json::to_value(&items[0]).or_fail();
         assert!(wire.get("Raw").is_none());
         assert_eq!(wire["type"], "reasoning");
         assert_eq!(wire["id"], "rs_1");
@@ -4077,7 +4127,7 @@ mod tests {
         let ResponseInputItem::Message { content, .. } = &items[0] else {
             panic!("expected message");
         };
-        let arr = content.as_array().expect("multipart content");
+        let arr = content.as_array().or_fail_with("multipart content");
         assert!(
             arr.iter()
                 .any(|p| p.get("type").and_then(|v| v.as_str()) == Some("input_image"))
@@ -4113,7 +4163,7 @@ mod tests {
             panic!("expected message");
         };
         assert_eq!(role, "user");
-        let arr = content.as_array().expect("multipart content");
+        let arr = content.as_array().or_fail_with("multipart content");
         assert_eq!(arr.len(), 2);
         assert_eq!(arr[0]["type"], "input_text");
         assert_eq!(arr[1]["type"], "input_image");
@@ -4148,7 +4198,7 @@ mod tests {
         let ResponseInputItem::Message { content, .. } = &items[0] else {
             panic!("expected message");
         };
-        let arr = content.as_array().expect("multipart content");
+        let arr = content.as_array().or_fail_with("multipart content");
         assert_eq!(arr[1]["type"], "input_file");
         assert_eq!(arr[1]["filename"], "note.pdf");
         assert_eq!(arr[1]["file_data"], "data:application/pdf;base64,QQ==");
@@ -4254,7 +4304,7 @@ mod tests {
             reasoning: None,
             prompt_cache_key: None,
         };
-        let mut body = serde_json::to_value(&req).unwrap();
+        let mut body = serde_json::to_value(&req).or_fail();
         if let Some(extra) = &options.extra_json
             && let (Value::Object(b), Value::Object(e)) = (&mut body, extra)
         {
@@ -4262,8 +4312,8 @@ mod tests {
                 b.insert(k.clone(), v.clone());
             }
         }
-        let provider =
-            resolve_provider(&crate::providers::parse_model_ref("mock")).expect("openai compat");
+        let provider = resolve_provider(&crate::providers::parse_model_ref("mock"))
+            .or_fail_with("openai compat");
         shape_responses_body(&mut body, provider.as_ref());
         assert_eq!(
             body.get("previous_response_id").and_then(|v| v.as_str()),
@@ -4292,7 +4342,7 @@ mod tests {
             "prompt_cache_key": "key"
         });
         let provider = resolve_provider(&crate::providers::parse_model_ref("groq:llama"))
-            .expect("groq is chat");
+            .or_fail_with("groq is chat");
         shape_responses_body(&mut body, provider.as_ref());
         assert!(body.get("previous_response_id").is_none());
         assert!(body.get("store").is_none());
@@ -4308,7 +4358,7 @@ mod tests {
         let provider = resolve_provider(&crate::providers::parse_model_ref(
             "anthropic:claude-sonnet-4",
         ))
-        .expect("anthropic is chat");
+        .or_fail_with("anthropic is chat");
         shape_responses_body(&mut body, provider.as_ref());
         assert!(body.get("prompt_cache_key").is_none());
     }
@@ -4322,7 +4372,7 @@ mod tests {
             "prompt_cache_key": "key"
         });
         let openai = resolve_provider(&crate::providers::parse_model_ref("openai:gpt-4o"))
-            .expect("openai is chat");
+            .or_fail_with("openai is chat");
         shape_responses_body(&mut openai_body, openai.as_ref());
         assert_eq!(
             openai_body
@@ -4345,7 +4395,7 @@ mod tests {
             "prompt_cache_key": "conv"
         });
         let xai = resolve_provider(&crate::providers::parse_model_ref("xai:grok-4"))
-            .expect("xai is chat");
+            .or_fail_with("xai is chat");
         shape_responses_body(&mut xai_body, xai.as_ref());
         assert_eq!(
             xai_body
@@ -4396,5 +4446,62 @@ mod tests {
         assert_eq!(text, "hello ");
         assert_eq!(reasoning, "think");
         assert_eq!(pending, vec!["think"]);
+    }
+
+    #[test]
+    fn turn_context_leads_full_history_and_is_not_repeated_on_a_chain() {
+        use crate::chat::SystemPromptBlock;
+
+        let options = ChatOptions {
+            volatile_suffix_blocks: Some(vec![
+                SystemPromptBlock::uncached("agent persona"),
+                SystemPromptBlock::uncached(""),
+            ]),
+            ..Default::default()
+        };
+        let messages = vec![ChatMessage::text("user", "hi")];
+        let turn_context = TurnContext::new(&options, &messages);
+        let request = turn_context.apply(&messages);
+        let tool_input = Some(vec![ResponseInputItem::FunctionCallOutput {
+            call_id: "call_1".into(),
+            output: "{}".into(),
+        }]);
+
+        let ResponseInput::Items(full) = response_input_for(true, &request, &None, &tool_input)
+        else {
+            panic!("expected items");
+        };
+        assert!(matches!(
+            full.as_slice(),
+            [ResponseInputItem::Message { role, content }]
+                if role == "user"
+                    && content == "<turn_context>\nagent persona\n</turn_context>\n\nhi"
+        ));
+
+        let ResponseInput::Items(chained) =
+            response_input_for(true, &request, &Some("resp_1".into()), &tool_input)
+        else {
+            panic!("expected items");
+        };
+        assert!(matches!(
+            chained.as_slice(),
+            [ResponseInputItem::FunctionCallOutput { .. }]
+        ));
+    }
+
+    #[test]
+    fn turn_context_without_a_user_goes_into_instructions() {
+        use crate::chat::SystemPromptBlock;
+
+        let options = ChatOptions {
+            system_prompt: Some("base".into()),
+            volatile_suffix_blocks: Some(vec![SystemPromptBlock::uncached("todos")]),
+            ..Default::default()
+        };
+        let turn_context = TurnContext::new(&options, &[ChatMessage::text("assistant", "hi")]);
+        assert_eq!(
+            response_instructions(&options, &turn_context).as_deref(),
+            Some("base\n\n<turn_context>\ntodos\n</turn_context>")
+        );
     }
 }

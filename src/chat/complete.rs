@@ -69,6 +69,7 @@ pub async fn complete_with_tools(
     let mut messages: Vec<ChatMessage> = Vec::with_capacity(caller_messages.len() + 1);
     let injected_prefix = prepend_system_messages(options, &mut messages);
     messages.extend(caller_messages);
+    let mut turn_context = TurnContext::new(options, &messages);
     crate::telemetry::openinference::set_input_text(&last_user_text(&messages));
 
     // --- Input guardrails: run on the last user message before first LLM call ---
@@ -186,7 +187,8 @@ pub async fn complete_with_tools(
                 .map_err(|e| fail_partial(ChatError::Hook(e), &messages, injected_prefix))?;
         }
 
-        maybe_summarize_messages(
+        let len_before_summary = messages.len();
+        let summarized = maybe_summarize_messages(
             &mut messages,
             super::SummarizeMessagesCall {
                 http,
@@ -202,6 +204,9 @@ pub async fn complete_with_tools(
         )
         .await
         .map_err(|e| fail_partial(e, &messages, injected_prefix))?;
+        if summarized {
+            turn_context.rebase_after_summary(len_before_summary, &messages);
+        }
 
         if options.status_emitter.is_some() {
             emit_safe(options.status_emitter.as_ref(), {
@@ -218,7 +223,7 @@ pub async fn complete_with_tools(
         let chat_tools = active_set.chat_tools_for_llm();
         let chat_tools_raw = active_set.chat_tools_raw_for_llm();
         log_prefix_guard(options, tool_specs, &mut last_prefix_hash);
-        let request_messages = messages_with_volatile_suffix(options, &messages);
+        let request_messages = turn_context.apply(&messages);
         notify_llm_payload(options, api_calls, &request_id, &request_messages);
 
         let (normalized, model_ref) = match provider_chat_post_normalized(ProviderChatCall {
@@ -564,7 +569,7 @@ pub async fn complete_with_tools(
                     }
                     api_calls += 1;
                     let credentials = credentials_for(options);
-                    let request_messages = messages_with_volatile_suffix(options, &messages);
+                    let request_messages = turn_context.apply(&messages);
                     let (normalized, model_ref) = provider_chat_post_normalized(ProviderChatCall {
                         http,
                         credentials: &credentials,

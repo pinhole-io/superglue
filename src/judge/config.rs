@@ -383,6 +383,8 @@ const TRIAGE_JSON: &str = r#"{
 mod tests {
     use super::*;
 
+    use crate::fixture::{Fixture as _, FixtureError as _};
+
     #[test]
     fn rejects_output_for_unknown_question() {
         let err = JudgeConfig::from_json(
@@ -394,7 +396,7 @@ mod tests {
                 "outputs": [{ "kind": "noul", "name": "urgent", "from": "missing" }]
             }"#,
         )
-        .expect_err("source");
+        .err_or_fail_with("source");
         assert!(matches!(
             err,
             JudgeError::Config("output source is missing")
@@ -422,7 +424,7 @@ mod tests {
                 }]
             }"#,
         )
-        .expect("config");
+        .or_fail_with("config");
         assert_eq!(config.model, "typesafe:jev-latest");
         assert_eq!(config.timeout_ms, 400);
         assert!(matches!(
@@ -446,7 +448,7 @@ mod tests {
             .required()
             .done()
             .build()
-            .expect("choice judge");
+            .or_fail_with("choice judge");
         assert!(config.validate().is_ok());
         assert!(matches!(
             config.questions.get("gate"),
@@ -459,7 +461,7 @@ mod tests {
             .choice_output("expand", "missing")
             .done()
             .build()
-            .expect_err("dangling output");
+            .err_or_fail_with("dangling output");
         assert!(matches!(
             err,
             JudgeError::Config("output source is missing")
@@ -507,8 +509,8 @@ mod tests {
             .threshold(0.5)
             .done()
             .build()
-            .expect("triage judge");
-        let loaded = JudgeConfig::from_json(super::TRIAGE_JSON).expect("triage json");
+            .or_fail_with("triage judge");
+        let loaded = JudgeConfig::from_json(super::TRIAGE_JSON).or_fail_with("triage json");
         assert_eq!(built, loaded);
     }
 }

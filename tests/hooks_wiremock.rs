@@ -10,6 +10,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use superglue::batch::{BatchConfig, BatchRequest, ErrorStrategy, batch_complete};
 use superglue::chat::{ChatOptions, complete_with_tools, stream_complete};
+use superglue::fixture::{Fixture as _, FixtureError as _};
 use superglue::guardrails::GuardrailRegistry;
 use superglue::hooks::{
     HookConfig, HookContext, HookError, HookErrorStrategy, HookHandler, HookRegistry, HookStage,
@@ -30,7 +31,7 @@ fn http() -> HttpClient {
         },
         ..ClientConfig::default()
     };
-    HttpClient::new(cfg).unwrap()
+    HttpClient::new(cfg).or_fail()
 }
 
 fn opts(base_url: String) -> ChatOptions {
@@ -158,7 +159,7 @@ async fn pre_completion_fires_before_each_api_call() {
         .await;
 
     let tool_reg = ToolRegistry::new();
-    tool_reg.register(Arc::new(EchoTool)).await.unwrap();
+    tool_reg.register(Arc::new(EchoTool)).await.or_fail();
 
     let http = http();
     let messages = vec![ChatMessage::text("user", "hello")];
@@ -171,7 +172,7 @@ async fn pre_completion_fires_before_each_api_call() {
         &opts(server.uri()),
     )
     .await
-    .unwrap();
+    .or_fail();
 
     assert_eq!(out.content.as_deref(), Some("done"));
     // PreCompletion fires once per HTTP call — two rounds means 2 fires.
@@ -216,7 +217,7 @@ async fn post_completion_fires_after_each_response() {
         .await;
 
     let tool_reg = ToolRegistry::new();
-    tool_reg.register(Arc::new(EchoTool)).await.unwrap();
+    tool_reg.register(Arc::new(EchoTool)).await.or_fail();
 
     let http = http();
     let messages = vec![ChatMessage::text("user", "hello")];
@@ -229,7 +230,7 @@ async fn post_completion_fires_after_each_response() {
         &opts(server.uri()),
     )
     .await
-    .unwrap();
+    .or_fail();
 
     assert_eq!(
         counter.load(Ordering::SeqCst),
@@ -312,7 +313,7 @@ async fn pre_tool_can_mutate_args() {
     tool_reg
         .register(Arc::new(RecordingTool(Arc::clone(&recorded_x))))
         .await
-        .unwrap();
+        .or_fail();
 
     let http = http();
     let messages = vec![ChatMessage::text("user", "call echo with x=1")];
@@ -325,7 +326,7 @@ async fn pre_tool_can_mutate_args() {
         &opts(server.uri()),
     )
     .await
-    .unwrap();
+    .or_fail();
 
     // The hook replaced x=1 with x=99, so the tool should have received 99.
     assert_eq!(
@@ -387,7 +388,7 @@ async fn post_tool_can_mutate_result() {
         .await;
 
     let tool_reg = ToolRegistry::new();
-    tool_reg.register(Arc::new(EchoTool)).await.unwrap();
+    tool_reg.register(Arc::new(EchoTool)).await.or_fail();
 
     let http = http();
     let messages = vec![ChatMessage::text("user", "call echo")];
@@ -400,7 +401,7 @@ async fn post_tool_can_mutate_result() {
         &opts(server.uri()),
     )
     .await
-    .unwrap();
+    .or_fail();
 
     assert_eq!(out.content.as_deref(), Some("saw mutated result"));
 }
@@ -454,7 +455,7 @@ async fn hook_skip_on_error() {
         &opts(server.uri()),
     )
     .await
-    .unwrap();
+    .or_fail();
 
     assert_eq!(out.content.as_deref(), Some("ok"));
 }
@@ -495,7 +496,7 @@ async fn hook_abort_on_error() {
         &opts(server.uri()),
     )
     .await
-    .unwrap_err();
+    .err_or_fail();
 
     let msg = err.to_string();
     assert!(
@@ -551,7 +552,7 @@ async fn pre_batch_item_fires_per_item() {
         config,
     )
     .await
-    .unwrap();
+    .or_fail();
 
     assert_eq!(
         counter.load(Ordering::SeqCst),
@@ -608,7 +609,7 @@ async fn post_batch_item_fires_per_item() {
         config,
     )
     .await
-    .unwrap();
+    .or_fail();
 
     assert_eq!(resp.total_requests, 4);
     assert_eq!(
@@ -668,7 +669,7 @@ async fn stream_pre_completion_fires() {
         |_| {},
     )
     .await
-    .unwrap();
+    .or_fail();
 
     assert_eq!(
         counter.load(Ordering::SeqCst),

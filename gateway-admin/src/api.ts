@@ -2,6 +2,7 @@ import type {
   CaptureRecordDetail,
   CaptureRecordsList,
   CaptureStatus,
+  CaptureSyncResult,
   CreateKeyResponse,
   GatewayBudget,
   GatewayKey,
@@ -182,6 +183,7 @@ export const api = {
       method: 'DELETE',
     }),
   captureStatus: () => request<CaptureStatus>('/v1/capture/status'),
+  captureSync: () => request<CaptureSyncResult>('/v1/capture/sync', { method: 'POST' }),
   captureRecords: (
     params: {
       user_id?: string

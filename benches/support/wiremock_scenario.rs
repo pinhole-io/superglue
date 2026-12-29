@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Value, json};
 use superglue::chat::{ChatError, ChatOptions, CompletionOutcome, complete_with_tools};
 use superglue::events::StatusEmitter;
+use superglue::fixture::Fixture as _;
 use superglue::guardrails::GuardrailRegistry;
 use superglue::hooks::HookRegistry;
 use superglue::http::{ClientConfig, HttpClient};
@@ -213,7 +214,7 @@ fn code_tool_call_response(tools: &[&str]) -> Value {
                     "type": "function",
                     "function": {
                         "name": CODE_TOOL_NAME,
-                        "arguments": serde_json::to_string(&json!({ "source": source })).unwrap()
+                        "arguments": json!({ "source": source }).to_string()
                     }
                 }]
             },
@@ -262,7 +263,9 @@ fn record_request(body: &[u8], collector: &Mutex<RequestMetricsCollector>) {
     let Ok(parsed) = serde_json::from_slice::<Value>(body) else {
         return;
     };
-    let mut guard = collector.lock().unwrap();
+    let mut guard = collector
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let prompt_est = (body.len() / 4) as u32;
     guard.cum_prompt_tokens += prompt_est;
     guard.cum_total_tokens += prompt_est + COMPLETION_TOKENS_ESTIMATE;
@@ -278,11 +281,11 @@ async fn register_tools_with_raw(registry: &ToolRegistry, raw_chars: usize) {
     if raw_chars == 0 {
         benchmark_tools::register_benchmark_tools(registry)
             .await
-            .expect("register benchmark tools");
+            .or_fail_with("register benchmark tools");
     } else {
         benchmark_tools::register_fat_benchmark_tools(registry, raw_chars)
             .await
-            .expect("register fat benchmark tools");
+            .or_fail_with("register fat benchmark tools");
     }
 }
 
@@ -322,7 +325,7 @@ pub async fn run_scenario_with_raw(
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let registry = ToolRegistry::new();
     register_tools_with_raw(&registry, raw_chars).await;
 
@@ -357,7 +360,9 @@ pub async fn run_scenario_with_raw(
     let history_bytes = serde_json::to_string(&outcome.messages)
         .map(|s| s.len())
         .unwrap_or(0);
-    let collected = collector.lock().unwrap();
+    let collected = collector
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let tool_calls = tool_call_collector.count();
     let completed = bench_metrics::completed_expected(&outcome.messages, profile.expected_tools());
 

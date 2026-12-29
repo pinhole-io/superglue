@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
 use serde_json::json;
+use superglue::fixture::Fixture as _;
 use superglue::http::{ClientConfig, HttpClient};
 use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -30,15 +31,15 @@ async fn rate_limiter_caps_throughput() {
         .await;
 
     let cfg = ClientConfig {
-        quota_per_second: Some(NonZeroU32::new(2).unwrap()),
+        quota_per_second: Some(NonZeroU32::new(2).or_fail()),
         ..ClientConfig::default()
     };
-    let http = HttpClient::new(cfg).unwrap();
+    let http = HttpClient::new(cfg).or_fail();
 
     let url = server.uri();
     let start = Instant::now();
     for _ in 0..3 {
-        http.get(&url).await.unwrap();
+        http.get(&url).await.or_fail();
     }
     let elapsed = start.elapsed();
 
@@ -62,17 +63,17 @@ async fn rate_limiter_post_caps_throughput() {
         .await;
 
     let cfg = ClientConfig {
-        quota_per_second: Some(NonZeroU32::new(2).unwrap()),
+        quota_per_second: Some(NonZeroU32::new(2).or_fail()),
         ..ClientConfig::default()
     };
-    let http = HttpClient::new(cfg).unwrap();
+    let http = HttpClient::new(cfg).or_fail();
 
     let url = server.uri();
     let start = Instant::now();
     for _ in 0..3 {
         http.post_json_with_headers(&url, &json!({}), &[], None)
             .await
-            .unwrap();
+            .or_fail();
     }
     let elapsed = start.elapsed();
 
@@ -94,11 +95,11 @@ async fn no_rate_limiter_is_fast() {
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let url = server.uri();
     let start = Instant::now();
     for _ in 0..10 {
-        http.get(&url).await.unwrap();
+        http.get(&url).await.or_fail();
     }
     let elapsed = start.elapsed();
 
@@ -127,14 +128,14 @@ async fn rate_limited_requests_all_succeed() {
         .await;
 
     let cfg = ClientConfig {
-        quota_per_second: Some(NonZeroU32::new(5).unwrap()),
+        quota_per_second: Some(NonZeroU32::new(5).or_fail()),
         ..ClientConfig::default()
     };
-    let http = HttpClient::new(cfg).unwrap();
+    let http = HttpClient::new(cfg).or_fail();
 
     let url = server.uri();
     for _ in 0..5 {
-        http.get(&url).await.unwrap();
+        http.get(&url).await.or_fail();
     }
     assert_eq!(count.load(Ordering::SeqCst), 5);
 }
@@ -152,28 +153,28 @@ async fn two_clients_independent_limits() {
         .await;
 
     let cfg1 = ClientConfig {
-        quota_per_second: Some(NonZeroU32::new(2).unwrap()),
+        quota_per_second: Some(NonZeroU32::new(2).or_fail()),
         ..ClientConfig::default()
     };
 
     let cfg2 = ClientConfig::default(); // uncapped
 
-    let capped = HttpClient::new(cfg1).unwrap();
-    let uncapped = HttpClient::new(cfg2).unwrap();
+    let capped = HttpClient::new(cfg1).or_fail();
+    let uncapped = HttpClient::new(cfg2).or_fail();
 
     let url = server.uri();
 
     // Uncapped client does 5 requests fast
     let start = Instant::now();
     for _ in 0..5 {
-        uncapped.get(&url).await.unwrap();
+        uncapped.get(&url).await.or_fail();
     }
     let uncapped_ms = start.elapsed().as_millis();
 
     // Capped client at 2/s should be slower for the same 5 requests
     let start = Instant::now();
     for _ in 0..5 {
-        capped.get(&url).await.unwrap();
+        capped.get(&url).await.or_fail();
     }
     let capped_ms = start.elapsed().as_millis();
 

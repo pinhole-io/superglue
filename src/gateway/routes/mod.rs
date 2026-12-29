@@ -109,6 +109,10 @@ pub fn router(state: Arc<GatewayState>) -> Router {
         .route(
             "/v1/capture/records/{request_id}",
             get(crate::gateway::capture::get_capture_record),
+        )
+        .route(
+            "/v1/capture/sync",
+            post(crate::gateway::capture::sync_capture),
         );
     let admin = admin
         .route_layer(middleware::from_fn_with_state(

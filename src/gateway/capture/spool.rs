@@ -198,6 +198,7 @@ pub fn recover_orphan_spool_files(spool_dir: &Path) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixture::Fixture as _;
     use crate::gateway::capture::envelope::{CaptureKeyPair, open_envelope};
     use crate::gateway::capture::record::{CAPTURE_SCHEMA, CaptureApi, CaptureRecord};
     use serde_json::json;
@@ -226,54 +227,54 @@ mod tests {
 
     #[test]
     fn rotates_when_byte_limit_exceeded() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().or_fail();
         let mut writer =
-            SpoolWriter::open(dir.path(), "test-writer", 64, 3600).expect("open spool");
+            SpoolWriter::open(dir.path(), "test-writer", 64, 3600).or_fail_with("open spool");
         let big = "x".repeat(128);
         let mut record = sample_record("big");
         record.request = json!({ "payload": big });
-        writer.append(&record).unwrap();
+        writer.append(&record).or_fail();
         assert!(writer.should_rotate());
-        let rotated = writer.rotate().unwrap();
+        let rotated = writer.rotate().or_fail();
         assert!(rotated.exists());
         assert_ne!(rotated, writer.current_path());
 
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(&rotated).unwrap().permissions().mode() & 0o777;
+            let mode = fs::metadata(&rotated).or_fail().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
     }
 
     #[test]
     fn seal_spool_file_replaces_plaintext_with_sgc1() {
-        let dir = tempfile::tempdir().unwrap();
-        let kp = CaptureKeyPair::generate().unwrap();
+        let dir = tempfile::tempdir().or_fail();
+        let kp = CaptureKeyPair::generate().or_fail();
         let mut writer =
-            SpoolWriter::open(dir.path(), "test-writer", 64, 3600).expect("open spool");
-        writer.append(&sample_record("rec-1")).unwrap();
-        let rotated = writer.rotate().unwrap();
-        let raw_gz = fs::read(&rotated).unwrap();
+            SpoolWriter::open(dir.path(), "test-writer", 64, 3600).or_fail_with("open spool");
+        writer.append(&sample_record("rec-1")).or_fail();
+        let rotated = writer.rotate().or_fail();
+        let raw_gz = fs::read(&rotated).or_fail();
 
-        let sealed = seal_spool_file(&rotated, &kp.public_key).unwrap();
+        let sealed = seal_spool_file(&rotated, &kp.public_key).or_fail();
         assert!(!rotated.exists());
         assert!(sealed.exists());
         assert!(sealed.to_string_lossy().ends_with(".ndjson.gz.sgc1"));
 
-        let sealed_bytes = fs::read(&sealed).unwrap();
-        let decrypted = open_envelope(&kp.private_key, &sealed_bytes).unwrap();
+        let sealed_bytes = fs::read(&sealed).or_fail();
+        let decrypted = open_envelope(&kp.private_key, &sealed_bytes).or_fail();
         assert_eq!(decrypted, raw_gz);
     }
 
     #[test]
     fn lists_orphan_files() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().or_fail();
         let plain = dir.path().join("gateway-dead-beef-1.ndjson.gz");
         let sealed = dir.path().join("gateway-dead-beef-2.ndjson.gz.sgc1");
-        File::create(&plain).unwrap();
-        File::create(&sealed).unwrap();
-        let orphans = SpoolWriter::list_orphan_files(dir.path()).unwrap();
+        File::create(&plain).or_fail();
+        File::create(&sealed).or_fail();
+        let orphans = SpoolWriter::list_orphan_files(dir.path()).or_fail();
         assert_eq!(orphans, vec![plain, sealed]);
     }
 }

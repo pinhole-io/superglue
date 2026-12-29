@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use serde_json::json;
 use superglue::batch::{BatchConfig, BatchError, BatchRequest, ErrorStrategy, batch_complete};
 use superglue::chat::ChatOptions;
+use superglue::fixture::{Fixture as _, FixtureError as _};
 use superglue::guardrails::GuardrailRegistry;
 use superglue::hooks::HookRegistry;
 use superglue::http::{ClientConfig, HttpClient};
@@ -30,7 +31,7 @@ fn http() -> HttpClient {
         },
         ..ClientConfig::default()
     };
-    HttpClient::new(cfg).unwrap()
+    HttpClient::new(cfg).or_fail()
 }
 
 fn opts(base_url: String) -> ChatOptions {
@@ -114,7 +115,7 @@ async fn batch_all_succeed() {
         BatchConfig::default(),
     )
     .await
-    .unwrap();
+    .or_fail();
 
     assert_eq!(resp.total_requests, 3);
     assert_eq!(resp.successful, 3);
@@ -172,7 +173,7 @@ async fn batch_continue_on_partial_failure() {
         config,
     )
     .await
-    .unwrap();
+    .or_fail();
 
     assert_eq!(resp.total_requests, 3);
     assert_eq!(resp.results.len(), 3);
@@ -180,7 +181,7 @@ async fn batch_continue_on_partial_failure() {
     assert_eq!(resp.successful, 2);
 
     // The failed item should be "fail".
-    let failed = resp.results.iter().find(|r| !r.success).unwrap();
+    let failed = resp.results.iter().find(|r| !r.success).or_fail();
     assert_eq!(failed.id, "fail");
     assert!(failed.error.is_some());
 }
@@ -223,7 +224,7 @@ async fn batch_skip_failures() {
         config,
     )
     .await
-    .unwrap();
+    .or_fail();
 
     // total_requests is always the full count; results only contains successes.
     assert_eq!(resp.total_requests, 3);
@@ -262,7 +263,7 @@ async fn batch_fail_fast() {
         config,
     )
     .await
-    .unwrap_err();
+    .err_or_fail();
 
     match err {
         BatchError::FailFast { id, message } => {
@@ -289,7 +290,7 @@ async fn batch_empty_input() {
         BatchConfig::default(),
     )
     .await
-    .unwrap();
+    .or_fail();
 
     assert_eq!(resp.total_requests, 0);
     assert_eq!(resp.results.len(), 0);
@@ -324,7 +325,7 @@ async fn batch_assigns_ids() {
         BatchConfig::default(),
     )
     .await
-    .unwrap();
+    .or_fail();
 
     assert_eq!(resp.results.len(), 3);
 
@@ -384,9 +385,9 @@ async fn batch_aggregates_usage() {
         config,
     )
     .await
-    .unwrap();
+    .or_fail();
 
-    let usage = resp.total_usage.expect("expected aggregated usage");
+    let usage = resp.total_usage.or_fail_with("expected aggregated usage");
     assert_eq!(usage.prompt_tokens, 10 + 20 + 30);
     assert_eq!(usage.completion_tokens, 5 + 10 + 15);
     assert_eq!(usage.total_tokens, 15 + 30 + 45);
@@ -406,7 +407,7 @@ async fn batch_per_request_system_prompt() {
         .respond_with(move |req: &wiremock::Request| {
             let body: serde_json::Value =
                 serde_json::from_slice(req.body.as_slice()).unwrap_or_default();
-            captured_clone.lock().unwrap().push(body);
+            captured_clone.lock().or_fail().push(body);
             ResponseTemplate::new(200).set_body_json(text_response("ok"))
         })
         .mount(&server)
@@ -434,20 +435,20 @@ async fn batch_per_request_system_prompt() {
         config,
     )
     .await
-    .unwrap();
+    .or_fail();
 
     assert_eq!(resp.successful, 2);
 
-    let bodies = captured_bodies.lock().unwrap();
+    let bodies = captured_bodies.lock().or_fail();
     assert_eq!(bodies.len(), 2);
 
     // First request: per-request SP overrides global.
     let first_system = &bodies[0]["messages"][0]["content"];
-    assert_eq!(first_system.as_str().unwrap(), "per-request SP");
+    assert_eq!(first_system.as_str().or_fail(), "per-request SP");
 
     // Second request: global SP used.
     let second_system = &bodies[1]["messages"][0]["content"];
-    assert_eq!(second_system.as_str().unwrap(), "global SP");
+    assert_eq!(second_system.as_str().or_fail(), "global SP");
 }
 
 /// `max_concurrent` limits the number of simultaneous in-flight requests.
@@ -502,7 +503,7 @@ async fn batch_respects_max_concurrent() {
         config,
     )
     .await
-    .unwrap();
+    .or_fail();
 
     assert_eq!(resp.successful, 10);
 
@@ -534,7 +535,7 @@ async fn batch_result_metadata() {
         BatchConfig::default(),
     )
     .await
-    .unwrap();
+    .or_fail();
 
     assert_eq!(resp.results.len(), 1);
     let r = &resp.results[0];

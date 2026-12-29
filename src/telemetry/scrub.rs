@@ -417,6 +417,8 @@ impl<'a, 'w> Visit for ScrubVisitor<'a, 'w> {
 mod tests {
     use super::*;
 
+    use crate::fixture::Fixture as _;
+
     #[test]
     fn sensitive_fields_cover_required_names() {
         for name in &["api_key", "authorization", "content", "arguments", "result"] {
@@ -537,8 +539,8 @@ mod tests {
                 ScrubMode::Redact,
             ),
         );
-        let json = serde_json::to_string(&values).unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let json = serde_json::to_string(&values).or_fail();
+        let parsed: serde_json::Value = serde_json::from_str(&json).or_fail();
         assert!(parsed.is_object());
         assert_eq!(parsed["model"], "gpt-5.6-luna");
         assert_eq!(parsed["api_key"], "[REDACTED]");
@@ -547,9 +549,9 @@ mod tests {
     #[test]
     fn scrub_json_empty_is_object() {
         let values = std::collections::BTreeMap::<String, serde_json::Value>::new();
-        let json = serde_json::to_string(&values).unwrap();
+        let json = serde_json::to_string(&values).or_fail();
         assert_eq!(json, "{}");
-        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json).or_fail();
         assert!(parsed.is_object());
     }
 }

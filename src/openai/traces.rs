@@ -225,9 +225,11 @@ pub(crate) fn openai_wire_messages_ref(messages: &[ChatMessage]) -> Vec<OpenAiWi
 #[must_use]
 #[cfg(test)]
 pub fn openai_wire_messages(messages: &[ChatMessage]) -> Vec<Value> {
+    use crate::fixture::Fixture as _;
+
     openai_wire_messages_ref(messages)
         .iter()
-        .map(|wire| serde_json::to_value(wire).expect("OpenAiWireMessage serializes"))
+        .map(|wire| serde_json::to_value(wire).or_fail_with("OpenAiWireMessage serializes"))
         .collect()
 }
 
@@ -340,6 +342,8 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    use crate::fixture::Fixture as _;
+
     fn delta(
         reasoning_content: Option<&str>,
         reasoning: Option<Value>,
@@ -382,7 +386,7 @@ mod tests {
                 json!({"type": "reasoning.encrypted", "data": "sig", "id": "e1"}),
             ]),
         ));
-        let blocks = trace.to_provider_blocks().expect("trace");
+        let blocks = trace.to_provider_blocks().or_fail_with("trace");
         assert_eq!(blocks[0]["reasoning_content"], "think more");
         assert_eq!(blocks[0]["reasoning_details"][0]["text"], "abc");
         assert_eq!(blocks[0]["reasoning_details"][1]["data"], "sig");
@@ -425,7 +429,7 @@ mod tests {
                 }
             }]
         });
-        let blocks = provider_blocks_from_chat_json(&json).expect("blocks");
+        let blocks = provider_blocks_from_chat_json(&json).or_fail_with("blocks");
         assert_eq!(blocks[0]["reasoning"]["signature"], "abc");
         assert!(blocks[0].get("reasoning_content").is_none());
     }

@@ -10,6 +10,7 @@ use tower::ServiceExt;
 use wiremock::matchers::{body_json, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+use superglue::fixture::Fixture as _;
 use superglue::gateway::{
     RecordUsageParams, router, test_state, test_state_with_openai, test_state_with_provider,
 };
@@ -19,7 +20,7 @@ const MASTER_KEY: &str = "test-master-key-12345";
 
 #[test]
 fn gateway_uses_llm_request_timeout() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let state = test_state(MASTER_KEY, &dir.path().join("gw.db"));
     assert_eq!(state.http.config.timeout, Duration::from_secs(600));
     assert_eq!(
@@ -34,30 +35,30 @@ fn gateway_uses_llm_request_timeout() {
 
 #[tokio::test]
 async fn admin_ui_serves_embedded_html() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let state = test_state(MASTER_KEY, &dir.path().join("gw.db"));
     let response = router(state)
         .oneshot(
             Request::builder()
                 .uri("/admin/")
                 .body(Body::empty())
-                .unwrap(),
+                .or_fail(),
         )
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(response.status(), StatusCode::OK);
     assert!(
         response.headers()["content-type"]
             .to_str()
-            .unwrap()
+            .or_fail()
             .starts_with("text/html")
     );
-    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let body = response.into_body().collect().await.or_fail().to_bytes();
     assert!(String::from_utf8_lossy(&body).contains("SuperGlue Gateway Admin"));
 }
 
 async fn body_to_json(body: Body) -> serde_json::Value {
-    let bytes = body.collect().await.unwrap().to_bytes();
+    let bytes = body.collect().await.or_fail().to_bytes();
     serde_json::from_slice(&bytes).unwrap_or(json!({ "raw": String::from_utf8_lossy(&bytes) }))
 }
 
@@ -74,10 +75,10 @@ fn auth_request(
     if let Some(b) = body {
         builder = builder.header("content-type", "application/json");
         builder
-            .body(Body::from(serde_json::to_vec(&b).unwrap()))
-            .unwrap()
+            .body(Body::from(serde_json::to_vec(&b).or_fail()))
+            .or_fail()
     } else {
-        builder.body(Body::empty()).unwrap()
+        builder.body(Body::empty()).or_fail()
     }
 }
 
@@ -101,7 +102,7 @@ async fn virtual_key_allowed_model_proxies_and_logs_usage() {
         .mount(&server)
         .await;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let state = test_state_with_openai(
         MASTER_KEY,
         &dir.path().join("gw.db"),
@@ -120,7 +121,7 @@ async fn virtual_key_allowed_model_proxies_and_logs_usage() {
             Some(json!({ "user_id": "user-1", "alias": "Alice" })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(setup.status(), StatusCode::OK);
 
     let key_resp = app
@@ -136,10 +137,10 @@ async fn virtual_key_allowed_model_proxies_and_logs_usage() {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(key_resp.status(), StatusCode::OK);
     let key_json = body_to_json(key_resp.into_body()).await;
-    let virtual_key = key_json["key"].as_str().unwrap();
+    let virtual_key = key_json["key"].as_str().or_fail();
 
     // Completion via virtual key
     let resp = app
@@ -154,10 +155,10 @@ async fn virtual_key_allowed_model_proxies_and_logs_usage() {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(resp.status(), StatusCode::OK);
 
-    let usage = state.db.list_usage(None, None, 10).unwrap();
+    let usage = state.db.list_usage(None, None, 10).or_fail();
     assert_eq!(usage.len(), 1);
     assert_eq!(usage[0].user_id, "user-1");
     assert_eq!(usage[0].prompt_tokens, 10);
@@ -184,7 +185,7 @@ async fn deactivated_virtual_key_is_rejected_after_cache() {
         .mount(&server)
         .await;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let state = test_state_with_openai(
         MASTER_KEY,
         &dir.path().join("gw.db"),
@@ -201,7 +202,7 @@ async fn deactivated_virtual_key_is_rejected_after_cache() {
             Some(json!({ "user_id": "user-1", "alias": "Alice" })),
         ))
         .await
-        .unwrap();
+        .or_fail();
 
     let key_resp = app
         .clone()
@@ -216,10 +217,10 @@ async fn deactivated_virtual_key_is_rejected_after_cache() {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     let key_json = body_to_json(key_resp.into_body()).await;
-    let virtual_key = key_json["key"].as_str().unwrap();
-    let key_id = key_json["id"].as_str().unwrap();
+    let virtual_key = key_json["key"].as_str().or_fail();
+    let key_id = key_json["id"].as_str().or_fail();
 
     let ok = app
         .clone()
@@ -233,7 +234,7 @@ async fn deactivated_virtual_key_is_rejected_after_cache() {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(ok.status(), StatusCode::OK);
 
     let patch = app
@@ -245,7 +246,7 @@ async fn deactivated_virtual_key_is_rejected_after_cache() {
             Some(json!({ "active": false })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(patch.status(), StatusCode::OK);
 
     let denied = app
@@ -259,7 +260,7 @@ async fn deactivated_virtual_key_is_rejected_after_cache() {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
 }
 
@@ -280,7 +281,7 @@ async fn virtual_key_allowed_model_proxies_responses_and_logs_usage() {
         .mount(&server)
         .await;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let state = test_state_with_openai(
         MASTER_KEY,
         &dir.path().join("gw.db"),
@@ -297,7 +298,7 @@ async fn virtual_key_allowed_model_proxies_responses_and_logs_usage() {
             Some(json!({ "user_id": "user-1", "alias": "Alice" })),
         ))
         .await
-        .unwrap();
+        .or_fail();
 
     let key_resp = app
         .clone()
@@ -312,10 +313,10 @@ async fn virtual_key_allowed_model_proxies_responses_and_logs_usage() {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     let virtual_key = body_to_json(key_resp.into_body()).await["key"]
         .as_str()
-        .unwrap()
+        .or_fail()
         .to_string();
 
     let resp = app
@@ -330,10 +331,10 @@ async fn virtual_key_allowed_model_proxies_responses_and_logs_usage() {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(resp.status(), StatusCode::OK);
 
-    let usage = state.db.list_usage(None, None, 10).unwrap();
+    let usage = state.db.list_usage(None, None, 10).or_fail();
     assert_eq!(usage.len(), 1);
     assert_eq!(usage[0].user_id, "user-1");
     assert_eq!(usage[0].prompt_tokens, 12);
@@ -343,7 +344,7 @@ async fn virtual_key_allowed_model_proxies_responses_and_logs_usage() {
 
 #[tokio::test]
 async fn virtual_key_disallowed_model_returns_403_for_responses() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let state = test_state(MASTER_KEY, &dir.path().join("gw.db"));
     let app = router(state.clone());
 
@@ -355,7 +356,7 @@ async fn virtual_key_disallowed_model_returns_403_for_responses() {
             Some(json!({ "user_id": "user-1" })),
         ))
         .await
-        .unwrap();
+        .or_fail();
 
     let key_resp = app
         .clone()
@@ -369,10 +370,10 @@ async fn virtual_key_disallowed_model_returns_403_for_responses() {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     let virtual_key = body_to_json(key_resp.into_body()).await["key"]
         .as_str()
-        .unwrap()
+        .or_fail()
         .to_string();
 
     let resp = app
@@ -386,13 +387,13 @@ async fn virtual_key_disallowed_model_returns_403_for_responses() {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]
 async fn virtual_key_disallowed_model_returns_403() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let state = test_state(MASTER_KEY, &dir.path().join("gw.db"));
     let app = router(state.clone());
 
@@ -404,7 +405,7 @@ async fn virtual_key_disallowed_model_returns_403() {
             Some(json!({ "user_id": "user-1" })),
         ))
         .await
-        .unwrap();
+        .or_fail();
 
     let key_resp = app
         .clone()
@@ -418,10 +419,10 @@ async fn virtual_key_disallowed_model_returns_403() {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     let virtual_key = body_to_json(key_resp.into_body()).await["key"]
         .as_str()
-        .unwrap()
+        .or_fail()
         .to_string();
 
     let resp = app
@@ -435,13 +436,13 @@ async fn virtual_key_disallowed_model_returns_403() {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]
 async fn virtual_key_creation_requires_user_id() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let state = test_state(MASTER_KEY, &dir.path().join("gw.db"));
     let app = router(state);
 
@@ -456,13 +457,13 @@ async fn virtual_key_creation_requires_user_id() {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
 async fn master_key_requires_user_field() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let server = MockServer::start().await;
     let state = test_state_with_openai(
         MASTER_KEY,
@@ -483,13 +484,13 @@ async fn master_key_requires_user_field() {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
 async fn budget_enforce_returns_429() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let state = test_state(MASTER_KEY, &dir.path().join("gw.db"));
     let app = router(state.clone());
 
@@ -502,10 +503,10 @@ async fn budget_enforce_returns_429() {
             Some(json!({ "max_budget": 0.01, "duration_sec": 3600, "enforce": true })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     let budget_id = body_to_json(budget.into_body()).await["id"]
         .as_str()
-        .unwrap()
+        .or_fail()
         .to_string();
 
     let profile = app
@@ -522,10 +523,10 @@ async fn budget_enforce_returns_429() {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     let profile_id = body_to_json(profile.into_body()).await["id"]
         .as_str()
-        .unwrap()
+        .or_fail()
         .to_string();
 
     app.clone()
@@ -536,7 +537,7 @@ async fn budget_enforce_returns_429() {
             Some(json!({ "user_id": "user-1", "profile_id": profile_id })),
         ))
         .await
-        .unwrap();
+        .or_fail();
 
     let key_resp = app
         .clone()
@@ -550,10 +551,10 @@ async fn budget_enforce_returns_429() {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     let virtual_key = body_to_json(key_resp.into_body()).await["key"]
         .as_str()
-        .unwrap()
+        .or_fail()
         .to_string();
 
     // Set spend over budget
@@ -568,7 +569,7 @@ async fn budget_enforce_returns_429() {
             cost_usd: 0.05,
             request_id: "req-1",
         })
-        .unwrap();
+        .or_fail();
     }
 
     let resp = app
@@ -582,13 +583,13 @@ async fn budget_enforce_returns_429() {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
 }
 
 #[tokio::test]
 async fn budget_hold_rejects_completion_above_remaining_budget() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let app = router(test_state(MASTER_KEY, &dir.path().join("gw.db")));
 
     let budget = app
@@ -600,10 +601,10 @@ async fn budget_hold_rejects_completion_above_remaining_budget() {
             Some(json!({ "max_budget": 0.01, "duration_sec": 3600, "enforce": true })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     let budget_id = body_to_json(budget.into_body()).await["id"]
         .as_str()
-        .unwrap()
+        .or_fail()
         .to_string();
 
     let profile = app
@@ -620,10 +621,10 @@ async fn budget_hold_rejects_completion_above_remaining_budget() {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     let profile_id = body_to_json(profile.into_body()).await["id"]
         .as_str()
-        .unwrap()
+        .or_fail()
         .to_string();
 
     app.clone()
@@ -634,7 +635,7 @@ async fn budget_hold_rejects_completion_above_remaining_budget() {
             Some(json!({ "user_id": "user-1", "profile_id": profile_id })),
         ))
         .await
-        .unwrap();
+        .or_fail();
 
     let key_resp = app
         .clone()
@@ -648,10 +649,10 @@ async fn budget_hold_rejects_completion_above_remaining_budget() {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     let virtual_key = body_to_json(key_resp.into_body()).await["key"]
         .as_str()
-        .unwrap()
+        .or_fail()
         .to_string();
 
     let resp = app
@@ -666,13 +667,13 @@ async fn budget_hold_rejects_completion_above_remaining_budget() {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
 }
 
 #[tokio::test]
 async fn list_models_returns_allowlist() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let state = test_state(MASTER_KEY, &dir.path().join("gw.db"));
     let app = router(state.clone());
 
@@ -684,7 +685,7 @@ async fn list_models_returns_allowlist() {
             Some(json!({ "user_id": "user-1" })),
         ))
         .await
-        .unwrap();
+        .or_fail();
 
     let key_resp = app
         .clone()
@@ -702,33 +703,108 @@ async fn list_models_returns_allowlist() {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     let virtual_key = body_to_json(key_resp.into_body()).await["key"]
         .as_str()
-        .unwrap()
+        .or_fail()
         .to_string();
 
     let resp = app
         .oneshot(auth_request("GET", "/v1/models", &virtual_key, None))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(resp.status(), StatusCode::OK);
     let body = body_to_json(resp.into_body()).await;
     let ids: Vec<_> = body["data"]
         .as_array()
-        .unwrap()
+        .or_fail()
         .iter()
-        .map(|m| m["id"].as_str().unwrap())
+        .map(|m| m["id"].as_str().or_fail())
         .collect();
     assert!(ids.contains(&"openai:gpt-4o-mini"));
-    assert!(ids.contains(&"anthropic:*"));
+    assert!(
+        ids.iter().all(|id| !id.contains('*')),
+        "model list must not contain globs: {ids:?}"
+    );
     let embedding = body["data"]
         .as_array()
-        .unwrap()
+        .or_fail()
         .iter()
         .find(|model| model["id"] == "openai:embedding:text-embedding-3-small")
-        .unwrap();
+        .or_fail();
     assert_eq!(embedding["capabilities"], json!(["embedding"]));
+}
+
+#[tokio::test]
+async fn list_models_expands_provider_glob_to_catalog_ids() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [
+                { "id": "claude-sonnet-4-6", "object": "model" },
+                { "id": "claude-opus-4-6", "object": "model" }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().or_fail();
+    let state = test_state_with_provider(
+        MASTER_KEY,
+        &dir.path().join("gw.db"),
+        ProviderId::Anthropic,
+        &server.uri(),
+        "sk-ant-test",
+    );
+    let app = router(state);
+
+    app.clone()
+        .oneshot(auth_request(
+            "POST",
+            "/v1/users",
+            MASTER_KEY,
+            Some(json!({ "user_id": "user-1" })),
+        ))
+        .await
+        .or_fail();
+
+    let key_resp = app
+        .clone()
+        .oneshot(auth_request(
+            "POST",
+            "/v1/keys",
+            MASTER_KEY,
+            Some(json!({
+                "user_id": "user-1",
+                "allowed_models": ["anthropic:*"]
+            })),
+        ))
+        .await
+        .or_fail();
+    let virtual_key = body_to_json(key_resp.into_body()).await["key"]
+        .as_str()
+        .or_fail()
+        .to_string();
+
+    let resp = app
+        .oneshot(auth_request("GET", "/v1/models", &virtual_key, None))
+        .await
+        .or_fail();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_to_json(resp.into_body()).await;
+    let ids: Vec<_> = body["data"]
+        .as_array()
+        .or_fail()
+        .iter()
+        .map(|m| m["id"].as_str().or_fail())
+        .collect();
+    assert!(ids.contains(&"anthropic:claude-sonnet-4-6"));
+    assert!(ids.contains(&"anthropic:claude-opus-4-6"));
+    assert!(
+        ids.iter().all(|id| !id.contains('*')),
+        "model list must not contain globs: {ids:?}"
+    );
 }
 
 #[tokio::test]
@@ -745,7 +821,7 @@ async fn list_models_fetches_upstream_for_master_key() {
         .mount(&server)
         .await;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let state = test_state_with_openai(
         MASTER_KEY,
         &dir.path().join("gw.db"),
@@ -757,12 +833,12 @@ async fn list_models_fetches_upstream_for_master_key() {
     let resp = app
         .oneshot(auth_request("GET", "/v1/models", MASTER_KEY, None))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(resp.status(), StatusCode::OK);
     let body = body_to_json(resp.into_body()).await;
     let ids: Vec<_> = body["data"]
         .as_array()
-        .unwrap()
+        .or_fail()
         .iter()
         .filter_map(|m| m["id"].as_str())
         .collect();
@@ -782,7 +858,7 @@ async fn model_catalog_is_cached_until_refresh() {
         .mount(&server)
         .await;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let state = test_state_with_openai(
         MASTER_KEY,
         &dir.path().join("gw.db"),
@@ -795,7 +871,7 @@ async fn model_catalog_is_cached_until_refresh() {
         .clone()
         .oneshot(auth_request("GET", "/v1/models", MASTER_KEY, None))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(first.status(), StatusCode::OK);
     let first_body = body_to_json(first.into_body()).await;
     assert_eq!(first_body["data"][0]["id"], "openai:gpt-4o-mini");
@@ -805,7 +881,7 @@ async fn model_catalog_is_cached_until_refresh() {
         .clone()
         .oneshot(auth_request("GET", "/v1/models", MASTER_KEY, None))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(second.status(), StatusCode::OK);
     assert_eq!(upstream_model_fetches(&server).await, 1);
 
@@ -817,7 +893,7 @@ async fn model_catalog_is_cached_until_refresh() {
             Some(json!({ "user_id": "user-1" })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     let key_resp = app
         .clone()
         .oneshot(auth_request(
@@ -830,10 +906,10 @@ async fn model_catalog_is_cached_until_refresh() {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     let virtual_key = body_to_json(key_resp.into_body()).await["key"]
         .as_str()
-        .unwrap()
+        .or_fail()
         .to_string();
     let denied = app
         .clone()
@@ -844,14 +920,14 @@ async fn model_catalog_is_cached_until_refresh() {
             None,
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(denied.status(), StatusCode::FORBIDDEN);
     assert_eq!(upstream_model_fetches(&server).await, 1);
 
     let refreshed = app
         .oneshot(auth_request("POST", "/v1/models/refresh", MASTER_KEY, None))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(refreshed.status(), StatusCode::OK);
     let body = body_to_json(refreshed.into_body()).await;
     assert_eq!(body["data"][0]["id"], "openai:gpt-4o-mini");
@@ -863,7 +939,7 @@ async fn upstream_model_fetches(server: &MockServer) -> usize {
     server
         .received_requests()
         .await
-        .unwrap()
+        .or_fail()
         .into_iter()
         .filter(|request| request.url.path() == "/v1/models")
         .count()
@@ -886,7 +962,7 @@ async fn list_models_enriches_literal_allowlist_windows() {
         .mount(&server)
         .await;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let state = test_state_with_provider(
         MASTER_KEY,
         &dir.path().join("gw.db"),
@@ -904,7 +980,7 @@ async fn list_models_enriches_literal_allowlist_windows() {
             Some(json!({ "user_id": "user-literal" })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     let key_resp = app
         .clone()
         .oneshot(auth_request(
@@ -917,19 +993,19 @@ async fn list_models_enriches_literal_allowlist_windows() {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     let virtual_key = body_to_json(key_resp.into_body()).await["key"]
         .as_str()
-        .unwrap()
+        .or_fail()
         .to_string();
 
     let resp = app
         .oneshot(auth_request("GET", "/v1/models", &virtual_key, None))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(resp.status(), StatusCode::OK);
     let body = body_to_json(resp.into_body()).await;
-    let models = body["data"].as_array().unwrap();
+    let models = body["data"].as_array().or_fail();
     assert_eq!(models.len(), 1);
     assert_eq!(models[0]["id"], "openrouter:deepseek/deepseek-v4.1-flash");
     assert_eq!(models[0]["context_length"], 1_048_576);
@@ -937,7 +1013,7 @@ async fn list_models_enriches_literal_allowlist_windows() {
 
 #[tokio::test]
 async fn health_endpoints_work() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let state = test_state(MASTER_KEY, &dir.path().join("gw.db"));
     let app = router(state);
 
@@ -947,10 +1023,10 @@ async fn health_endpoints_work() {
             Request::builder()
                 .uri("/health")
                 .body(Body::empty())
-                .unwrap(),
+                .or_fail(),
         )
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(live.status(), StatusCode::OK);
 
     let ready = app
@@ -958,16 +1034,16 @@ async fn health_endpoints_work() {
             Request::builder()
                 .uri("/health/ready")
                 .body(Body::empty())
-                .unwrap(),
+                .or_fail(),
         )
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(ready.status(), StatusCode::OK);
 }
 
 #[tokio::test]
 async fn update_user_profile_does_not_deadlock() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let state = test_state(MASTER_KEY, &dir.path().join("gw.db"));
     let app = router(state);
 
@@ -979,7 +1055,7 @@ async fn update_user_profile_does_not_deadlock() {
             Some(json!({ "user_id": "budget-user", "alias": "Budget User" })),
         ))
         .await
-        .unwrap();
+        .or_fail();
 
     let budget = app
         .clone()
@@ -990,11 +1066,11 @@ async fn update_user_profile_does_not_deadlock() {
             Some(json!({ "max_budget": 50.0, "duration_sec": 2592000, "enforce": true })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(budget.status(), StatusCode::OK);
     let budget_id = body_to_json(budget.into_body()).await["id"]
         .as_str()
-        .unwrap()
+        .or_fail()
         .to_string();
 
     let profile = app
@@ -1011,11 +1087,11 @@ async fn update_user_profile_does_not_deadlock() {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(profile.status(), StatusCode::OK);
     let profile_id = body_to_json(profile.into_body()).await["id"]
         .as_str()
-        .unwrap()
+        .or_fail()
         .to_string();
 
     let update = app
@@ -1027,7 +1103,7 @@ async fn update_user_profile_does_not_deadlock() {
             Some(json!({ "profile_id": profile_id })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(update.status(), StatusCode::OK);
     let user = body_to_json(update.into_body()).await;
     assert_eq!(user["profile_id"].as_str(), Some(profile_id.as_str()));
@@ -1038,13 +1114,13 @@ async fn update_user_profile_does_not_deadlock() {
         .clone()
         .oneshot(auth_request("GET", "/v1/users", MASTER_KEY, None))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(list.status(), StatusCode::OK);
 }
 
 #[tokio::test]
 async fn delete_user_removes_keys() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let state = test_state(MASTER_KEY, &dir.path().join("gw.db"));
     let app = router(state.clone());
 
@@ -1056,7 +1132,7 @@ async fn delete_user_removes_keys() {
             Some(json!({ "user_id": "delete-me", "alias": "Gone" })),
         ))
         .await
-        .unwrap();
+        .or_fail();
 
     let key_resp = app
         .clone()
@@ -1070,11 +1146,11 @@ async fn delete_user_removes_keys() {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(key_resp.status(), StatusCode::OK);
     let key_id = body_to_json(key_resp.into_body()).await["id"]
         .as_str()
-        .unwrap()
+        .or_fail()
         .to_string();
 
     let delete = app
@@ -1086,7 +1162,7 @@ async fn delete_user_removes_keys() {
             None,
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(delete.status(), StatusCode::OK);
     let body = body_to_json(delete.into_body()).await;
     assert_eq!(body["deleted"].as_str(), Some("delete-me"));
@@ -1096,10 +1172,10 @@ async fn delete_user_removes_keys() {
         .clone()
         .oneshot(auth_request("GET", "/v1/users", MASTER_KEY, None))
         .await
-        .unwrap();
+        .or_fail();
     let users = body_to_json(list_users.into_body()).await["users"]
         .as_array()
-        .unwrap()
+        .or_fail()
         .clone();
     assert!(!users.iter().any(|u| u["id"].as_str() == Some("delete-me")));
 
@@ -1107,10 +1183,10 @@ async fn delete_user_removes_keys() {
         .clone()
         .oneshot(auth_request("GET", "/v1/keys", MASTER_KEY, None))
         .await
-        .unwrap();
+        .or_fail();
     let keys = body_to_json(list_keys.into_body()).await["keys"]
         .as_array()
-        .unwrap()
+        .or_fail()
         .clone();
     assert!(
         !keys
@@ -1127,13 +1203,13 @@ async fn delete_user_removes_keys() {
             None,
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(missing.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
 async fn patch_missing_key_returns_not_found() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let state = test_state(MASTER_KEY, &dir.path().join("gw.db"));
     let app = router(state);
 
@@ -1145,7 +1221,7 @@ async fn patch_missing_key_returns_not_found() {
             Some(json!({ "allowed_models": ["openai:*"] })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     let body = body_to_json(resp.into_body()).await;
     assert!(
@@ -1174,7 +1250,7 @@ async fn virtual_key_streaming_completion_logs_usage() {
         .mount(&server)
         .await;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let state = test_state_with_openai(
         MASTER_KEY,
         &dir.path().join("gw.db"),
@@ -1191,7 +1267,7 @@ async fn virtual_key_streaming_completion_logs_usage() {
             Some(json!({ "user_id": "stream-user", "alias": "Stream" })),
         ))
         .await
-        .unwrap();
+        .or_fail();
 
     let key_resp = app
         .clone()
@@ -1206,9 +1282,9 @@ async fn virtual_key_streaming_completion_logs_usage() {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     let key_json = body_to_json(key_resp.into_body()).await;
-    let virtual_key = key_json["key"].as_str().unwrap();
+    let virtual_key = key_json["key"].as_str().or_fail();
 
     let resp = app
         .clone()
@@ -1223,11 +1299,11 @@ async fn virtual_key_streaming_completion_logs_usage() {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(resp.status(), StatusCode::OK);
     let _ = body_to_json(resp.into_body()).await;
 
-    let usage = state.db.list_usage(None, None, 10).unwrap();
+    let usage = state.db.list_usage(None, None, 10).or_fail();
     assert_eq!(usage.len(), 1);
     assert_eq!(usage[0].prompt_tokens, 7);
     assert_eq!(usage[0].completion_tokens, 3);
@@ -1238,39 +1314,39 @@ async fn virtual_key_streaming_completion_logs_usage() {
 async fn remote_client_admin_commands() {
     use superglue::gateway::remote::RemoteClient;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let state = test_state(MASTER_KEY, &dir.path().join("remote-cli.db"));
     let app = router(state);
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.or_fail();
+    let addr = listener.local_addr().or_fail();
     tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
+        axum::serve(listener, app).await.or_fail();
     });
 
-    let client = RemoteClient::new(&format!("http://{addr}"), MASTER_KEY).unwrap();
+    let client = RemoteClient::new(&format!("http://{addr}"), MASTER_KEY).or_fail();
     let user = client
         .create_user("remote-user", Some("Remote"), None)
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(user.id, "remote-user");
 
-    let users = client.list_users().await.unwrap();
+    let users = client.list_users().await.or_fail();
     assert!(users.iter().any(|u| u.id == "remote-user"));
 
-    let budget = client.create_budget(25.0, 86_400, true).await.unwrap();
+    let budget = client.create_budget(25.0, 86_400, true).await.or_fail();
     assert!(budget.max_budget > 0.0);
 
-    let keys = client.list_keys().await.unwrap();
+    let keys = client.list_keys().await.or_fail();
     assert!(keys.is_empty());
 
-    let models = client.list_models(MASTER_KEY).await.unwrap();
+    let models = client.list_models(MASTER_KEY).await.or_fail();
     assert!(models.is_empty() || !models.is_empty()); // env may supply provider keys
 }
 
 #[tokio::test]
 async fn profile_crud_budget_sync_and_key_inheritance() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let state = test_state(MASTER_KEY, &dir.path().join("profiles.db"));
     let app = router(state);
 
@@ -1283,11 +1359,11 @@ async fn profile_crud_budget_sync_and_key_inheritance() {
             Some(json!({ "max_budget": 15.0, "duration_sec": 3600, "enforce": true })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(budget.status(), StatusCode::OK);
     let budget_id = body_to_json(budget.into_body()).await["id"]
         .as_str()
-        .unwrap()
+        .or_fail()
         .to_string();
 
     let profile = app
@@ -1305,20 +1381,20 @@ async fn profile_crud_budget_sync_and_key_inheritance() {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(profile.status(), StatusCode::OK);
     let profile_body = body_to_json(profile.into_body()).await;
-    let profile_id = profile_body["id"].as_str().unwrap().to_string();
+    let profile_id = profile_body["id"].as_str().or_fail().to_string();
     assert_eq!(profile_body["name"], "default");
 
     let listed = app
         .clone()
         .oneshot(auth_request("GET", "/v1/profiles", MASTER_KEY, None))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(listed.status(), StatusCode::OK);
     let listed_body = body_to_json(listed.into_body()).await;
-    assert_eq!(listed_body["profiles"].as_array().unwrap().len(), 1);
+    assert_eq!(listed_body["profiles"].as_array().or_fail().len(), 1);
 
     let user = app
         .clone()
@@ -1329,7 +1405,7 @@ async fn profile_crud_budget_sync_and_key_inheritance() {
             Some(json!({ "user_id": "profiled", "profile_id": profile_id })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(user.status(), StatusCode::OK);
     let user_body = body_to_json(user.into_body()).await;
     assert_eq!(user_body["profile_id"], profile_id);
@@ -1344,10 +1420,10 @@ async fn profile_crud_budget_sync_and_key_inheritance() {
             Some(json!({ "max_budget": 40.0, "duration_sec": 3600, "enforce": true })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     let budget2_id = body_to_json(budget2.into_body()).await["id"]
         .as_str()
-        .unwrap()
+        .or_fail()
         .to_string();
 
     let patched = app
@@ -1359,21 +1435,21 @@ async fn profile_crud_budget_sync_and_key_inheritance() {
             Some(json!({ "budget_id": budget2_id })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(patched.status(), StatusCode::OK);
 
     let users = app
         .clone()
         .oneshot(auth_request("GET", "/v1/users", MASTER_KEY, None))
         .await
-        .unwrap();
+        .or_fail();
     let users_body = body_to_json(users.into_body()).await;
     let profiled = users_body["users"]
         .as_array()
-        .unwrap()
+        .or_fail()
         .iter()
         .find(|u| u["id"] == "profiled")
-        .unwrap();
+        .or_fail();
     assert_eq!(profiled["budget_id"], budget2_id);
 
     let inherited_key = app
@@ -1385,10 +1461,10 @@ async fn profile_crud_budget_sync_and_key_inheritance() {
             Some(json!({ "user_id": "profiled", "name": "from-profile" })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(inherited_key.status(), StatusCode::OK);
     let inherited_body = body_to_json(inherited_key.into_body()).await;
-    let models = inherited_body["allowed_models"].as_array().unwrap();
+    let models = inherited_body["allowed_models"].as_array().or_fail();
     assert!(models.iter().any(|m| m == "openai:*"));
     assert!(models.iter().any(|m| m == "anthropic:*"));
 
@@ -1396,11 +1472,11 @@ async fn profile_crud_budget_sync_and_key_inheritance() {
         .clone()
         .oneshot(auth_request("GET", "/v1/keys", MASTER_KEY, None))
         .await
-        .unwrap();
+        .or_fail();
     let keys_body = body_to_json(keys.into_body()).await;
-    let key = keys_body["keys"].as_array().unwrap()[0].clone();
+    let key = keys_body["keys"].as_array().or_fail()[0].clone();
     let meta: serde_json::Value =
-        serde_json::from_str(key["metadata_json"].as_str().unwrap()).unwrap();
+        serde_json::from_str(key["metadata_json"].as_str().or_fail()).or_fail();
     assert_eq!(meta["max_reasoning_effort"], "medium");
 
     let explicit_key = app
@@ -1416,7 +1492,7 @@ async fn profile_crud_budget_sync_and_key_inheritance() {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(explicit_key.status(), StatusCode::OK);
     let explicit_body = body_to_json(explicit_key.into_body()).await;
     assert_eq!(
@@ -1433,7 +1509,7 @@ async fn profile_crud_budget_sync_and_key_inheritance() {
             None,
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(deleted.status(), StatusCode::OK);
     let deleted_body = body_to_json(deleted.into_body()).await;
     assert_eq!(deleted_body["users_cleared"].as_u64(), Some(1));
@@ -1442,21 +1518,21 @@ async fn profile_crud_budget_sync_and_key_inheritance() {
         .clone()
         .oneshot(auth_request("GET", "/v1/users", MASTER_KEY, None))
         .await
-        .unwrap();
+        .or_fail();
     let users_after_body = body_to_json(users_after.into_body()).await;
     let profiled_after = users_after_body["users"]
         .as_array()
-        .unwrap()
+        .or_fail()
         .iter()
         .find(|u| u["id"] == "profiled")
-        .unwrap();
+        .or_fail();
     assert!(profiled_after["profile_id"].is_null());
     assert!(profiled_after["budget_id"].is_null());
 }
 
 #[tokio::test]
 async fn budget_update_and_delete_via_admin_api() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let state = test_state(MASTER_KEY, &dir.path().join("budget-crud.db"));
     let app = router(state);
 
@@ -1469,11 +1545,11 @@ async fn budget_update_and_delete_via_admin_api() {
             Some(json!({ "max_budget": 10.0, "duration_sec": 3600, "enforce": true })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(create.status(), StatusCode::OK);
     let budget_id = body_to_json(create.into_body()).await["id"]
         .as_str()
-        .unwrap()
+        .or_fail()
         .to_string();
 
     let updated = app
@@ -1485,7 +1561,7 @@ async fn budget_update_and_delete_via_admin_api() {
             Some(json!({ "max_budget": 20.0, "enforce": false })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(updated.status(), StatusCode::OK);
     let updated_body = body_to_json(updated.into_body()).await;
     assert_eq!(updated_body["max_budget"].as_f64(), Some(20.0));
@@ -1505,11 +1581,11 @@ async fn budget_update_and_delete_via_admin_api() {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(profile.status(), StatusCode::OK);
     let profile_id = body_to_json(profile.into_body()).await["id"]
         .as_str()
-        .unwrap()
+        .or_fail()
         .to_string();
 
     let user = app
@@ -1521,7 +1597,7 @@ async fn budget_update_and_delete_via_admin_api() {
             Some(json!({ "user_id": "budget-assignee", "profile_id": profile_id })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(user.status(), StatusCode::OK);
 
     let deleted = app
@@ -1533,7 +1609,7 @@ async fn budget_update_and_delete_via_admin_api() {
             None,
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(deleted.status(), StatusCode::OK);
     let deleted_body = body_to_json(deleted.into_body()).await;
     assert_eq!(deleted_body["users_cleared"].as_u64(), Some(1));
@@ -1541,7 +1617,7 @@ async fn budget_update_and_delete_via_admin_api() {
 
 #[tokio::test]
 async fn clearing_user_profile_clears_budget() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let state = test_state(MASTER_KEY, &dir.path().join("budget-clear.db"));
     let app = router(state);
 
@@ -1554,10 +1630,10 @@ async fn clearing_user_profile_clears_budget() {
             Some(json!({ "max_budget": 5.0, "duration_sec": 3600, "enforce": true })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     let budget_id = body_to_json(budget.into_body()).await["id"]
         .as_str()
-        .unwrap()
+        .or_fail()
         .to_string();
 
     let profile = app
@@ -1574,10 +1650,10 @@ async fn clearing_user_profile_clears_budget() {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     let profile_id = body_to_json(profile.into_body()).await["id"]
         .as_str()
-        .unwrap()
+        .or_fail()
         .to_string();
 
     app.clone()
@@ -1588,7 +1664,7 @@ async fn clearing_user_profile_clears_budget() {
             Some(json!({ "user_id": "u-clear", "profile_id": profile_id })),
         ))
         .await
-        .unwrap();
+        .or_fail();
 
     let cleared = app
         .clone()
@@ -1599,7 +1675,7 @@ async fn clearing_user_profile_clears_budget() {
             Some(json!({ "profile_id": null })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(cleared.status(), StatusCode::OK);
     let body = body_to_json(cleared.into_body()).await;
     assert!(body["profile_id"].is_null());
@@ -1608,7 +1684,7 @@ async fn clearing_user_profile_clears_budget() {
 
 #[tokio::test]
 async fn usage_summary_returns_totals() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let state = test_state(MASTER_KEY, &dir.path().join("usage-summary.db"));
     let app = router(state.clone());
 
@@ -1620,7 +1696,7 @@ async fn usage_summary_returns_totals() {
             Some(json!({ "user_id": "u-sum" })),
         ))
         .await
-        .unwrap();
+        .or_fail();
 
     state
         .db
@@ -1636,7 +1712,7 @@ async fn usage_summary_returns_totals() {
             })
         })
         .await
-        .unwrap();
+        .or_fail();
 
     let resp = app
         .clone()
@@ -1647,11 +1723,11 @@ async fn usage_summary_returns_totals() {
             None,
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(resp.status(), StatusCode::OK);
     let body = body_to_json(resp.into_body()).await;
     assert_eq!(body["totals"]["requests"].as_u64(), Some(1));
-    assert!(body["totals"]["cost_usd"].as_f64().unwrap() > 0.0);
+    assert!(body["totals"]["cost_usd"].as_f64().or_fail() > 0.0);
 }
 
 fn multipart_request(
@@ -1686,7 +1762,7 @@ fn multipart_request(
             format!("multipart/form-data; boundary={boundary}"),
         )
         .body(Body::from(body))
-        .unwrap()
+        .or_fail()
 }
 
 async fn setup_virtual_key(app: axum::Router, allowed_models: &[&str]) -> String {
@@ -1698,7 +1774,7 @@ async fn setup_virtual_key(app: axum::Router, allowed_models: &[&str]) -> String
             Some(json!({ "user_id": "user-1", "alias": "Alice" })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     let key_resp = app
         .oneshot(auth_request(
             "POST",
@@ -1711,10 +1787,10 @@ async fn setup_virtual_key(app: axum::Router, allowed_models: &[&str]) -> String
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     body_to_json(key_resp.into_body()).await["key"]
         .as_str()
-        .unwrap()
+        .or_fail()
         .to_string()
 }
 
@@ -1730,7 +1806,7 @@ async fn virtual_key_proxies_audio_transcriptions() {
         .mount(&server)
         .await;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let state = test_state_with_openai(
         MASTER_KEY,
         &dir.path().join("gw.db"),
@@ -1749,7 +1825,7 @@ async fn virtual_key_proxies_audio_transcriptions() {
             b"RIFF",
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(resp.status(), StatusCode::OK);
     let body = body_to_json(resp.into_body()).await;
     assert_eq!(body["text"], "hello");
@@ -1757,7 +1833,7 @@ async fn virtual_key_proxies_audio_transcriptions() {
 
 #[tokio::test]
 async fn audio_transcription_rejects_unsupported_provider() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let state = test_state(MASTER_KEY, &dir.path().join("gw.db"));
     let app = router(state);
     let virtual_key = setup_virtual_key(app.clone(), &["anthropic:*"]).await;
@@ -1771,13 +1847,13 @@ async fn audio_transcription_rejects_unsupported_provider() {
             b"RIFF",
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
 async fn audio_transcription_enforces_model_allowlist() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let state = test_state(MASTER_KEY, &dir.path().join("gw.db"));
     let app = router(state);
     let virtual_key = setup_virtual_key(app.clone(), &["openai:gpt-4o-mini"]).await;
@@ -1791,7 +1867,7 @@ async fn audio_transcription_enforces_model_allowlist() {
             b"RIFF",
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 }
 
@@ -1809,7 +1885,7 @@ async fn virtual_key_proxies_xai_file_transcription() {
         .mount(&server)
         .await;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let state = test_state_with_provider(
         MASTER_KEY,
         &dir.path().join("gw.db"),
@@ -1829,7 +1905,7 @@ async fn virtual_key_proxies_xai_file_transcription() {
             b"RIFF",
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(resp.status(), StatusCode::OK);
     let body = body_to_json(resp.into_body()).await;
     assert_eq!(body["text"], "hello");
@@ -1841,7 +1917,7 @@ async fn virtual_key_proxies_xai_file_transcription() {
 
 #[tokio::test]
 async fn xai_file_transcription_enforces_model_allowlist() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let state = test_state(MASTER_KEY, &dir.path().join("gw.db"));
     let app = router(state);
     let virtual_key = setup_virtual_key(app.clone(), &["openai:*"]).await;
@@ -1855,7 +1931,7 @@ async fn xai_file_transcription_enforces_model_allowlist() {
             b"RIFF",
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 }
 
@@ -1882,7 +1958,7 @@ async fn virtual_key_proxies_embeddings() {
         .mount(&server)
         .await;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let state = test_state_with_openai(
         MASTER_KEY,
         &dir.path().join("gw.db"),
@@ -1905,7 +1981,7 @@ async fn virtual_key_proxies_embeddings() {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
 
     assert_eq!(response.status(), StatusCode::OK);
     let body = body_to_json(response.into_body()).await;
@@ -1927,7 +2003,7 @@ async fn virtual_key_proxies_bedrock_embeddings_through_invoke_model() {
         .mount(&server)
         .await;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let state = test_state_with_provider(
         MASTER_KEY,
         &dir.path().join("gw.db"),
@@ -1953,7 +2029,7 @@ async fn virtual_key_proxies_bedrock_embeddings_through_invoke_model() {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
 
     assert_eq!(response.status(), StatusCode::OK);
     let body = body_to_json(response.into_body()).await;
@@ -1966,7 +2042,7 @@ async fn virtual_key_proxies_bedrock_embeddings_through_invoke_model() {
 #[tokio::test]
 async fn embedding_model_is_rejected_by_chat() {
     let server = MockServer::start().await;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let state = test_state_with_openai(
         MASTER_KEY,
         &dir.path().join("gw.db"),
@@ -1988,14 +2064,14 @@ async fn embedding_model_is_rejected_by_chat() {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
 
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
 async fn embeddings_reject_unsupported_provider() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let state = test_state(MASTER_KEY, &dir.path().join("gw.db"));
     let app = router(state);
     let virtual_key = setup_virtual_key(app.clone(), &["anthropic:*"]).await;
@@ -2011,14 +2087,14 @@ async fn embeddings_reject_unsupported_provider() {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
 
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
 async fn embeddings_enforce_model_allowlist() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let state = test_state(MASTER_KEY, &dir.path().join("gw.db"));
     let app = router(state);
     let virtual_key = setup_virtual_key(app.clone(), &["openai:gpt-4o-mini"]).await;
@@ -2034,7 +2110,7 @@ async fn embeddings_enforce_model_allowlist() {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
 
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
 }
@@ -2061,7 +2137,7 @@ async fn logs_inline_billed_cost_for_chat() {
         .mount(&server)
         .await;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let state = test_state_with_openai(
         MASTER_KEY,
         &dir.path().join("gw.db"),
@@ -2082,10 +2158,10 @@ async fn logs_inline_billed_cost_for_chat() {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(resp.status(), StatusCode::OK);
 
-    let usage = state.db.list_usage(None, None, 10).unwrap();
+    let usage = state.db.list_usage(None, None, 10).or_fail();
     assert_eq!(usage.len(), 1);
     assert!((usage[0].cost_usd - 0.0123).abs() < 1e-9);
 }
@@ -2112,7 +2188,7 @@ async fn logs_inline_billed_cost_for_responses() {
         .mount(&server)
         .await;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let state = test_state_with_openai(
         MASTER_KEY,
         &dir.path().join("gw.db"),
@@ -2133,10 +2209,10 @@ async fn logs_inline_billed_cost_for_responses() {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(resp.status(), StatusCode::OK);
 
-    let usage = state.db.list_usage(None, None, 10).unwrap();
+    let usage = state.db.list_usage(None, None, 10).or_fail();
     assert_eq!(usage.len(), 1);
     assert!((usage[0].cost_usd - 0.0123).abs() < 1e-9);
 }
@@ -2159,7 +2235,7 @@ async fn logs_inline_billed_cost_for_streaming_chat() {
         .mount(&server)
         .await;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let state = test_state_with_openai(
         MASTER_KEY,
         &dir.path().join("gw.db"),
@@ -2181,11 +2257,11 @@ async fn logs_inline_billed_cost_for_streaming_chat() {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(resp.status(), StatusCode::OK);
-    let _ = resp.into_body().collect().await.unwrap();
+    let _ = resp.into_body().collect().await.or_fail();
 
-    let usage = state.db.list_usage(None, None, 10).unwrap();
+    let usage = state.db.list_usage(None, None, 10).or_fail();
     assert_eq!(usage.len(), 1);
     assert!((usage[0].cost_usd - 0.0123).abs() < 1e-9);
 }
@@ -2220,7 +2296,7 @@ async fn generation_total_cost_overrides_inline_cost() {
         .mount(&server)
         .await;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let state = test_state_with_provider(
         MASTER_KEY,
         &dir.path().join("gw.db"),
@@ -2243,10 +2319,10 @@ async fn generation_total_cost_overrides_inline_cost() {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(resp.status(), StatusCode::OK);
 
-    let usage = state.db.list_usage(None, None, 10).unwrap();
+    let usage = state.db.list_usage(None, None, 10).or_fail();
     assert_eq!(usage.len(), 1);
     assert!((usage[0].cost_usd - 0.04).abs() < 1e-9);
 }
@@ -2288,7 +2364,7 @@ async fn generation_404_retries_then_succeeds() {
         .mount(&server)
         .await;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let state = test_state_with_provider(
         MASTER_KEY,
         &dir.path().join("gw.db"),
@@ -2311,10 +2387,10 @@ async fn generation_404_retries_then_succeeds() {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(resp.status(), StatusCode::OK);
 
-    let usage = state.db.list_usage(None, None, 10).unwrap();
+    let usage = state.db.list_usage(None, None, 10).or_fail();
     assert_eq!(usage.len(), 1);
     assert!((usage[0].cost_usd - 0.04).abs() < 1e-9);
 }
@@ -2347,7 +2423,7 @@ async fn generation_failure_keeps_inline_cost() {
         .mount(&server)
         .await;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let state = test_state_with_provider(
         MASTER_KEY,
         &dir.path().join("gw.db"),
@@ -2370,17 +2446,17 @@ async fn generation_failure_keeps_inline_cost() {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(resp.status(), StatusCode::OK);
 
-    let usage = state.db.list_usage(None, None, 10).unwrap();
+    let usage = state.db.list_usage(None, None, 10).or_fail();
     assert_eq!(usage.len(), 1);
     assert!((usage[0].cost_usd - 0.01).abs() < 1e-9);
 }
 
 #[tokio::test]
 async fn delete_zero_cost_usage_keeps_billed_rows() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let state = test_state(MASTER_KEY, &dir.path().join("prune-zero.db"));
     let app = router(state.clone());
 
@@ -2392,7 +2468,7 @@ async fn delete_zero_cost_usage_keeps_billed_rows() {
             Some(json!({ "user_id": "u-prune" })),
         ))
         .await
-        .unwrap();
+        .or_fail();
 
     state
         .db
@@ -2417,7 +2493,7 @@ async fn delete_zero_cost_usage_keeps_billed_rows() {
             })
         })
         .await
-        .unwrap();
+        .or_fail();
 
     let resp = app
         .clone()
@@ -2428,12 +2504,12 @@ async fn delete_zero_cost_usage_keeps_billed_rows() {
             None,
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(resp.status(), StatusCode::OK);
     let body = body_to_json(resp.into_body()).await;
     assert_eq!(body["deleted"].as_u64(), Some(1));
 
-    let usage = state.db.list_usage(None, None, 10).unwrap();
+    let usage = state.db.list_usage(None, None, 10).or_fail();
     assert_eq!(usage.len(), 1);
     assert_eq!(usage[0].request_id.as_deref(), Some("keep-1"));
     assert!((usage[0].cost_usd - 0.01).abs() < 1e-9);
@@ -2452,7 +2528,7 @@ async fn systemone_virtual_key_proxies_and_logs_usage() {
         .mount(&server)
         .await;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let state = test_state_with_provider(
         MASTER_KEY,
         &dir.path().join("gw.db"),
@@ -2470,7 +2546,7 @@ async fn systemone_virtual_key_proxies_and_logs_usage() {
             Some(json!({ "user_id": "user-1", "alias": "Alice" })),
         ))
         .await
-        .unwrap();
+        .or_fail();
 
     let key_resp = app
         .clone()
@@ -2485,10 +2561,10 @@ async fn systemone_virtual_key_proxies_and_logs_usage() {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     let virtual_key = body_to_json(key_resp.into_body()).await["key"]
         .as_str()
-        .unwrap()
+        .or_fail()
         .to_string();
 
     let resp = app
@@ -2509,12 +2585,12 @@ async fn systemone_virtual_key_proxies_and_logs_usage() {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(resp.status(), StatusCode::OK);
     let body = body_to_json(resp.into_body()).await;
     assert_eq!(body["answers"]["is_urgent"]["noul"], 0.9);
 
-    let usage = state.db.list_usage(None, None, 10).unwrap();
+    let usage = state.db.list_usage(None, None, 10).or_fail();
     assert_eq!(usage.len(), 1);
     assert_eq!(usage[0].user_id, "user-1");
     assert_eq!(usage[0].prompt_tokens, 20);
@@ -2523,7 +2599,7 @@ async fn systemone_virtual_key_proxies_and_logs_usage() {
 
 #[tokio::test]
 async fn systemone_allowlist_rejects_other_model() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let state = test_state_with_provider(
         MASTER_KEY,
         &dir.path().join("gw.db"),
@@ -2541,7 +2617,7 @@ async fn systemone_allowlist_rejects_other_model() {
             Some(json!({ "user_id": "user-1", "alias": "Alice" })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     let key_resp = app
         .clone()
         .oneshot(auth_request(
@@ -2555,10 +2631,10 @@ async fn systemone_allowlist_rejects_other_model() {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     let virtual_key = body_to_json(key_resp.into_body()).await["key"]
         .as_str()
-        .unwrap()
+        .or_fail()
         .to_string();
 
     let resp = app
@@ -2575,13 +2651,13 @@ async fn systemone_allowlist_rejects_other_model() {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]
 async fn chat_rejects_typesafe_model() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let state = test_state_with_provider(
         MASTER_KEY,
         &dir.path().join("gw.db"),
@@ -2599,7 +2675,7 @@ async fn chat_rejects_typesafe_model() {
             Some(json!({ "user_id": "user-1", "alias": "Alice" })),
         ))
         .await
-        .unwrap();
+        .or_fail();
 
     let resp = app
         .oneshot(auth_request(
@@ -2613,7 +2689,7 @@ async fn chat_rejects_typesafe_model() {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     let body = body_to_json(resp.into_body()).await;
     let message = body["error"]["message"].as_str().unwrap_or_default();
@@ -2640,7 +2716,7 @@ async fn profile_route_serves_the_step_and_ignores_the_key_allowlist() {
         .mount(&server)
         .await;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let state = test_state_with_openai(
         MASTER_KEY,
         &dir.path().join("route.db"),
@@ -2664,10 +2740,10 @@ async fn profile_route_serves_the_step_and_ignores_the_key_allowlist() {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(profile.status(), StatusCode::OK);
     let profile_body = body_to_json(profile.into_body()).await;
-    let profile_id = profile_body["id"].as_str().unwrap();
+    let profile_id = profile_body["id"].as_str().or_fail();
     assert_eq!(profile_body["routes"][0]["model"], "openai:gpt-5");
     assert_eq!(profile_body["routes"][0]["reasoning_effort"], "high");
 
@@ -2679,7 +2755,7 @@ async fn profile_route_serves_the_step_and_ignores_the_key_allowlist() {
             Some(json!({ "user_id": "routed", "profile_id": profile_id })),
         ))
         .await
-        .unwrap();
+        .or_fail();
 
     let key_resp = app
         .clone()
@@ -2694,23 +2770,23 @@ async fn profile_route_serves_the_step_and_ignores_the_key_allowlist() {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(key_resp.status(), StatusCode::OK);
     let virtual_key = body_to_json(key_resp.into_body()).await["key"]
         .as_str()
-        .unwrap()
+        .or_fail()
         .to_string();
 
     let models = app
         .clone()
         .oneshot(auth_request("GET", "/v1/models", &virtual_key, None))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(models.status(), StatusCode::OK);
     let models_body = body_to_json(models.into_body()).await;
     let ids: Vec<_> = models_body["data"]
         .as_array()
-        .unwrap()
+        .or_fail()
         .iter()
         .filter_map(|row| row["id"].as_str())
         .collect();
@@ -2728,7 +2804,7 @@ async fn profile_route_serves_the_step_and_ignores_the_key_allowlist() {
             })),
         ))
         .await
-        .unwrap()
+        .or_fail()
     };
 
     let first = chat(app.clone(), virtual_key.clone()).await;
@@ -2745,15 +2821,15 @@ async fn profile_route_serves_the_step_and_ignores_the_key_allowlist() {
             cost_usd: 1.0,
             request_id: "manual-spend",
         })
-        .unwrap();
+        .or_fail();
 
     let second = chat(app.clone(), virtual_key).await;
     assert_eq!(second.status(), StatusCode::OK);
 
-    let received = server.received_requests().await.unwrap();
+    let received = server.received_requests().await.or_fail();
     assert_eq!(received.len(), 2);
-    let first_body: serde_json::Value = received[0].body_json().unwrap();
-    let second_body: serde_json::Value = received[1].body_json().unwrap();
+    let first_body: serde_json::Value = received[0].body_json().or_fail();
+    let second_body: serde_json::Value = received[1].body_json().or_fail();
     assert_eq!(first_body["model"], "openai:gpt-5");
     assert_eq!(first_body["reasoning_effort"], "high");
     assert_eq!(second_body["model"], "openai:gpt-5-mini");
@@ -2767,7 +2843,7 @@ async fn profile_route_serves_the_step_and_ignores_the_key_allowlist() {
             Some(json!({ "user_id": "plain" })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     let plain_key = app
         .clone()
         .oneshot(auth_request(
@@ -2780,10 +2856,10 @@ async fn profile_route_serves_the_step_and_ignores_the_key_allowlist() {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     let plain_key = body_to_json(plain_key.into_body()).await["key"]
         .as_str()
-        .unwrap()
+        .or_fail()
         .to_string();
     let denied = app
         .oneshot(auth_request(
@@ -2796,13 +2872,13 @@ async fn profile_route_serves_the_step_and_ignores_the_key_allowlist() {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(denied.status(), StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]
 async fn failed_auth_rate_limits_and_admin_ui_sets_security_headers() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let app = router(test_state(MASTER_KEY, &dir.path().join("gw.db")));
 
     for _ in 0..10 {
@@ -2810,7 +2886,7 @@ async fn failed_auth_rate_limits_and_admin_ui_sets_security_headers() {
             .clone()
             .oneshot(auth_request("GET", "/v1/models", "sgw-invalid-key", None))
             .await
-            .unwrap();
+            .or_fail();
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     }
 
@@ -2818,14 +2894,14 @@ async fn failed_auth_rate_limits_and_admin_ui_sets_security_headers() {
         .clone()
         .oneshot(auth_request("GET", "/v1/models", "sgw-invalid-key", None))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(throttled.status(), StatusCode::TOO_MANY_REQUESTS);
 
     let valid = app
         .clone()
         .oneshot(auth_request("GET", "/v1/models", MASTER_KEY, None))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(valid.status(), StatusCode::OK);
 
     let admin_resp = app
@@ -2834,10 +2910,10 @@ async fn failed_auth_rate_limits_and_admin_ui_sets_security_headers() {
                 .method("GET")
                 .uri("/admin")
                 .body(axum::body::Body::empty())
-                .unwrap(),
+                .or_fail(),
         )
         .await
-        .unwrap();
+        .or_fail();
     if admin_resp.status() == StatusCode::OK {
         let headers = admin_resp.headers();
         assert!(headers.contains_key(axum::http::header::CONTENT_SECURITY_POLICY));

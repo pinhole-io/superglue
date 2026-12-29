@@ -8,6 +8,7 @@
 //!   - Multipart message content serialises to the shape the API expects.
 
 use serde_json::json;
+use superglue::fixture::Fixture as _;
 use superglue::openai::{
     AudioInputFormat, ChatCompletionChunk, ChatCompletionRequest, ChatMessage, ChatTool,
     ContentPart, FunctionCall, ImageDetail, ImageUrl, InputAudio, JsonSchemaFormat, MessageContent,
@@ -22,7 +23,7 @@ use superglue::openai::{
 #[test]
 fn chat_message_text_omits_none_fields() {
     let msg = ChatMessage::text("user", "hello");
-    let v = serde_json::to_value(&msg).unwrap();
+    let v = serde_json::to_value(&msg).or_fail();
     assert_eq!(v["role"], "user");
     assert_eq!(v["content"], "hello");
     // Optional fields must be absent, not null
@@ -35,7 +36,7 @@ fn chat_message_text_omits_none_fields() {
 #[test]
 fn chat_message_system_role() {
     let msg = ChatMessage::text("system", "You are helpful.");
-    let v = serde_json::to_value(&msg).unwrap();
+    let v = serde_json::to_value(&msg).or_fail();
     assert_eq!(v["role"], "system");
 }
 
@@ -50,7 +51,7 @@ fn chat_message_with_refusal_serialises() {
         refusal: Some("I cannot do that.".into()),
         provider_blocks: None,
     };
-    let v = serde_json::to_value(&msg).unwrap();
+    let v = serde_json::to_value(&msg).or_fail();
     assert_eq!(v["refusal"], "I cannot do that.");
     assert!(v.get("content").is_none());
 }
@@ -62,7 +63,7 @@ fn chat_message_with_refusal_serialises() {
 #[test]
 fn message_content_text_serialises_as_string() {
     let content = MessageContent::Text("hello world".into());
-    let v = serde_json::to_value(&content).unwrap();
+    let v = serde_json::to_value(&content).or_fail();
     assert_eq!(v, json!("hello world"));
 }
 
@@ -71,8 +72,8 @@ fn message_content_parts_text_only() {
     let content = MessageContent::Parts(vec![ContentPart::Text {
         text: "What is this?".into(),
     }]);
-    let v = serde_json::to_value(&content).unwrap();
-    let arr = v.as_array().unwrap();
+    let v = serde_json::to_value(&content).or_fail();
+    let arr = v.as_array().or_fail();
     assert_eq!(arr.len(), 1);
     assert_eq!(arr[0]["type"], "text");
     assert_eq!(arr[0]["text"], "What is this?");
@@ -86,8 +87,8 @@ fn message_content_image_url_part() {
             detail: Some(ImageDetail::High),
         },
     }]);
-    let v = serde_json::to_value(&content).unwrap();
-    let part = &v.as_array().unwrap()[0];
+    let v = serde_json::to_value(&content).or_fail();
+    let part = &v.as_array().or_fail()[0];
     assert_eq!(part["type"], "image_url");
     assert_eq!(part["image_url"]["url"], "https://example.com/img.png");
     assert_eq!(part["image_url"]["detail"], "high");
@@ -101,8 +102,8 @@ fn message_content_image_url_no_detail_omitted() {
             detail: None,
         },
     }]);
-    let v = serde_json::to_value(&content).unwrap();
-    let img = &v.as_array().unwrap()[0]["image_url"];
+    let v = serde_json::to_value(&content).or_fail();
+    let img = &v.as_array().or_fail()[0]["image_url"];
     assert!(img.get("detail").is_none());
 }
 
@@ -114,8 +115,8 @@ fn message_content_audio_part() {
             format: AudioInputFormat::Wav,
         },
     }]);
-    let v = serde_json::to_value(&content).unwrap();
-    let part = &v.as_array().unwrap()[0];
+    let v = serde_json::to_value(&content).or_fail();
+    let part = &v.as_array().or_fail()[0];
     assert_eq!(part["type"], "input_audio");
     assert_eq!(part["input_audio"]["format"], "wav");
 }
@@ -133,8 +134,8 @@ fn message_content_mixed_parts() {
             },
         },
     ]);
-    let v = serde_json::to_value(&content).unwrap();
-    let arr = v.as_array().unwrap();
+    let v = serde_json::to_value(&content).or_fail();
+    let arr = v.as_array().or_fail();
     assert_eq!(arr.len(), 2);
     assert_eq!(arr[0]["type"], "text");
     assert_eq!(arr[1]["type"], "image_url");
@@ -147,19 +148,19 @@ fn message_content_mixed_parts() {
 #[test]
 fn tool_choice_mode_none() {
     let tc = ToolChoice::Mode("none".into());
-    let v = serde_json::to_value(&tc).unwrap();
+    let v = serde_json::to_value(&tc).or_fail();
     assert_eq!(v, json!("none"));
 }
 
 #[test]
 fn tool_choice_mode_auto() {
-    let v = serde_json::to_value(ToolChoice::Mode("auto".into())).unwrap();
+    let v = serde_json::to_value(ToolChoice::Mode("auto".into())).or_fail();
     assert_eq!(v, json!("auto"));
 }
 
 #[test]
 fn tool_choice_mode_required() {
-    let v = serde_json::to_value(ToolChoice::Mode("required".into())).unwrap();
+    let v = serde_json::to_value(ToolChoice::Mode("required".into())).or_fail();
     assert_eq!(v, json!("required"));
 }
 
@@ -171,7 +172,7 @@ fn tool_choice_named_serialises() {
             name: "get_weather".into(),
         },
     });
-    let v = serde_json::to_value(&tc).unwrap();
+    let v = serde_json::to_value(&tc).or_fail();
     assert_eq!(v["type"], "function");
     assert_eq!(v["function"]["name"], "get_weather");
 }
@@ -183,14 +184,14 @@ fn tool_choice_named_serialises() {
 #[test]
 fn stop_single_string() {
     let s = StopSequence::One("STOP".into());
-    let v = serde_json::to_value(&s).unwrap();
+    let v = serde_json::to_value(&s).or_fail();
     assert_eq!(v, json!("STOP"));
 }
 
 #[test]
 fn stop_array() {
     let s = StopSequence::Many(vec!["END".into(), "DONE".into()]);
-    let v = serde_json::to_value(&s).unwrap();
+    let v = serde_json::to_value(&s).or_fail();
     assert_eq!(v, json!(["END", "DONE"]));
 }
 
@@ -200,13 +201,13 @@ fn stop_array() {
 
 #[test]
 fn response_format_text() {
-    let v = serde_json::to_value(ResponseFormat::Text).unwrap();
+    let v = serde_json::to_value(ResponseFormat::Text).or_fail();
     assert_eq!(v["type"], "text");
 }
 
 #[test]
 fn response_format_json_object() {
-    let v = serde_json::to_value(ResponseFormat::JsonObject).unwrap();
+    let v = serde_json::to_value(ResponseFormat::JsonObject).or_fail();
     assert_eq!(v["type"], "json_object");
 }
 
@@ -220,7 +221,7 @@ fn response_format_json_schema() {
             strict: Some(true),
         },
     };
-    let v = serde_json::to_value(&rf).unwrap();
+    let v = serde_json::to_value(&rf).or_fail();
     assert_eq!(v["type"], "json_schema");
     assert_eq!(v["json_schema"]["name"], "my_schema");
     assert_eq!(v["json_schema"]["strict"], true);
@@ -237,7 +238,7 @@ fn request_minimal_omits_all_optional() {
         vec![ChatMessage::text("user", "hi")],
         None,
     );
-    let v = serde_json::to_value(&req).unwrap();
+    let v = serde_json::to_value(&req).or_fail();
     // Required
     assert_eq!(v["model"], "gpt-5.4-nano-2026-03-17");
     assert!(v["messages"].is_array());
@@ -284,9 +285,9 @@ fn request_with_sampling_params_present() {
     req.frequency_penalty = Some(0.2);
     req.seed = Some(42);
 
-    let v = serde_json::to_value(&req).unwrap();
-    assert!((v["temperature"].as_f64().unwrap() - 0.7).abs() < 1e-5);
-    assert!((v["top_p"].as_f64().unwrap() - 0.9).abs() < 1e-5);
+    let v = serde_json::to_value(&req).or_fail();
+    assert!((v["temperature"].as_f64().or_fail() - 0.7).abs() < 1e-5);
+    assert!((v["top_p"].as_f64().or_fail() - 0.9).abs() < 1e-5);
     assert_eq!(v["max_completion_tokens"], 512);
     assert_eq!(v["seed"], 42);
 }
@@ -305,8 +306,8 @@ fn request_with_tools_present() {
         vec![ChatMessage::text("user", "search for Rust")],
         Some(vec![tool]),
     );
-    let v = serde_json::to_value(&req).unwrap();
-    let tools = v["tools"].as_array().unwrap();
+    let v = serde_json::to_value(&req).or_fail();
+    let tools = v["tools"].as_array().or_fail();
     assert_eq!(tools.len(), 1);
     assert_eq!(tools[0]["type"], "function");
     assert_eq!(tools[0]["function"]["name"], "search");
@@ -324,7 +325,7 @@ fn request_stream_true_serialises() {
         include_usage: Some(true),
         include_obfuscation: None,
     });
-    let v = serde_json::to_value(&req).unwrap();
+    let v = serde_json::to_value(&req).or_fail();
     assert_eq!(v["stream"], true);
     assert_eq!(v["stream_options"]["include_usage"], true);
     assert!(v["stream_options"].get("include_obfuscation").is_none());
@@ -352,15 +353,21 @@ fn response_deserializes_text_completion() {
             "total_tokens": 15
         }
     });
-    let resp: superglue::openai::ChatCompletionResponse = serde_json::from_value(raw).unwrap();
+    let resp: superglue::openai::ChatCompletionResponse = serde_json::from_value(raw).or_fail();
     assert_eq!(resp.id, "chatcmpl-abc");
     assert_eq!(resp.model, "gpt-5.4-nano-2026-03-17-mini");
     assert_eq!(resp.choices.len(), 1);
     let choice = &resp.choices[0];
     assert_eq!(choice.finish_reason.as_deref(), Some("stop"));
-    let content = choice.message.content.as_ref().unwrap().as_text().unwrap();
+    let content = choice
+        .message
+        .content
+        .as_ref()
+        .or_fail()
+        .as_text()
+        .or_fail();
     assert_eq!(content, "Hello!");
-    let usage = resp.usage.as_ref().unwrap();
+    let usage = resp.usage.as_ref().or_fail();
     assert_eq!(usage.prompt_tokens, 10);
     assert_eq!(usage.completion_tokens, 5);
     assert_eq!(usage.total_tokens, 15);
@@ -383,8 +390,8 @@ fn response_deserializes_usage_cost_aliases() {
             "cost": 0.0123
         }
     });
-    let resp: superglue::openai::ChatCompletionResponse = serde_json::from_value(raw).unwrap();
-    assert_eq!(resp.usage.as_ref().unwrap().cost, Some(0.0123));
+    let resp: superglue::openai::ChatCompletionResponse = serde_json::from_value(raw).or_fail();
+    assert_eq!(resp.usage.as_ref().or_fail().cost, Some(0.0123));
 
     let alias = json!({
         "prompt_tokens": 1,
@@ -392,7 +399,7 @@ fn response_deserializes_usage_cost_aliases() {
         "total_tokens": 2,
         "total_cost": 0.04
     });
-    let usage: superglue::openai::Usage = serde_json::from_value(alias).unwrap();
+    let usage: superglue::openai::Usage = serde_json::from_value(alias).or_fail();
     assert_eq!(usage.cost, Some(0.04));
 }
 
@@ -416,10 +423,10 @@ fn response_deserializes_tool_call() {
             "finish_reason": "tool_calls"
         }]
     });
-    let resp: superglue::openai::ChatCompletionResponse = serde_json::from_value(raw).unwrap();
+    let resp: superglue::openai::ChatCompletionResponse = serde_json::from_value(raw).or_fail();
     let msg = &resp.choices[0].message;
     assert!(msg.content.is_none());
-    let tcs = msg.tool_calls.as_ref().unwrap();
+    let tcs = msg.tool_calls.as_ref().or_fail();
     assert_eq!(tcs.len(), 1);
     assert_eq!(tcs[0].id, "call_xyz");
     assert_eq!(tcs[0].function.name, "get_weather");
@@ -438,7 +445,7 @@ fn response_missing_usage_is_none() {
             "finish_reason": "stop"
         }]
     });
-    let resp: superglue::openai::ChatCompletionResponse = serde_json::from_value(raw).unwrap();
+    let resp: superglue::openai::ChatCompletionResponse = serde_json::from_value(raw).or_fail();
     assert!(resp.usage.is_none());
 }
 
@@ -459,7 +466,7 @@ fn chunk_content_delta_deserializes() {
             "finish_reason": null
         }]
     });
-    let chunk: ChatCompletionChunk = serde_json::from_value(raw).unwrap();
+    let chunk: ChatCompletionChunk = serde_json::from_value(raw).or_fail();
     assert_eq!(chunk.choices.len(), 1);
     assert_eq!(chunk.choices[0].delta.content.as_deref(), Some("Hello"));
     assert!(chunk.choices[0].finish_reason.is_none());
@@ -475,9 +482,9 @@ fn chunk_final_with_finish_reason_and_usage() {
         "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
         "usage": {"prompt_tokens": 8, "completion_tokens": 12, "total_tokens": 20}
     });
-    let chunk: ChatCompletionChunk = serde_json::from_value(raw).unwrap();
+    let chunk: ChatCompletionChunk = serde_json::from_value(raw).or_fail();
     assert_eq!(chunk.choices[0].finish_reason.as_deref(), Some("stop"));
-    let u = chunk.usage.as_ref().unwrap();
+    let u = chunk.usage.as_ref().or_fail();
     assert_eq!(u.total_tokens, 20);
 }
 
@@ -501,12 +508,12 @@ fn chunk_tool_call_delta_deserializes() {
             "finish_reason": null
         }]
     });
-    let chunk: ChatCompletionChunk = serde_json::from_value(raw).unwrap();
-    let tcs = chunk.choices[0].delta.tool_calls.as_ref().unwrap();
+    let chunk: ChatCompletionChunk = serde_json::from_value(raw).or_fail();
+    let tcs = chunk.choices[0].delta.tool_calls.as_ref().or_fail();
     assert_eq!(tcs.len(), 1);
     assert_eq!(tcs[0].id.as_deref(), Some("call_abc"));
     assert_eq!(
-        tcs[0].function.as_ref().unwrap().name.as_deref(),
+        tcs[0].function.as_ref().or_fail().name.as_deref(),
         Some("echo")
     );
 }
@@ -520,7 +527,7 @@ fn chunk_empty_delta_deserializes() {
         "model": "gpt-5.4-nano-2026-03-17-mini",
         "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
     });
-    let chunk: ChatCompletionChunk = serde_json::from_value(raw).unwrap();
+    let chunk: ChatCompletionChunk = serde_json::from_value(raw).or_fail();
     assert!(chunk.choices[0].delta.content.is_none());
     assert!(chunk.choices[0].delta.role.is_none());
     assert!(chunk.choices[0].delta.tool_calls.is_none());
@@ -536,7 +543,7 @@ fn chunk_reasoning_string_deserializes() {
             "finish_reason": null
         }]
     });
-    let chunk: ChatCompletionChunk = serde_json::from_value(raw).unwrap();
+    let chunk: ChatCompletionChunk = serde_json::from_value(raw).or_fail();
     assert_eq!(
         chunk.choices[0].delta.reasoning_text().as_deref(),
         Some("plan the edit")
@@ -553,7 +560,7 @@ fn chunk_reasoning_content_deserializes() {
             "finish_reason": null
         }]
     });
-    let chunk: ChatCompletionChunk = serde_json::from_value(raw).unwrap();
+    let chunk: ChatCompletionChunk = serde_json::from_value(raw).or_fail();
     assert_eq!(
         chunk.choices[0].delta.reasoning_text().as_deref(),
         Some("first thought")
@@ -575,7 +582,7 @@ fn chunk_reasoning_details_skips_encrypted() {
             "finish_reason": null
         }]
     });
-    let chunk: ChatCompletionChunk = serde_json::from_value(raw).unwrap();
+    let chunk: ChatCompletionChunk = serde_json::from_value(raw).or_fail();
     assert_eq!(
         chunk.choices[0].delta.reasoning_text().as_deref(),
         Some("visible plan")
@@ -596,7 +603,7 @@ fn chat_tool_from_spec_with_description() {
         static_tool: false,
     };
     let tool = ChatTool::from(spec);
-    let v = serde_json::to_value(&tool).unwrap();
+    let v = serde_json::to_value(&tool).or_fail();
     assert_eq!(v["type"], "function");
     assert_eq!(v["function"]["name"], "get_time");
     assert_eq!(
@@ -616,7 +623,7 @@ fn chat_tool_from_spec_no_description_omitted() {
         static_tool: false,
     };
     let tool = ChatTool::from(spec);
-    let v = serde_json::to_value(&tool).unwrap();
+    let v = serde_json::to_value(&tool).or_fail();
     assert!(v["function"].get("description").is_none());
 }
 
@@ -634,12 +641,12 @@ fn tool_call_round_trips() {
             arguments: "{\"a\":1,\"b\":2}".into(),
         },
     };
-    let v = serde_json::to_value(&tc).unwrap();
+    let v = serde_json::to_value(&tc).or_fail();
     assert_eq!(v["id"], "call_1");
     assert_eq!(v["type"], "function");
     assert_eq!(v["function"]["name"], "add");
 
-    let back: ToolCall = serde_json::from_value(v).unwrap();
+    let back: ToolCall = serde_json::from_value(v).or_fail();
     assert_eq!(back.id, "call_1");
     assert_eq!(back.function.arguments, "{\"a\":1,\"b\":2}");
 }

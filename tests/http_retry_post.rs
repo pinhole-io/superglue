@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use serde_json::json;
+use superglue::fixture::{Fixture as _, FixtureError as _};
 use superglue::http::{ClientConfig, HttpClient, RetryPolicy};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -47,7 +48,7 @@ async fn post_retries_429() {
         retry: fast_retry(2),
         ..ClientConfig::default()
     };
-    let http = HttpClient::new(cfg).unwrap();
+    let http = HttpClient::new(cfg).or_fail();
     let result = http
         .post_json_with_headers(&server.uri(), &json!({}), &[], None)
         .await;
@@ -77,7 +78,7 @@ async fn post_retries_502() {
         retry: fast_retry(2),
         ..ClientConfig::default()
     };
-    let http = HttpClient::new(cfg).unwrap();
+    let http = HttpClient::new(cfg).or_fail();
     assert!(
         http.post_json_with_headers(&server.uri(), &json!({}), &[], None)
             .await
@@ -108,7 +109,7 @@ async fn post_retries_503() {
         retry: fast_retry(3),
         ..ClientConfig::default()
     };
-    let http = HttpClient::new(cfg).unwrap();
+    let http = HttpClient::new(cfg).or_fail();
     assert!(
         http.post_json_with_headers(&server.uri(), &json!({}), &[], None)
             .await
@@ -139,7 +140,7 @@ async fn post_retries_504() {
         retry: fast_retry(2),
         ..ClientConfig::default()
     };
-    let http = HttpClient::new(cfg).unwrap();
+    let http = HttpClient::new(cfg).or_fail();
     assert!(
         http.post_json_with_headers(&server.uri(), &json!({}), &[], None)
             .await
@@ -170,11 +171,11 @@ async fn post_does_not_retry_400() {
         retry: fast_retry(3),
         ..ClientConfig::default()
     };
-    let http = HttpClient::new(cfg).unwrap();
+    let http = HttpClient::new(cfg).or_fail();
     let err = http
         .post_json_with_headers(&server.uri(), &json!({}), &[], None)
         .await
-        .unwrap_err();
+        .err_or_fail();
     // Should fail immediately with 400, not retry
     assert_eq!(count.load(Ordering::SeqCst), 1, "should not retry 400");
     assert!(err.to_string().contains("400") || err.to_string().contains("Unsuccessful"));
@@ -198,10 +199,10 @@ async fn post_does_not_retry_401() {
         retry: fast_retry(3),
         ..ClientConfig::default()
     };
-    let http = HttpClient::new(cfg).unwrap();
+    let http = HttpClient::new(cfg).or_fail();
     http.post_json_with_headers(&server.uri(), &json!({}), &[], None)
         .await
-        .unwrap_err();
+        .err_or_fail();
     assert_eq!(count.load(Ordering::SeqCst), 1, "should not retry 401");
 }
 
@@ -223,10 +224,10 @@ async fn post_does_not_retry_403() {
         retry: fast_retry(3),
         ..ClientConfig::default()
     };
-    let http = HttpClient::new(cfg).unwrap();
+    let http = HttpClient::new(cfg).or_fail();
     http.post_json_with_headers(&server.uri(), &json!({}), &[], None)
         .await
-        .unwrap_err();
+        .err_or_fail();
     assert_eq!(count.load(Ordering::SeqCst), 1, "should not retry 403");
 }
 
@@ -250,10 +251,10 @@ async fn post_does_not_retry_500() {
         retry: fast_retry(3),
         ..ClientConfig::default()
     };
-    let http = HttpClient::new(cfg).unwrap();
+    let http = HttpClient::new(cfg).or_fail();
     http.post_json_with_headers(&server.uri(), &json!({}), &[], None)
         .await
-        .unwrap_err();
+        .err_or_fail();
     assert_eq!(count.load(Ordering::SeqCst), 1, "should not retry 500");
 }
 
@@ -279,11 +280,11 @@ async fn post_exhausts_retries_on_persistent_429() {
         retry: fast_retry(3),
         ..ClientConfig::default()
     };
-    let http = HttpClient::new(cfg).unwrap();
+    let http = HttpClient::new(cfg).or_fail();
     let err = http
         .post_json_with_headers(&server.uri(), &json!({}), &[], None)
         .await
-        .unwrap_err();
+        .err_or_fail();
     // 1 original attempt + 3 retries = 4 total
     assert_eq!(count.load(Ordering::SeqCst), 4);
     let msg = err.to_string();
@@ -311,10 +312,10 @@ async fn post_exhausts_retries_on_persistent_503() {
         retry: fast_retry(2),
         ..ClientConfig::default()
     };
-    let http = HttpClient::new(cfg).unwrap();
+    let http = HttpClient::new(cfg).or_fail();
     http.post_json_with_headers(&server.uri(), &json!({}), &[], None)
         .await
-        .unwrap_err();
+        .err_or_fail();
     assert_eq!(count.load(Ordering::SeqCst), 3); // 1 + 2 retries
 }
 
@@ -331,11 +332,11 @@ async fn post_returns_json_body_on_200() {
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let val = http
         .post_json_with_headers(&server.uri(), &json!({"q": "?"}), &[], None)
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(val["answer"], 42);
 }
 
@@ -348,11 +349,11 @@ async fn post_returns_error_on_non_json_200() {
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let err = http
         .post_json_with_headers(&server.uri(), &json!({}), &[], None)
         .await
-        .unwrap_err();
+        .err_or_fail();
     assert!(
         err.to_string().to_lowercase().contains("json"),
         "expected JSON parse error, got: {err}"
@@ -375,7 +376,7 @@ async fn post_sends_custom_headers() {
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let result = http
         .post_json_with_headers(
             &server.uri(),

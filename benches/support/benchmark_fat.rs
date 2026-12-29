@@ -6,6 +6,7 @@ mod benchmark_core;
 use std::sync::Arc;
 
 use serde_json::json;
+use superglue::fixture::Fixture as _;
 use superglue::tools::{Tool, ToolInvokeError};
 
 pub use benchmark_core::all_benchmark_tools;
@@ -26,7 +27,7 @@ pub async fn fat_benchmark_tools(raw_chars: usize) -> Vec<Arc<dyn Tool>> {
         let mut result = tool
             .call(json!({}))
             .await
-            .expect("benchmark fixture tools do not fail");
+            .or_fail_with("benchmark fixture tools do not fail");
         if !spec.static_tool
             && let Some(obj) = result.as_object_mut()
         {
@@ -63,16 +64,16 @@ mod tests {
         let time = tools
             .iter()
             .find(|t| t.spec().name == "get_time")
-            .expect("get_time");
-        let value = time.call(json!({})).await.expect("call");
+            .or_fail_with("get_time");
+        let value = time.call(json!({})).await.or_fail_with("call");
         assert_eq!(value["time"], "12:00Z");
         assert!(value.get("raw").is_none());
 
         let weather = tools
             .iter()
             .find(|t| t.spec().name == "get_weather")
-            .expect("get_weather");
-        let value = weather.call(json!({})).await.expect("call");
-        assert_eq!(value["raw"].as_str().unwrap().len(), 128);
+            .or_fail_with("get_weather");
+        let value = weather.call(json!({})).await.or_fail_with("call");
+        assert_eq!(value["raw"].as_str().or_fail().len(), 128);
     }
 }

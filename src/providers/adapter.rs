@@ -122,9 +122,7 @@ pub trait LlmProvider: Send + Sync {
 
     fn build_chat_request_bytes(&self, ctx: &ProviderRequestContext<'_>) -> ProviderRequestBytes {
         let req = self.build_chat_request(ctx);
-        let body = bytes::Bytes::from(
-            serde_json::to_vec(&req.body).expect("ProviderRequest body serializes"),
-        );
+        let body = encode_request_bytes(&req.body);
         ProviderRequestBytes {
             url: req.url,
             headers: req.headers,
@@ -197,9 +195,7 @@ pub trait LlmProvider: Send + Sync {
                 obj.remove("prompt_cache_key");
             }
         }
-        let body = bytes::Bytes::from(
-            serde_json::to_vec(&shaped_body).expect("ProviderRequest body serializes"),
-        );
+        let body = encode_request_bytes(&shaped_body);
         ProviderRequestBytes {
             url: req.url,
             headers: req.headers,
@@ -221,6 +217,25 @@ pub enum ProviderParseError {
     InvalidResponse(String),
     #[error(transparent)]
     Serde(#[from] serde_json::Error),
+}
+
+/// Encode a provider request body.
+///
+/// [`LlmProvider`] request builders are infallible. Every request type is plain
+/// data with string map keys, so an encoding failure is a bug in this crate.
+pub(super) fn encode_request_bytes(body: &(impl serde::Serialize + ?Sized)) -> bytes::Bytes {
+    match serde_json::to_vec(body) {
+        Ok(encoded) => bytes::Bytes::from(encoded),
+        Err(err) => panic!("provider request body failed to serialize: {err}"),
+    }
+}
+
+/// Encode a provider request body as a JSON value. See [`encode_request_bytes`].
+pub(super) fn encode_request_value(body: &(impl serde::Serialize + ?Sized)) -> Value {
+    match serde_json::to_value(body) {
+        Ok(value) => value,
+        Err(err) => panic!("provider request body failed to serialize: {err}"),
+    }
 }
 
 pub fn rate_limit_key_for(
@@ -277,6 +292,7 @@ pub fn resolve_provider_for_credentials(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixture::Fixture as _;
     use crate::providers::parse_model_ref;
 
     #[test]
@@ -291,14 +307,14 @@ mod tests {
     #[test]
     fn resolve_provider_keeps_bedrock_on_openai_compat() {
         let model_ref = parse_model_ref("bedrock:openai.gpt-oss-120b-1:0");
-        let provider = resolve_provider(&model_ref).expect("Bedrock is chat");
+        let provider = resolve_provider(&model_ref).or_fail_with("Bedrock is chat");
         assert_eq!(provider.provider_id(), ProviderId::Bedrock);
     }
 
     #[test]
     fn resolve_provider_keeps_anthropic() {
         let model_ref = parse_model_ref("anthropic:claude-sonnet-4");
-        let provider = resolve_provider(&model_ref).expect("Anthropic is chat");
+        let provider = resolve_provider(&model_ref).or_fail_with("Anthropic is chat");
         assert_eq!(provider.provider_id(), ProviderId::Anthropic);
     }
 
@@ -308,8 +324,8 @@ mod tests {
         let mut creds = ProviderCredentials::new();
         creds.set_gateway("https://gateway.myharn.sh", "sgw-test");
 
-        let provider =
-            resolve_provider_for_credentials(&model_ref, &creds).expect("Anthropic via gateway");
+        let provider = resolve_provider_for_credentials(&model_ref, &creds)
+            .or_fail_with("Anthropic via gateway");
         let mut options = crate::chat::ChatOptions::new("", "", &model_ref.raw);
         options.reasoning_effort = Some("high".to_string());
         let messages = [ChatMessage::text("user", "hello")];

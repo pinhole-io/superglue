@@ -12,8 +12,8 @@
 //! use superglue::http::{ClientConfig, HttpClient};
 //! use superglue::tools::ToolRegistry;
 //!
-//! async fn example() {
-//!     let http = Arc::new(HttpClient::new(ClientConfig::default()).unwrap());
+//! async fn example() -> Result<(), Box<dyn std::error::Error>> {
+//!     let http = Arc::new(HttpClient::new(ClientConfig::default())?);
 //!     let registry = Arc::new(ToolRegistry::new());
 //!     let hooks = Arc::new(HookRegistry::new());
 //!     let guardrails = Arc::new(GuardrailRegistry::new());
@@ -25,10 +25,10 @@
 //!     ];
 //!
 //!     let response = batch_complete(http, registry, hooks, guardrails, requests, &options, BatchConfig::default())
-//!         .await
-//!         .unwrap();
+//!         .await?;
 //!
 //!     println!("{}/{} succeeded", response.successful, response.total_requests);
+//!     Ok(())
 //! }
 //! ```
 

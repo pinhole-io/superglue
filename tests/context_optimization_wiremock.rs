@@ -8,6 +8,7 @@ use serde_json::json;
 use superglue::chat::{ChatOptions, complete_with_tools};
 use superglue::context::SummarizeContextConfig;
 use superglue::events::{ProcessEventKind, StatusEmitter, StatusSubscriber};
+use superglue::fixture::{Fixture as _, FixtureError as _};
 use superglue::guardrails::GuardrailRegistry;
 use superglue::hooks::HookRegistry;
 use superglue::http::{ClientConfig, HttpClient};
@@ -217,11 +218,11 @@ async fn dynamic_routing_selects_tools_then_executes() {
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let reg = ToolRegistry::new();
-    reg.register(Arc::new(WeatherTool)).await.unwrap();
-    reg.register(Arc::new(CalcTool)).await.unwrap();
-    reg.register(Arc::new(PinnedTool)).await.unwrap();
+    reg.register(Arc::new(WeatherTool)).await.or_fail();
+    reg.register(Arc::new(CalcTool)).await.or_fail();
+    reg.register(Arc::new(PinnedTool)).await.or_fail();
 
     let events = Arc::new(tokio::sync::Mutex::new(Vec::new()));
     let emitter = StatusEmitter::new();
@@ -251,7 +252,7 @@ async fn dynamic_routing_selects_tools_then_executes() {
         &opts,
     )
     .await
-    .unwrap();
+    .or_fail();
 
     assert_eq!(out.content.as_deref(), Some("It is 72F in Paris."));
     let evs = events.lock().await;
@@ -300,11 +301,11 @@ async fn code_mode_returns_catalog_then_runs_javascript() {
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let reg = ToolRegistry::new();
-    reg.register(Arc::new(WeatherTool)).await.unwrap();
-    reg.register(Arc::new(CalcTool)).await.unwrap();
-    reg.register(Arc::new(PinnedTool)).await.unwrap();
+    reg.register(Arc::new(WeatherTool)).await.or_fail();
+    reg.register(Arc::new(CalcTool)).await.or_fail();
+    reg.register(Arc::new(PinnedTool)).await.or_fail();
 
     let opts = ChatOptions {
         base_url: server.uri(),
@@ -325,7 +326,7 @@ async fn code_mode_returns_catalog_then_runs_javascript() {
         &opts,
     )
     .await
-    .unwrap();
+    .or_fail();
 
     assert_eq!(out.content.as_deref(), Some("It is 72F in Paris."));
 
@@ -336,8 +337,8 @@ async fn code_mode_returns_catalog_then_runs_javascript() {
     let catalog_text = catalog
         .and_then(|m| m.content.as_ref())
         .and_then(|c| c.as_text())
-        .expect("request_tools catalog");
-    let catalog_json: serde_json::Value = serde_json::from_str(catalog_text).unwrap();
+        .or_fail_with("request_tools catalog");
+    let catalog_json: serde_json::Value = serde_json::from_str(catalog_text).or_fail();
     assert_eq!(catalog_json["tools"][0]["name"], "get_weather");
     assert!(catalog_json["tools"][0]["parameters"].is_object());
     assert_eq!(catalog_json["static_tools"][0]["name"], "get_time");
@@ -349,8 +350,8 @@ async fn code_mode_returns_catalog_then_runs_javascript() {
     let code_text = code_result
         .and_then(|m| m.content.as_ref())
         .and_then(|c| c.as_text())
-        .expect("code result");
-    let code_json: serde_json::Value = serde_json::from_str(code_text).unwrap();
+        .or_fail_with("code result");
+    let code_json: serde_json::Value = serde_json::from_str(code_text).or_fail();
     assert_eq!(code_json["ok"], true);
     assert_eq!(code_json["result"]["temp"], 72);
 
@@ -358,7 +359,7 @@ async fn code_mode_returns_catalog_then_runs_javascript() {
     let after_route = seen
         .iter()
         .find(|names| names.iter().any(|n| n == CODE_TOOL_NAME))
-        .expect("LLM request that exposed code");
+        .or_fail_with("LLM request that exposed code");
     assert!(after_route.iter().any(|n| n == CODE_TOOL_NAME));
     assert!(after_route.iter().any(|n| n == "get_time"));
     assert!(!after_route.iter().any(|n| n == "get_weather"));
@@ -384,10 +385,10 @@ async fn code_mode_missing_source_returns_soft_tool_error() {
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let reg = ToolRegistry::new();
-    reg.register(Arc::new(WeatherTool)).await.unwrap();
-    reg.register(Arc::new(PinnedTool)).await.unwrap();
+    reg.register(Arc::new(WeatherTool)).await.or_fail();
+    reg.register(Arc::new(PinnedTool)).await.or_fail();
     let opts = ChatOptions {
         base_url: server.uri(),
         api_key: secrecy::SecretString::from("sk-test".to_string()),
@@ -407,7 +408,7 @@ async fn code_mode_missing_source_returns_soft_tool_error() {
         &opts,
     )
     .await
-    .unwrap();
+    .or_fail();
 
     assert_eq!(out.content.as_deref(), Some("It is 72F in Paris."));
     let code_result = out
@@ -416,13 +417,13 @@ async fn code_mode_missing_source_returns_soft_tool_error() {
         .find(|m| m.role == "tool" && m.name.as_deref() == Some(CODE_TOOL_NAME))
         .and_then(|m| m.content.as_ref())
         .and_then(|content| content.as_text())
-        .expect("soft code error result");
-    let code_json: serde_json::Value = serde_json::from_str(code_result).unwrap();
+        .or_fail_with("soft code error result");
+    let code_json: serde_json::Value = serde_json::from_str(code_result).or_fail();
     assert_eq!(code_json["ok"], false);
     assert!(
         code_json["error"]
             .as_str()
-            .unwrap()
+            .or_fail()
             .contains("non-empty `source`")
     );
 }
@@ -446,9 +447,9 @@ async fn condense_tool_messages_keeps_unprofitable_round() {
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let reg = ToolRegistry::new();
-    reg.register(Arc::new(WeatherTool)).await.unwrap();
+    reg.register(Arc::new(WeatherTool)).await.or_fail();
     let events = Arc::new(tokio::sync::Mutex::new(Vec::new()));
     let emitter = StatusEmitter::new();
     emitter
@@ -476,7 +477,7 @@ async fn condense_tool_messages_keeps_unprofitable_round() {
         &opts,
     )
     .await
-    .unwrap();
+    .or_fail();
 
     // A one-call weather round is not cheaper after the [Tool Results] rewrite, so
     // context_ops keeps the original assistant + tool messages.
@@ -587,7 +588,7 @@ async fn code_mode_nested_hooks_retry_and_events_run() {
                 && let Some(obj) = val.as_object_mut()
             {
                 obj.insert("hooked".into(), json!(true));
-                ctx.content = serde_json::to_string(&val).unwrap();
+                ctx.content = serde_json::to_string(&val).or_fail();
             }
             Ok(ctx)
         }
@@ -621,7 +622,7 @@ async fn code_mode_nested_hooks_retry_and_events_run() {
                                     "name": CODE_TOOL_NAME,
                                     "arguments": serde_json::to_string(&json!({
                                         "source": "const w = await tools.get_weather({city:\"Paris\"}); const f = await tools.flaky({}); let blocked = null; try { await tools.calculate({}); } catch (e) { blocked = String(e); } return { w, f, blocked };"
-                                    })).unwrap()
+                                    })).or_fail()
                                 }
                             }]
                         },
@@ -635,10 +636,10 @@ async fn code_mode_nested_hooks_retry_and_events_run() {
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let reg = ToolRegistry::new();
-    reg.register(Arc::new(WeatherTool)).await.unwrap();
-    reg.register(Arc::new(CalcTool)).await.unwrap();
+    reg.register(Arc::new(WeatherTool)).await.or_fail();
+    reg.register(Arc::new(CalcTool)).await.or_fail();
     let attempts = Arc::new(AtomicU32::new(0));
     reg.register_with_policy(
         Arc::new(FlakyTool {
@@ -652,7 +653,7 @@ async fn code_mode_nested_hooks_retry_and_events_run() {
         },
     )
     .await
-    .unwrap();
+    .or_fail();
 
     let hooks = HookRegistry::new();
     let seen_nested = Arc::new(tokio::sync::Mutex::new(Vec::new()));
@@ -710,7 +711,7 @@ async fn code_mode_nested_hooks_retry_and_events_run() {
         &opts,
     )
     .await
-    .unwrap();
+    .or_fail();
 
     let code_msg = out
         .messages
@@ -718,15 +719,15 @@ async fn code_mode_nested_hooks_retry_and_events_run() {
         .find(|m| m.role == "tool" && m.name.as_deref() == Some(CODE_TOOL_NAME))
         .and_then(|m| m.content.as_ref())
         .and_then(|c| c.as_text())
-        .unwrap();
-    let code_json: serde_json::Value = serde_json::from_str(code_msg).unwrap();
+        .or_fail();
+    let code_json: serde_json::Value = serde_json::from_str(code_msg).or_fail();
     assert_eq!(code_json["ok"], true);
     assert_eq!(code_json["result"]["w"]["hooked"], true);
     assert_eq!(code_json["result"]["f"]["attempt"], 2);
     assert!(
         code_json["result"]["blocked"]
             .as_str()
-            .unwrap()
+            .or_fail()
             .contains("blocked by policy")
     );
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
@@ -794,7 +795,7 @@ async fn code_mode_nested_pretool_abort_cannot_be_caught_by_js() {
                                     "name": CODE_TOOL_NAME,
                                     "arguments": serde_json::to_string(&json!({
                                         "source": "try { await tools.get_weather({city:\"Paris\"}); } catch (e) { return {swallowed: String(e)}; } return {done: true};"
-                                    })).unwrap()
+                                    })).or_fail()
                                 }
                             }]
                         },
@@ -807,9 +808,9 @@ async fn code_mode_nested_pretool_abort_cannot_be_caught_by_js() {
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let reg = ToolRegistry::new();
-    reg.register(Arc::new(WeatherTool)).await.unwrap();
+    reg.register(Arc::new(WeatherTool)).await.or_fail();
     let hooks = HookRegistry::new();
     hooks
         .add(
@@ -841,7 +842,7 @@ async fn code_mode_nested_pretool_abort_cannot_be_caught_by_js() {
         &opts,
     )
     .await
-    .unwrap_err();
+    .err_or_fail();
 
     assert!(
         matches!(err.root_cause(), superglue::chat::ChatError::Hook(_)),
@@ -875,7 +876,7 @@ async fn stream_complete_with_tools_code_mode_does_not_early_dispatch_router() {
                     let code_args = serde_json::to_string(&json!({
                         "source": "const w = await tools.get_weather({city:\"Paris\"}); return {temp: w.temp};"
                     }))
-                    .unwrap();
+                    .or_fail();
                     let chunk = json!({
                         "id": "c2",
                         "object": "chat.completion.chunk",
@@ -916,10 +917,10 @@ async fn stream_complete_with_tools_code_mode_does_not_early_dispatch_router() {
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let reg = ToolRegistry::new();
-    reg.register(Arc::new(WeatherTool)).await.unwrap();
-    reg.register(Arc::new(CalcTool)).await.unwrap();
+    reg.register(Arc::new(WeatherTool)).await.or_fail();
+    reg.register(Arc::new(CalcTool)).await.or_fail();
 
     let events = Arc::new(tokio::sync::Mutex::new(Vec::new()));
     let emitter = StatusEmitter::new();
@@ -951,7 +952,7 @@ async fn stream_complete_with_tools_code_mode_does_not_early_dispatch_router() {
         StreamCallbacks::new(|delta: String| streamed.push_str(&delta), |_| {}),
     )
     .await
-    .unwrap();
+    .or_fail();
 
     assert_eq!(streamed, "72F");
     assert_eq!(out.content, "72F");
@@ -1018,7 +1019,7 @@ async fn responses_unary_and_streaming_support_code_and_dynamic_modes() {
                         let args = serde_json::to_string(&json!({
                             "source": "const w = await tools.get_weather({city:\"Paris\"}); return {temp: w.temp};"
                         }))
-                        .unwrap();
+                        .or_fail();
                         let evs = [
                             json!({"type":"response.created","response":{"id":"r_stream_2"}}),
                             json!({"type":"response.function_call_arguments.done","call_id":"call_c","name":CODE_TOOL_NAME,"arguments":args}),
@@ -1062,11 +1063,11 @@ async fn responses_unary_and_streaming_support_code_and_dynamic_modes() {
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let reg = ToolRegistry::new();
-    reg.register(Arc::new(WeatherTool)).await.unwrap();
-    reg.register(Arc::new(CalcTool)).await.unwrap();
-    reg.register(Arc::new(PinnedTool)).await.unwrap();
+    reg.register(Arc::new(WeatherTool)).await.or_fail();
+    reg.register(Arc::new(CalcTool)).await.or_fail();
+    reg.register(Arc::new(PinnedTool)).await.or_fail();
 
     // 1. Unary Responses in Dynamic mode
     let dynamic_opts = ChatOptions {
@@ -1087,7 +1088,7 @@ async fn responses_unary_and_streaming_support_code_and_dynamic_modes() {
         &dynamic_opts,
     )
     .await
-    .unwrap();
+    .or_fail();
     assert_eq!(unary_out.content.as_deref(), Some("72F"));
 
     // 2. Streaming Responses in Code mode
@@ -1106,7 +1107,7 @@ async fn responses_unary_and_streaming_support_code_and_dynamic_modes() {
         StreamCallbacks::new(|d: String| streamed.push_str(&d), |_| {}),
     )
     .await
-    .unwrap();
+    .or_fail();
     assert_eq!(streamed, "72F");
     assert_eq!(stream_out.content, "72F");
 
@@ -1176,10 +1177,10 @@ async fn code_mode_multiturn_conversation_calls_code_directly_on_turn_two() {
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let reg = ToolRegistry::new();
-    reg.register(Arc::new(WeatherTool)).await.unwrap();
-    reg.register(Arc::new(CalcTool)).await.unwrap();
+    reg.register(Arc::new(WeatherTool)).await.or_fail();
+    reg.register(Arc::new(CalcTool)).await.or_fail();
     let hooks = HookRegistry::new();
     let guardrails = GuardrailRegistry::new();
     let opts = ChatOptions {
@@ -1197,14 +1198,14 @@ async fn code_mode_multiturn_conversation_calls_code_directly_on_turn_two() {
     let turn1 = conv
         .complete(&http, &reg, &hooks, &guardrails, &opts)
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(turn1.content.as_deref(), Some("It is 72F in Paris."));
 
     conv.push_user("And what about Lyon?");
     let turn2 = conv
         .complete(&http, &reg, &hooks, &guardrails, &opts)
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(turn2.content.as_deref(), Some("72F in Lyon."));
     let code_turn2 = turn2
         .messages
@@ -1213,8 +1214,8 @@ async fn code_mode_multiturn_conversation_calls_code_directly_on_turn_two() {
         .find(|m| m.role == "tool" && m.name.as_deref() == Some(CODE_TOOL_NAME))
         .and_then(|m| m.content.as_ref())
         .and_then(|c| c.as_text())
-        .unwrap();
-    let parsed: serde_json::Value = serde_json::from_str(code_turn2).unwrap();
+        .or_fail();
+    let parsed: serde_json::Value = serde_json::from_str(code_turn2).or_fail();
     assert_eq!(parsed["ok"], true);
     assert_eq!(parsed["result"]["city"], "Lyon");
 }

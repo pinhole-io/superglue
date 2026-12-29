@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use superglue::audit::{AuditError, AuditStore, JsonlRunStore, MemoryRunStore, RunRecorder};
+use superglue::fixture::{Fixture as _, FixtureError as _};
 use superglue::hooks::{HookContext, HookHandler, HookStage};
 use superglue::proto;
 
@@ -25,11 +26,11 @@ async fn runstore_insert_and_get() {
         model_used: None,
         previous_response_id: None,
     };
-    store.insert(record).await.unwrap();
+    store.insert(record).await.or_fail();
 
     let found = store.get("req-1").await;
     assert!(found.is_some());
-    assert_eq!(found.unwrap().request_id, "req-1");
+    assert_eq!(found.or_fail().request_id, "req-1");
 }
 
 #[tokio::test]
@@ -56,7 +57,7 @@ async fn runstore_list_all() {
                 previous_response_id: None,
             })
             .await
-            .unwrap();
+            .or_fail();
     }
     let all = store.list().await;
     assert_eq!(all.len(), 3);
@@ -81,7 +82,7 @@ async fn runstore_clear() {
             previous_response_id: None,
         })
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(store.len().await, 1);
     store.clear().await;
     assert_eq!(store.len().await, 0);
@@ -106,7 +107,7 @@ async fn runstore_capacity_cap_evicts_oldest() {
                 previous_response_id: None,
             })
             .await
-            .unwrap();
+            .or_fail();
     }
     // Only the 3 most recently inserted records should remain.
     assert_eq!(store.len().await, 3);
@@ -126,7 +127,7 @@ async fn runrecorder_caps_hook_events() {
         recorder
             .execute(HookContext::new(HookStage::OnRetry, format!("retry-{i}")))
             .await
-            .unwrap();
+            .or_fail();
     }
 
     assert_eq!(recorder.peek_events().await.len(), 2);
@@ -145,8 +146,8 @@ async fn runrecorder_accumulates_events_on_execute() {
     let ctx1 = HookContext::new(HookStage::PreCompletion, "hello");
     let ctx2 = HookContext::with_meta(HookStage::PreTool, "{}", "tool_name", "echo");
 
-    recorder.execute(ctx1).await.unwrap();
-    recorder.execute(ctx2).await.unwrap();
+    recorder.execute(ctx1).await.or_fail();
+    recorder.execute(ctx2).await.or_fail();
 
     let events = recorder.peek_events().await;
     assert_eq!(events.len(), 2);
@@ -166,7 +167,7 @@ async fn runrecorder_finish_stores_record_and_clears_events() {
     recorder
         .execute(HookContext::new(HookStage::PostCompletion, "hi"))
         .await
-        .unwrap();
+        .or_fail();
 
     let outcome = proto::CompletionOutcome {
         content: Some("hi".into()),
@@ -180,7 +181,7 @@ async fn runrecorder_finish_stores_record_and_clears_events() {
         .await;
 
     // The record should now be in the store.
-    let record = store.get("req-abc").await.unwrap();
+    let record = store.get("req-abc").await.or_fail();
     assert_eq!(record.request_id, "req-abc");
     assert_eq!(record.hook_events.len(), 1);
     assert_eq!(record.hook_events[0].stage, "post_completion");
@@ -230,7 +231,7 @@ async fn resume_context_restores_messages_and_options() {
         &record,
         superglue::chat::ChatOptions::default(),
     )
-    .unwrap();
+    .or_fail();
     assert_eq!(ctx.options.model, "openai:gpt-4o-mini");
     assert_eq!(ctx.messages.len(), 1);
     assert_eq!(ctx.previous_response_id.as_deref(), Some("resp_123"));
@@ -244,7 +245,7 @@ async fn runrecorder_hook_events_include_timestamp() {
     recorder
         .execute(HookContext::new(HookStage::OnRetry, "retry"))
         .await
-        .unwrap();
+        .or_fail();
 
     let events = recorder.peek_events().await;
     assert!(events[0].timestamp_ms > 0, "timestamp should be positive");
@@ -324,15 +325,15 @@ fn roles(record: &proto::RunRecord) -> Vec<&str> {
 
 async fn append_all(store: &JsonlRunStore, steps: Vec<proto::WorkflowTransition>) {
     for transition in steps {
-        store.append(transition).await.unwrap();
+        store.append(transition).await.or_fail();
     }
 }
 
 #[tokio::test]
 async fn jsonl_partial_run_survives_reopen_and_resumes() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     {
-        let store = JsonlRunStore::open(dir.path()).unwrap();
+        let store = JsonlRunStore::open(dir.path()).or_fail();
         append_all(
             &store,
             vec![
@@ -345,8 +346,8 @@ async fn jsonl_partial_run_survives_reopen_and_resumes() {
         .await;
     }
 
-    let store = JsonlRunStore::open(dir.path()).unwrap();
-    let record = store.get(RUN).await.expect("partial run replays");
+    let store = JsonlRunStore::open(dir.path()).or_fail();
+    let record = store.get(RUN).await.or_fail_with("partial run replays");
     assert_eq!(roles(&record), ["user", "assistant", "tool"]);
     assert!(record.outcome.is_none());
 
@@ -354,36 +355,36 @@ async fn jsonl_partial_run_survives_reopen_and_resumes() {
         &record,
         superglue::chat::ChatOptions::default(),
     )
-    .expect("options_json from run_started");
+    .or_fail_with("options_json from run_started");
     assert_eq!(ctx.options.model, "openai:gpt-4o-mini");
     assert_eq!(ctx.messages.len(), 3);
 }
 
 #[tokio::test]
 async fn jsonl_skips_truncated_last_line() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = JsonlRunStore::open(dir.path()).unwrap();
+    let dir = tempfile::tempdir().or_fail();
+    let store = JsonlRunStore::open(dir.path()).or_fail();
     append_all(&store, vec![started(), appended(text("user", "hi"))]).await;
 
     use std::io::Write;
     let mut file = std::fs::OpenOptions::new()
         .append(true)
         .open(dir.path().join(format!("{RUN}.jsonl")))
-        .unwrap();
-    write!(file, r#"{{"request_id":"run-1","kind":"message_app"#).unwrap();
+        .or_fail();
+    write!(file, r#"{{"request_id":"run-1","kind":"message_app"#).or_fail();
 
-    let record = store.get(RUN).await.expect("good lines still replay");
+    let record = store.get(RUN).await.or_fail_with("good lines still replay");
     assert_eq!(roles(&record), ["user"]);
 }
 
 #[tokio::test]
 async fn jsonl_rejects_path_like_request_id() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = JsonlRunStore::open(dir.path().join("audit")).unwrap();
+    let dir = tempfile::tempdir().or_fail();
+    let store = JsonlRunStore::open(dir.path().join("audit")).or_fail();
     let mut transition = started();
     transition.request_id = "../escape".into();
 
-    let error = store.append(transition).await.unwrap_err();
+    let error = store.append(transition).await.err_or_fail();
     assert!(matches!(error, AuditError::BadRequestId));
     assert!(store.get("../escape").await.is_none());
     assert!(!dir.path().join("escape.jsonl").exists());
@@ -391,8 +392,8 @@ async fn jsonl_rejects_path_like_request_id() {
 
 #[tokio::test]
 async fn jsonl_drops_incomplete_tool_round() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = JsonlRunStore::open(dir.path()).unwrap();
+    let dir = tempfile::tempdir().or_fail();
+    let store = JsonlRunStore::open(dir.path()).or_fail();
     append_all(
         &store,
         vec![
@@ -404,14 +405,14 @@ async fn jsonl_drops_incomplete_tool_round() {
     )
     .await;
 
-    let record = store.get(RUN).await.unwrap();
+    let record = store.get(RUN).await.or_fail();
     assert_eq!(roles(&record), ["user"], "the unfinished round runs again");
 }
 
 #[tokio::test]
 async fn jsonl_run_started_replaces_earlier_attempt() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = JsonlRunStore::open(dir.path()).unwrap();
+    let dir = tempfile::tempdir().or_fail();
+    let store = JsonlRunStore::open(dir.path()).or_fail();
     append_all(
         &store,
         vec![
@@ -424,14 +425,14 @@ async fn jsonl_run_started_replaces_earlier_attempt() {
     )
     .await;
 
-    let record = store.get(RUN).await.unwrap();
+    let record = store.get(RUN).await.or_fail();
     assert_eq!(roles(&record), ["user", "assistant"]);
 }
 
 #[tokio::test]
 async fn jsonl_insert_writes_record_without_a_step_file() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = JsonlRunStore::open(dir.path()).unwrap();
+    let dir = tempfile::tempdir().or_fail();
+    let store = JsonlRunStore::open(dir.path()).or_fail();
     store
         .insert(proto::RunRecord {
             request_id: RUN.into(),
@@ -447,7 +448,7 @@ async fn jsonl_insert_writes_record_without_a_step_file() {
             ..Default::default()
         })
         .await
-        .unwrap();
+        .or_fail();
 
     let listed = store.list().await;
     assert_eq!(listed.len(), 1);
@@ -459,14 +460,14 @@ async fn jsonl_insert_writes_record_without_a_step_file() {
 #[tokio::test]
 async fn jsonl_files_are_private() {
     use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let root = dir.path().join("audit");
-    let store = JsonlRunStore::open(&root).unwrap();
-    store.append(started()).await.unwrap();
+    let store = JsonlRunStore::open(&root).or_fail();
+    store.append(started()).await.or_fail();
 
-    let dir_mode = std::fs::metadata(&root).unwrap().permissions().mode() & 0o777;
+    let dir_mode = std::fs::metadata(&root).or_fail().permissions().mode() & 0o777;
     let file_mode = std::fs::metadata(root.join(format!("{RUN}.jsonl")))
-        .unwrap()
+        .or_fail()
         .permissions()
         .mode()
         & 0o777;
@@ -477,8 +478,8 @@ async fn jsonl_files_are_private() {
 #[tokio::test]
 async fn memory_store_folds_partial_run_until_insert() {
     let store = MemoryRunStore::new(None);
-    store.append(started()).await.unwrap();
-    store.append(appended(text("user", "hi"))).await.unwrap();
-    assert_eq!(roles(&store.get(RUN).await.unwrap()), ["user"]);
+    store.append(started()).await.or_fail();
+    store.append(appended(text("user", "hi"))).await.or_fail();
+    assert_eq!(roles(&store.get(RUN).await.or_fail()), ["user"]);
     assert_eq!(store.len().await, 0);
 }

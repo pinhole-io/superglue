@@ -23,7 +23,7 @@ else
 fi
 
 echo "Tailscale-only gateway (no public DNS required)."
-echo "  Gateway URL: http://${TARGET_HOST}:8080"
-echo "  Admin UI:    http://${TARGET_HOST}:8080/admin"
+echo "  Gateway URL: https://${TARGET_HOST}:8080"
+echo "  Admin UI:    https://${TARGET_HOST}:8080/admin"
 echo ""
 echo "Reminder: if gateway.myharn.sh still has a public Cloudflare A record, delete it in Cloudflare DNS."

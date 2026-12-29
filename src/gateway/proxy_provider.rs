@@ -478,9 +478,11 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    use crate::fixture::Fixture as _;
+
     #[test]
     fn slug_rejects_builtin_and_bad_shape() {
-        assert_eq!(normalize_slug("Home-Lab").unwrap(), "home-lab");
+        assert_eq!(normalize_slug("Home-Lab").or_fail(), "home-lab");
         assert!(normalize_slug("openai").is_err());
         assert!(normalize_slug("9lab").is_err());
         assert!(normalize_slug("has space").is_err());
@@ -489,11 +491,11 @@ mod tests {
     #[test]
     fn base_url_allows_private_hosts_and_keeps_the_query() {
         assert_eq!(
-            normalize_base_url("http://127.0.0.1:11434/v1/").unwrap(),
+            normalize_base_url("http://127.0.0.1:11434/v1/").or_fail(),
             "http://127.0.0.1:11434/v1"
         );
         assert_eq!(
-            normalize_base_url("https://llm.internal/openai?api-version=1").unwrap(),
+            normalize_base_url("https://llm.internal/openai?api-version=1").or_fail(),
             "https://llm.internal/openai?api-version=1"
         );
         assert!(normalize_base_url("https://user:pass@host").is_err());

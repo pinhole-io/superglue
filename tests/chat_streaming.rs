@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use superglue::chat::{ChatOptions, stream_complete};
+use superglue::fixture::{Fixture as _, FixtureError as _};
 use superglue::guardrails::GuardrailRegistry;
 use superglue::hooks::HookRegistry;
 use superglue::http::{ClientConfig, HttpClient};
@@ -67,7 +68,7 @@ async fn stream_delivers_all_tokens_in_order() {
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let mut received = Vec::new();
     let out = stream_complete(
         &http,
@@ -78,7 +79,7 @@ async fn stream_delivers_all_tokens_in_order() {
         |d| received.push(d),
     )
     .await
-    .unwrap();
+    .or_fail();
 
     assert_eq!(received, tokens);
     assert_eq!(out.content, "The quick brown fox");
@@ -100,7 +101,7 @@ async fn usage_extracted_from_final_chunk() {
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let out = stream_complete(
         &http,
         &HookRegistry::new(),
@@ -110,9 +111,9 @@ async fn usage_extracted_from_final_chunk() {
         |_| {},
     )
     .await
-    .unwrap();
+    .or_fail();
 
-    let u = out.usage.as_ref().expect("usage should be present");
+    let u = out.usage.as_ref().or_fail_with("usage should be present");
     assert_eq!(u.prompt_tokens, 5);
     assert_eq!(u.completion_tokens, 3);
     assert_eq!(u.total_tokens, 8);
@@ -140,7 +141,7 @@ async fn finish_reason_length_in_stream() {
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let out = stream_complete(
         &http,
         &HookRegistry::new(),
@@ -150,7 +151,7 @@ async fn finish_reason_length_in_stream() {
         |_| {},
     )
     .await
-    .unwrap();
+    .or_fail();
     assert_eq!(out.finish_reason.as_deref(), Some("length"));
 }
 
@@ -183,7 +184,7 @@ async fn empty_delta_content_not_forwarded_to_callback() {
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let mut tokens: Vec<String> = Vec::new();
     let out = stream_complete(
         &http,
@@ -194,7 +195,7 @@ async fn empty_delta_content_not_forwarded_to_callback() {
         |d| tokens.push(d),
     )
     .await
-    .unwrap();
+    .or_fail();
 
     // Only non-empty tokens should reach the callback
     assert_eq!(tokens, vec!["hello", " world"]);
@@ -235,7 +236,7 @@ async fn null_content_delta_not_forwarded() {
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let mut tokens = Vec::new();
     let out = stream_complete(
         &http,
@@ -246,7 +247,7 @@ async fn null_content_delta_not_forwarded() {
         |d| tokens.push(d),
     )
     .await
-    .unwrap();
+    .or_fail();
     // Only the real content token should reach the callback
     assert_eq!(tokens, vec!["hello"]);
     assert_eq!(out.content, "hello");
@@ -265,7 +266,7 @@ async fn stream_non_200_returns_error() {
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let err = stream_complete(
         &http,
         &HookRegistry::new(),
@@ -275,7 +276,7 @@ async fn stream_non_200_returns_error() {
         |_| {},
     )
     .await
-    .unwrap_err();
+    .err_or_fail();
     assert!(
         matches!(err, superglue::chat::ChatError::Http(_)),
         "expected Http error, got {err:?}"
@@ -291,7 +292,7 @@ async fn stream_403_returns_error() {
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let err = stream_complete(
         &http,
         &HookRegistry::new(),
@@ -301,7 +302,7 @@ async fn stream_403_returns_error() {
         |_| {},
     )
     .await
-    .unwrap_err();
+    .err_or_fail();
     assert!(matches!(err, superglue::chat::ChatError::Http(_)));
 }
 
@@ -319,7 +320,7 @@ async fn stream_with_no_content_tokens_returns_empty_string() {
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let mut tokens = Vec::<String>::new();
     let out = stream_complete(
         &http,
@@ -330,7 +331,7 @@ async fn stream_with_no_content_tokens_returns_empty_string() {
         |d| tokens.push(d),
     )
     .await
-    .unwrap();
+    .or_fail();
 
     assert!(tokens.is_empty());
     assert!(out.content.is_empty());
@@ -354,13 +355,13 @@ async fn stream_system_prompt_prepended() {
         .and(path("/v1/chat/completions"))
         .respond_with(move |req: &Request| {
             let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
-            *cap.lock().unwrap() = Some(body);
+            *cap.lock().or_fail() = Some(body);
             ResponseTemplate::new(200).set_body_raw("data: [DONE]\n\n", "text/event-stream")
         })
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let opts = ChatOptions {
         base_url: server.uri(),
         api_key: secrecy::SecretString::from("sk-test".to_string()),
@@ -377,10 +378,10 @@ async fn stream_system_prompt_prepended() {
         |_| {},
     )
     .await
-    .unwrap();
+    .or_fail();
 
-    let body = captured.lock().unwrap().take().unwrap();
-    let messages = body["messages"].as_array().unwrap();
+    let body = captured.lock().or_fail().take().or_fail();
+    let messages = body["messages"].as_array().or_fail();
     assert_eq!(messages[0]["role"], "system");
     assert_eq!(messages[0]["content"], "Always respond in JSON.");
 }
@@ -402,13 +403,13 @@ async fn stream_request_always_sets_stream_true() {
         .and(path("/v1/chat/completions"))
         .respond_with(move |req: &Request| {
             let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
-            *cap.lock().unwrap() = Some(body);
+            *cap.lock().or_fail() = Some(body);
             ResponseTemplate::new(200).set_body_raw("data: [DONE]\n\n", "text/event-stream")
         })
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     stream_complete(
         &http,
         &HookRegistry::new(),
@@ -418,9 +419,9 @@ async fn stream_request_always_sets_stream_true() {
         |_| {},
     )
     .await
-    .unwrap();
+    .or_fail();
 
-    let body = captured.lock().unwrap().take().unwrap();
+    let body = captured.lock().or_fail().take().or_fail();
     assert_eq!(body["stream"], true);
     assert_eq!(body["stream_options"]["include_usage"], true);
 }
@@ -443,7 +444,7 @@ async fn concurrent_streams_all_succeed() {
         .mount(&server)
         .await;
 
-    let http = Arc::new(HttpClient::new(ClientConfig::default()).unwrap());
+    let http = Arc::new(HttpClient::new(ClientConfig::default()).or_fail());
     let opts = Arc::new(opts(server.uri()));
 
     let handles: Vec<_> = (0..6)
@@ -460,7 +461,7 @@ async fn concurrent_streams_all_succeed() {
                     |_| {},
                 )
                 .await
-                .unwrap()
+                .or_fail()
             })
         })
         .collect();
@@ -468,6 +469,6 @@ async fn concurrent_streams_all_succeed() {
     let results = futures_util::future::join_all(handles).await;
     assert_eq!(count.load(Ordering::SeqCst), 6);
     for r in results {
-        assert_eq!(r.unwrap().content, "hello");
+        assert_eq!(r.or_fail().content, "hello");
     }
 }

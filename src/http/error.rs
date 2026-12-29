@@ -148,13 +148,19 @@ fn parse_provider_error_message(body: &str) -> Option<String> {
 }
 
 fn redact_sensitive_text(text: &str) -> String {
-    static REDACT_RE: OnceLock<Regex> = OnceLock::new();
-    let pattern = REDACT_RE.get_or_init(|| {
-        Regex::new(
-            r#"(?i)((?:authorization|api[-_]?key|token|password|secret)\s*[:=]\s*(?:bearer\s+)?|bearer\s+)(["']?)[^"'\s,}]+(["']?)"#,
-        )
-        .expect("redaction regex must compile")
-    });
+    static REDACT_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    let Some(pattern) = REDACT_RE
+        .get_or_init(|| {
+            Regex::new(
+                r#"(?i)((?:authorization|api[-_]?key|token|password|secret)\s*[:=]\s*(?:bearer\s+)?|bearer\s+)(["']?)[^"'\s,}]+(["']?)"#,
+            )
+            .ok()
+        })
+        .as_ref()
+    else {
+        // Fail closed: without the pattern, no part of `text` is known to be safe.
+        return "[REDACTED]".to_string();
+    };
     pattern
         .replace_all(text, "${1}${2}[REDACTED]${3}")
         .into_owned()

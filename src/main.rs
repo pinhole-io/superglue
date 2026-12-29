@@ -185,9 +185,13 @@ async fn main() -> std::process::ExitCode {
                 client_ca_pem,
             };
 
-            let http = Arc::new(
-                HttpClient::new(ClientConfig::default()).expect("failed to build HttpClient"),
-            );
+            let http = match HttpClient::new(ClientConfig::default()) {
+                Ok(client) => Arc::new(client),
+                Err(e) => {
+                    eprintln!("error: build HttpClient: {e}");
+                    return std::process::ExitCode::FAILURE;
+                }
+            };
             let tools = Arc::new(ToolRegistry::new());
             let hooks = Arc::new(HookRegistry::new());
             let guardrails = Arc::new(GuardrailRegistry::new());

@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use serde_json::json;
+use superglue::fixture::{Fixture as _, FixtureError as _};
 use superglue::http::{ClientConfig, HttpClient, RetryPolicy};
 use superglue::judge::{
     JudgeConfig, JudgeError, JudgeInput, JudgeItem, JudgeOverrides, OnError, run,
@@ -19,7 +20,7 @@ fn no_retry_http() -> HttpClient {
         },
         ..ClientConfig::default()
     };
-    HttpClient::new(config).expect("http")
+    HttpClient::new(config).or_fail_with("http")
 }
 
 fn typesafe_creds(base_url: &str) -> ProviderCredentials {
@@ -66,7 +67,7 @@ fn gate_config(on_error: &str) -> JudgeConfig {
             }}]
         }}"#
     ))
-    .expect("config")
+    .or_fail_with("config")
 }
 
 #[tokio::test]
@@ -86,7 +87,7 @@ async fn mapped_bool_comes_from_choice() {
         JudgeOverrides::default(),
     )
     .await
-    .expect("judge");
+    .or_fail_with("judge");
     assert_eq!(verdict.bool("expand"), Some(true));
 }
 
@@ -111,7 +112,7 @@ async fn low_confidence_omits_the_output() {
         JudgeOverrides::default(),
     )
     .await
-    .expect("judge");
+    .or_fail_with("judge");
     assert!(verdict.bool("expand").is_none());
     assert!(verdict.is_empty());
 }
@@ -146,7 +147,7 @@ async fn repeat_map_keeps_answered_items() {
             }
         }"#,
     )
-    .expect("config");
+    .or_fail_with("config");
     let verdict = run(
         &no_retry_http(),
         &typesafe_creds(&server.uri()),
@@ -156,8 +157,8 @@ async fn repeat_map_keeps_answered_items() {
         JudgeOverrides::default(),
     )
     .await
-    .expect("judge");
-    let scores = verdict.map("scores").expect("scores");
+    .or_fail_with("judge");
+    let scores = verdict.map("scores").or_fail_with("scores");
     assert_eq!(
         scores.get("a").and_then(|value| value.as_number()),
         Some(1.5)
@@ -184,7 +185,7 @@ async fn upstream_error_returns_the_error_policy() {
         JudgeOverrides::default(),
     )
     .await
-    .expect_err("error policy");
+    .err_or_fail_with("error policy");
     assert!(matches!(err, JudgeError::Upstream));
     assert!(!err.to_string().contains("exploded"));
 
@@ -196,7 +197,7 @@ async fn upstream_error_returns_the_error_policy() {
         JudgeOverrides::default(),
     )
     .await
-    .expect("empty policy");
+    .or_fail_with("empty policy");
     assert!(verdict.is_empty());
     assert!(matches!(gate_config("empty").on_error, OnError::Empty));
 }
@@ -225,6 +226,6 @@ async fn timeout_follows_the_error_policy() {
         },
     )
     .await
-    .expect_err("timeout");
+    .err_or_fail_with("timeout");
     assert!(matches!(err, JudgeError::Timeout));
 }

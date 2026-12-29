@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use serde_json::json;
 use superglue::client::Client;
+use superglue::fixture::{Fixture as _, FixtureError as _};
 use superglue::guardrails::{GuardrailHandler, GuardrailOutcome, GuardrailStage};
 use superglue::http::{ClientConfig, HttpClient, RetryPolicy};
 use superglue::providers::{ProviderCredentials, ProviderId};
@@ -39,7 +40,7 @@ fn no_retry_http() -> HttpClient {
         },
         ..ClientConfig::default()
     };
-    HttpClient::new(config).expect("http")
+    HttpClient::new(config).or_fail_with("http")
 }
 
 #[tokio::test]
@@ -59,7 +60,7 @@ async fn system_one_success() {
         SystemOneRequest::new("Help ASAP", questions),
     )
     .await
-    .expect("system_one");
+    .or_fail_with("system_one");
     assert_eq!(
         response.answer("is_urgent").and_then(|a| a.noul()),
         Some(0.92)
@@ -84,7 +85,7 @@ async fn system_one_validation_error() {
         SystemOneRequest::new("x", Questions::new()),
     )
     .await
-    .expect_err("422");
+    .err_or_fail_with("422");
     assert!(matches!(err, SystemOneError::Validation(_)));
 }
 
@@ -105,7 +106,7 @@ async fn system_one_rate_limit_without_retry() {
         SystemOneRequest::new("x", Questions::new()),
     )
     .await
-    .expect_err("429");
+    .err_or_fail_with("429");
     assert!(matches!(err, SystemOneError::Http(_)));
 }
 
@@ -117,7 +118,7 @@ async fn system_one_missing_key() {
         SystemOneRequest::new("x", Questions::new()),
     )
     .await
-    .expect_err("missing key");
+    .err_or_fail_with("missing key");
     assert!(matches!(err, SystemOneError::Credentials(_)));
 }
 
@@ -135,13 +136,13 @@ async fn client_system_one_uses_provider_key() {
         .api_key_for(ProviderId::TypeSafe, "ts-test")
         .base_url_for(ProviderId::TypeSafe, server.uri())
         .build()
-        .expect("client");
+        .or_fail_with("client");
     let mut questions = Questions::new();
     questions.insert("is_urgent", Noul::new("urgent?"));
     let response = client
         .system_one(SystemOneRequest::new("Help", questions))
         .await
-        .expect("client system_one");
+        .or_fail_with("client system_one");
     assert_eq!(
         response.answer("is_urgent").and_then(|a| a.noul()),
         Some(0.92)

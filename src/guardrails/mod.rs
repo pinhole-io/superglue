@@ -17,7 +17,7 @@
 //! };
 //! use std::sync::Arc;
 //!
-//! async fn example() {
+//! async fn example() -> Result<(), Box<dyn std::error::Error>> {
 //!     let guardrails = GuardrailRegistry::new();
 //!
 //!     // Block any input containing "badword".
@@ -25,10 +25,11 @@
 //!         .add_input(GuardrailConfig {
 //!             name: "blocklist".into(),
 //!             handler: Arc::new(
-//!                 BlocklistGuardrail::new(&["badword"], BlocklistAction::Block).unwrap(),
+//!                 BlocklistGuardrail::new(&["badword"], BlocklistAction::Block)?,
 //!             ),
 //!         })
 //!         .await;
+//!     Ok(())
 //! }
 //! ```
 
@@ -354,7 +355,14 @@ fn redact_patterns_with_set(patterns: &[Regex], set: Option<&RegexSet>, content:
     current.into_owned()
 }
 
-fn secret_content_may_match(patterns: &[Regex], fast_set: &RegexSet, content: &str) -> bool {
+fn secret_content_may_match(
+    patterns: &[Regex],
+    fast_set: Option<&RegexSet>,
+    content: &str,
+) -> bool {
+    let Some(fast_set) = fast_set else {
+        return patterns.iter().any(|pat| pat.is_match(content));
+    };
     if fast_set.is_match(content) {
         return true;
     }
@@ -490,8 +498,10 @@ static PII_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         .collect()
 });
 
-static PII_REGEX_SET: LazyLock<RegexSet> = LazyLock::new(|| {
-    RegexSet::new(PII_PATTERNS.iter().map(Regex::as_str)).expect("compiled PII regexes build set")
+static PII_REGEX_SET: LazyLock<Option<RegexSet>> = LazyLock::new(|| {
+    RegexSet::new(PII_PATTERNS.iter().map(Regex::as_str))
+        .map_err(|e| warn!("PII regex set compile error: {e}"))
+        .ok()
 });
 
 /// Guardrail that automatically redacts common PII patterns (emails, US phone
@@ -500,7 +510,7 @@ static PII_REGEX_SET: LazyLock<RegexSet> = LazyLock::new(|| {
 /// This is always an allow-with-transform guardrail — it never blocks.
 pub struct PiiRedactGuardrail {
     patterns: &'static [Regex],
-    regex_set: &'static RegexSet,
+    regex_set: Option<&'static RegexSet>,
     stages: HashSet<GuardrailStage>,
 }
 
@@ -512,7 +522,7 @@ impl PiiRedactGuardrail {
         stages.insert(GuardrailStage::Output);
         PiiRedactGuardrail {
             patterns: PII_PATTERNS.as_slice(),
-            regex_set: &PII_REGEX_SET,
+            regex_set: PII_REGEX_SET.as_ref(),
             stages,
         }
     }
@@ -568,7 +578,7 @@ impl GuardrailHandler for PiiRedactGuardrail {
         }
         GuardrailOutcome::Allow(redact_patterns_with_set(
             self.patterns,
-            Some(self.regex_set),
+            self.regex_set,
             content,
         ))
     }
@@ -613,14 +623,15 @@ static SECRET_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
 
 /// Fast ASCII secret patterns. Case-insensitive and PEM patterns stay off this set
 /// because a mixed `RegexSet` is slower than sequential scans on clean text.
-static SECRET_FAST_REGEX_SET: LazyLock<RegexSet> = LazyLock::new(|| {
+static SECRET_FAST_REGEX_SET: LazyLock<Option<RegexSet>> = LazyLock::new(|| {
     RegexSet::new(
         SECRET_PATTERNS
             .iter()
             .take(SECRET_FAST_PATTERN_COUNT)
             .map(Regex::as_str),
     )
-    .expect("compiled ASCII secret regexes build set")
+    .map_err(|e| warn!("secret fast regex set compile error: {e}"))
+    .ok()
 });
 
 /// Guardrail that redacts common secret/credential patterns in text.
@@ -628,7 +639,7 @@ static SECRET_FAST_REGEX_SET: LazyLock<RegexSet> = LazyLock::new(|| {
 /// Always allow-with-transform — never blocks.
 pub struct SecretRedactGuardrail {
     patterns: &'static [Regex],
-    fast_regex_set: &'static RegexSet,
+    fast_regex_set: Option<&'static RegexSet>,
     stages: HashSet<GuardrailStage>,
 }
 
@@ -639,7 +650,7 @@ impl SecretRedactGuardrail {
         stages.insert(GuardrailStage::Output);
         SecretRedactGuardrail {
             patterns: SECRET_PATTERNS.as_slice(),
-            fast_regex_set: &SECRET_FAST_REGEX_SET,
+            fast_regex_set: SECRET_FAST_REGEX_SET.as_ref(),
             stages,
         }
     }

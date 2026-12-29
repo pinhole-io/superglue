@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Configure Tailscale + Superglue gateway + embedded admin UI on an Ubuntu host.
-# The gateway binds exclusively to the host Tailscale IPv4 address on port 8080.
+# The gateway binds exclusively to the host Tailscale IPv4 address on port 8080
+# and serves HTTPS with a Tailscale MagicDNS certificate.
 # After Tailscale SSH and /health succeed, temporary public SSH ingress is revoked.
 # Usage: ./setup-server.sh [user@host] [--local-binary /path/to/superglue]
 set -euo pipefail
@@ -193,15 +194,15 @@ if [[ -z "${LOCAL_BINARY}" ]]; then
       echo "error: cargo-zigbuild is required to cross-compile for aarch64 from ${HOST_ARCH}" >&2
       exit 1
     fi
-    echo "Cross-building superglue (aarch64-unknown-linux-gnu, features: gateway)..."
+    echo "Cross-building superglue (aarch64-unknown-linux-gnu, features: gateway,capture)..."
     CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="" \
-      cargo zigbuild --locked --release --features gateway \
+      cargo zigbuild --locked --release --features gateway,capture \
       --target aarch64-unknown-linux-gnu.2.39 \
       --manifest-path "${SUPERGLUE_DIR}/Cargo.toml" --bin superglue
     LOCAL_BINARY="${TARGET_ROOT}/aarch64-unknown-linux-gnu/release/superglue"
   else
-    echo "Building superglue release binary (features: gateway)..."
-    cargo build --locked --release --features gateway \
+    echo "Building superglue release binary (features: gateway,capture)..."
+    cargo build --locked --release --features gateway,capture \
       --manifest-path "${SUPERGLUE_DIR}/Cargo.toml" --bin superglue
     LOCAL_BINARY="${TARGET_ROOT}/release/superglue"
   fi
@@ -257,16 +258,56 @@ if [[ -z "${TS_IP}" || -z "${TS_DNS}" ]]; then
 fi
 echo "Tailscale node: ${TS_DNS} (${TS_IP})"
 
+DATA_DIR="${REMOTE_HOME}/superglue"
+ENV_DIR="${REMOTE_HOME}/.superglue"
+
+echo "Issuing Tailscale HTTPS certificate for ${TS_DNS}..."
+ssh "${SSH_OPTS[@]}" "${REMOTE}" "mkdir -p ${ENV_DIR} && chmod 700 ${ENV_DIR}"
+ssh "${SSH_OPTS[@]}" "${REMOTE}" bash -s <<REMOTE_CERT
+set -euo pipefail
+TLS_DIR="${ENV_DIR}/tls"
+sudo install -d -o "${REMOTE_USER}" -g "${REMOTE_USER}" -m 700 "\${TLS_DIR}"
+TMP="\$(sudo mktemp -d /tmp/ts-cert.XXXXXX)"
+sudo chmod 700 "\${TMP}"
+cleanup() {
+  sudo rm -rf "\${TMP}"
+}
+trap cleanup EXIT
+sudo tailscale cert --cert-file "\${TMP}/gateway.crt" --key-file "\${TMP}/gateway.key" "${TS_DNS}"
+sudo install -o "${REMOTE_USER}" -g "${REMOTE_USER}" -m 644 "\${TMP}/gateway.crt" "\${TLS_DIR}/gateway.crt"
+sudo install -o "${REMOTE_USER}" -g "${REMOTE_USER}" -m 600 "\${TMP}/gateway.key" "\${TLS_DIR}/gateway.key"
+REMOTE_CERT
+
 echo "Copying superglue binary..."
 ssh "${SSH_OPTS[@]}" "${REMOTE}" "sudo mkdir -p /usr/local/bin"
 scp -q "${SSH_OPTS[@]}" "${LOCAL_BINARY}" "${REMOTE}:/tmp/superglue"
 ssh "${SSH_OPTS[@]}" "${REMOTE}" "sudo install -m 755 /tmp/superglue /usr/local/bin/superglue && rm /tmp/superglue"
 
-DATA_DIR="${REMOTE_HOME}/superglue"
-ENV_DIR="${REMOTE_HOME}/.superglue"
+INSTANCE_PROFILE="${SUPERGLUE_EC2_INSTANCE_PROFILE:-superglue-gateway-ec2}"
+if [[ -n "${SUPERGLUE_EC2_INSTANCE_ID:-}" ]]; then
+  REGION="${SUPERGLUE_EC2_REGION:-${AWS_REGION:-us-west-2}}"
+  if aws sts get-caller-identity --region "${REGION}" >/dev/null 2>&1; then
+    CURRENT_PROFILE="$(aws ec2 describe-instances \
+      --region "${REGION}" \
+      --instance-ids "${SUPERGLUE_EC2_INSTANCE_ID}" \
+      --query 'Reservations[0].Instances[0].IamInstanceProfile.Arn' \
+      --output text 2>/dev/null || true)"
+    if [[ -z "${CURRENT_PROFILE}" || "${CURRENT_PROFILE}" == "None" ]]; then
+      echo "Attaching instance profile ${INSTANCE_PROFILE} to ${SUPERGLUE_EC2_INSTANCE_ID}..."
+      aws ec2 associate-iam-instance-profile \
+        --region "${REGION}" \
+        --instance-id "${SUPERGLUE_EC2_INSTANCE_ID}" \
+        --iam-instance-profile "Name=${INSTANCE_PROFILE}" >/dev/null
+    else
+      echo "Instance profile already attached: ${CURRENT_PROFILE}"
+    fi
+  else
+    echo "warning: AWS credentials unavailable; attach instance profile ${INSTANCE_PROFILE} manually" >&2
+  fi
+fi
 
 echo "Writing data dir, server.env, and systemd unit..."
-ssh "${SSH_OPTS[@]}" "${REMOTE}" "mkdir -p ${DATA_DIR} ${ENV_DIR} && chmod 700 ${ENV_DIR}"
+ssh "${SSH_OPTS[@]}" "${REMOTE}" "mkdir -p ${DATA_DIR} ${ENV_DIR} ${DATA_DIR}/capture-spool && chmod 700 ${ENV_DIR} ${DATA_DIR}/capture-spool"
 
 if [[ -n "${SUPERGLUE_RESTORE_DB:-}" && -f "${SUPERGLUE_RESTORE_DB}" ]]; then
   echo "Restoring gateway SQLite DB from ${SUPERGLUE_RESTORE_DB}..."
@@ -288,14 +329,13 @@ RUNINFRA_GATEWAY_KEY=${RUNINFRA_KEY}
 VERCEL_GATEWAY_KEY=${VERCEL_KEY}
 TYPESAFE_API_KEY=${TYPESAFE_KEY}
 RUST_LOG=info
-EOF
-if [[ -n "${SUPERGLUE_CAPTURE_S3_BUCKET:-}" ]]; then
-  cat >> "${LOCAL_ENV_TMP}" <<EOF
+SUPERGLUE_TLS_CERT=${ENV_DIR}/tls/gateway.crt
+SUPERGLUE_TLS_KEY=${ENV_DIR}/tls/gateway.key
 AWS_REGION=${AWS_REGION:-us-west-2}
-SUPERGLUE_CAPTURE_S3_BUCKET=${SUPERGLUE_CAPTURE_S3_BUCKET}
+SUPERGLUE_CAPTURE_S3_BUCKET=${SUPERGLUE_CAPTURE_S3_BUCKET:-superglue-gateway-capture}
 SUPERGLUE_CAPTURE_S3_PREFIX=${SUPERGLUE_CAPTURE_S3_PREFIX:-gateway-capture}
+SUPERGLUE_CAPTURE_SPOOL_DIR=${DATA_DIR}/capture-spool
 EOF
-fi
 scp -q "${SSH_OPTS[@]}" "${LOCAL_ENV_TMP}" "${REMOTE}:${ENV_DIR}/server.env"
 rm -f "${LOCAL_ENV_TMP}"
 ssh "${SSH_OPTS[@]}" "${REMOTE}" "chmod 600 ${ENV_DIR}/server.env"
@@ -311,32 +351,46 @@ sudo systemctl enable superglue-gateway
 sudo systemctl restart superglue-gateway
 REMOTE_SYSTEMD
 
-echo "Waiting for Tailscale-bound health check on remote (${TS_IP}:${PORT})..."
+echo "Installing TLS certificate renewal timer..."
+scp -q "${SSH_OPTS[@]}" "${SCRIPT_DIR}/renew-gateway-cert.sh" "${REMOTE}:/tmp/renew-gateway-cert.sh"
+scp -q "${SSH_OPTS[@]}" "${SCRIPT_DIR}/superglue-gateway-cert.service" "${REMOTE}:/tmp/superglue-gateway-cert.service"
+scp -q "${SSH_OPTS[@]}" "${SCRIPT_DIR}/superglue-gateway-cert.timer" "${REMOTE}:/tmp/superglue-gateway-cert.timer"
+ssh "${SSH_OPTS[@]}" "${REMOTE}" bash -s <<'REMOTE_CERT_TIMER'
+set -euo pipefail
+sudo install -m 755 /tmp/renew-gateway-cert.sh /usr/local/sbin/renew-gateway-cert.sh
+sudo install -m 644 /tmp/superglue-gateway-cert.service /etc/systemd/system/superglue-gateway-cert.service
+sudo install -m 644 /tmp/superglue-gateway-cert.timer /etc/systemd/system/superglue-gateway-cert.timer
+rm -f /tmp/renew-gateway-cert.sh /tmp/superglue-gateway-cert.service /tmp/superglue-gateway-cert.timer
+sudo systemctl daemon-reload
+sudo systemctl enable --now superglue-gateway-cert.timer
+REMOTE_CERT_TIMER
+
+echo "Waiting for Tailscale-bound HTTPS health check on remote (${TS_DNS}:${PORT})..."
 LOCAL_OK=0
 for _ in $(seq 1 30); do
-  if ssh "${SSH_OPTS[@]}" "${REMOTE}" "curl -sf http://${TS_IP}:${PORT}/health" >/dev/null 2>&1; then
+  if ssh "${SSH_OPTS[@]}" "${REMOTE}" "curl -sf https://${TS_DNS}:${PORT}/health" >/dev/null 2>&1; then
     LOCAL_OK=1
     break
   fi
   sleep 2
 done
 if [[ "${LOCAL_OK}" -ne 1 ]]; then
-  echo "error: gateway health check failed on ${TS_IP}:${PORT}" >&2
+  echo "error: gateway HTTPS health check failed on ${TS_DNS}:${PORT}" >&2
   ssh "${SSH_OPTS[@]}" "${REMOTE}" "sudo journalctl -u superglue-gateway -n 40 --no-pager" >&2 || true
   exit 1
 fi
 
-echo "Verifying MagicDNS health from this machine (http://${TS_DNS}:${PORT}/health)..."
+echo "Verifying MagicDNS HTTPS health from this machine (https://${TS_DNS}:${PORT}/health)..."
 TS_OK=0
 for _ in $(seq 1 15); do
-  if curl -sf "http://${TS_DNS}:${PORT}/health" >/dev/null 2>&1; then
+  if curl -sf "https://${TS_DNS}:${PORT}/health" >/dev/null 2>&1; then
     TS_OK=1
     break
   fi
   sleep 2
 done
 if [[ "${TS_OK}" -ne 1 ]]; then
-  echo "error: MagicDNS health check failed from local host (http://${TS_DNS}:${PORT}/health)" >&2
+  echo "error: MagicDNS HTTPS health check failed from local host (https://${TS_DNS}:${PORT}/health)" >&2
   exit 1
 fi
 
@@ -376,7 +430,7 @@ fi
 
 # Persist operator env locally
 mkdir -p "${HOME}/.superglue"
-GATEWAY_URL="http://${TS_DNS}:${PORT}"
+GATEWAY_URL="https://${TS_DNS}:${PORT}"
 LOCAL_ENV="${HOME}/.superglue/gateway.env"
 umask 077
 cat > "${LOCAL_ENV}" <<EOF

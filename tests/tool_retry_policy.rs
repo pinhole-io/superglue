@@ -11,6 +11,7 @@ use std::sync::{
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use superglue::chat::{ChatError, ChatOptions, complete_with_tools};
+use superglue::fixture::{Fixture as _, FixtureError as _};
 use superglue::guardrails::GuardrailRegistry;
 use superglue::hooks::HookRegistry;
 use superglue::http::{ClientConfig, HttpClient};
@@ -134,10 +135,10 @@ async fn fail_fast_policy_propagates_tool_error() {
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let reg = ToolRegistry::new();
     // Default policy = FailFast.
-    reg.register(Arc::new(AlwaysFailTool)).await.unwrap();
+    reg.register(Arc::new(AlwaysFailTool)).await.or_fail();
 
     let err = complete_with_tools(
         &http,
@@ -148,7 +149,7 @@ async fn fail_fast_policy_propagates_tool_error() {
         &chat_options(&server.uri()),
     )
     .await
-    .unwrap_err();
+    .err_or_fail();
 
     assert!(
         matches!(err.root_cause(), ChatError::Tool(_)),
@@ -175,7 +176,7 @@ async fn skip_policy_continues_after_tool_error() {
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let reg = ToolRegistry::new();
     reg.register_with_policy(
         Arc::new(AlwaysFailTool),
@@ -184,7 +185,7 @@ async fn skip_policy_continues_after_tool_error() {
         },
     )
     .await
-    .unwrap();
+    .or_fail();
 
     let out = complete_with_tools(
         &http,
@@ -195,7 +196,7 @@ async fn skip_policy_continues_after_tool_error() {
         &chat_options(&server.uri()),
     )
     .await
-    .unwrap();
+    .or_fail();
 
     assert_eq!(out.content.as_deref(), Some("recovered"));
     assert_eq!(out.rounds, 2, "one round for tool call, one for final text");
@@ -221,7 +222,7 @@ async fn retry_policy_succeeds_on_second_attempt() {
         .await;
 
     let calls = Arc::new(AtomicU32::new(0));
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let reg = ToolRegistry::new();
     reg.register_with_policy(
         Arc::new(FlakeyTool {
@@ -237,7 +238,7 @@ async fn retry_policy_succeeds_on_second_attempt() {
         },
     )
     .await
-    .unwrap();
+    .or_fail();
 
     let out = complete_with_tools(
         &http,
@@ -248,7 +249,7 @@ async fn retry_policy_succeeds_on_second_attempt() {
         &chat_options(&server.uri()),
     )
     .await
-    .unwrap();
+    .or_fail();
 
     assert_eq!(out.content.as_deref(), Some("done"));
     // The flakey tool should have been called twice (1 fail + 1 success).
@@ -269,7 +270,7 @@ async fn retry_policy_exhausted_propagates_error() {
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let reg = ToolRegistry::new();
     reg.register_with_policy(
         Arc::new(AlwaysFailTool),
@@ -281,7 +282,7 @@ async fn retry_policy_exhausted_propagates_error() {
         },
     )
     .await
-    .unwrap();
+    .or_fail();
 
     let err = complete_with_tools(
         &http,
@@ -292,7 +293,7 @@ async fn retry_policy_exhausted_propagates_error() {
         &chat_options(&server.uri()),
     )
     .await
-    .unwrap_err();
+    .err_or_fail();
 
     assert!(
         matches!(err.root_cause(), ChatError::Tool(_)),
@@ -306,12 +307,12 @@ async fn register_with_policy_rejects_duplicates() {
     let reg = ToolRegistry::new();
     reg.register_with_policy(Arc::new(AlwaysFailTool), ToolRetryPolicy::default())
         .await
-        .unwrap();
+        .or_fail();
 
     let err = reg
         .register_with_policy(Arc::new(AlwaysFailTool), ToolRetryPolicy::default())
         .await
-        .unwrap_err();
+        .err_or_fail();
 
     assert!(
         matches!(

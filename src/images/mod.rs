@@ -366,6 +366,7 @@ fn restore_image_ref_part(part: &ContentPart, store: &ImageStore) -> ContentPart
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixture::Fixture as _;
     use crate::openai::ImageDetail;
 
     #[test]
@@ -408,7 +409,7 @@ mod tests {
         assert!(
             store
                 .get(&h1)
-                .unwrap()
+                .or_fail()
                 .data_url
                 .starts_with("data:image/png;base64,")
         );
@@ -483,13 +484,13 @@ mod tests {
     #[test]
     fn message_with_image_bytes_serialises_image_url() {
         let msg = message_with_image_bytes(Some("look"), "x.png", b"png");
-        let v = serde_json::to_value(&msg).unwrap();
-        let parts = v["content"].as_array().unwrap();
+        let v = serde_json::to_value(&msg).or_fail();
+        let parts = v["content"].as_array().or_fail();
         assert_eq!(parts[1]["type"], "image_url");
         assert!(
             parts[1]["image_url"]["url"]
                 .as_str()
-                .unwrap()
+                .or_fail()
                 .starts_with("data:image/png;base64,")
         );
         let _ = ImageDetail::Auto; // keep import used in openai tests parity

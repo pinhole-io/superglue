@@ -16,10 +16,12 @@ use crate::tools::ToolSpec;
 
 use super::adapter::{
     LlmProvider, NormalizedCompletion, NormalizedResponse, ProviderParseError, ProviderRequest,
-    ProviderRequestBytes, ProviderRequestContext, ProviderResponsesContext, rate_limit_key_for,
+    ProviderRequestBytes, ProviderRequestContext, ProviderResponsesContext, encode_request_bytes,
 };
+use super::credentials::api_key_id;
 use super::model_ref::wire_model_id;
 use super::provider_id::ProviderId;
+use super::rate_limit::RateLimitKey;
 
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 const CACHE_CONTROL_EPHEMERAL: &str = "ephemeral";
@@ -47,7 +49,7 @@ impl AnthropicProvider {
         let api_key = ctx
             .credentials
             .key_for(ProviderId::Anthropic)
-            .expect("credentials checked before build");
+            .unwrap_or_else(|err| panic!("credentials checked before build: {err}"));
         let headers = vec![
             ("x-api-key".to_string(), api_key.expose_secret().to_string()),
             (
@@ -57,8 +59,10 @@ impl AnthropicProvider {
             ("Content-Type".to_string(), "application/json".to_string()),
         ];
         let wire_model = wire_model_id(ctx.model_ref, &base_url, ProviderId::Anthropic);
-        let rate_limit_key =
-            rate_limit_key_for(ctx.model_ref, ctx.credentials).expect("credentials checked");
+        let rate_limit_key = RateLimitKey {
+            provider: ctx.model_ref.provider,
+            key_id: api_key_id(&api_key),
+        };
         (url, headers, wire_model, rate_limit_key)
     }
 }
@@ -123,9 +127,7 @@ impl LlmProvider for AnthropicProvider {
         });
         if overrides_required {
             let req = self.build_chat_request(ctx);
-            let body = bytes::Bytes::from(
-                serde_json::to_vec(&req.body).expect("Anthropic request body serializes"),
-            );
+            let body = encode_request_bytes(&req.body);
             return ProviderRequestBytes {
                 url: req.url,
                 headers: req.headers,
@@ -169,9 +171,7 @@ impl LlmProvider for AnthropicProvider {
             thinking: omit("thinking").then_some(thinking).flatten(),
             extra_json: extra_map,
         };
-        let body = bytes::Bytes::from(
-            serde_json::to_vec(&req_ref).expect("AnthropicChatRequestRef serializes"),
-        );
+        let body = encode_request_bytes(&req_ref);
 
         ProviderRequestBytes {
             url,
@@ -392,7 +392,10 @@ fn build_system_payload(
     legacy_system: Option<&str>,
 ) -> Option<Value> {
     if let Some(blocks) = &ctx.options.system_prompt_blocks {
-        let payload = system_blocks_to_json(blocks);
+        let mut payload = system_blocks_to_json(blocks);
+        if let Some(text) = crate::chat::fallback_turn_context_row(ctx.options, ctx.messages) {
+            payload.push(json!({"type": "text", "text": text}));
+        }
         if payload.is_empty() {
             None
         } else {
@@ -507,11 +510,10 @@ impl<'a> PendingUserTurn<'a> {
         if self.is_empty() {
             return;
         }
-        if self.tool_blocks.is_empty() && self.user_messages.len() == 1 {
-            let msg = self
-                .user_messages
-                .pop()
-                .expect("user_messages length checked");
+        if self.tool_blocks.is_empty()
+            && self.user_messages.len() == 1
+            && let Some(msg) = self.user_messages.pop()
+        {
             out.push(json!({
                 "role": "user",
                 "content": map_user_content(msg),
@@ -863,7 +865,7 @@ fn build_system_ref<'a>(
     legacy_system: Option<Cow<'a, str>>,
 ) -> Option<AnthropicSystemRef<'a>> {
     if let Some(blocks) = &ctx.options.system_prompt_blocks {
-        let payload: Vec<AnthropicSystemBlockRef<'a>> = blocks
+        let mut payload: Vec<AnthropicSystemBlockRef<'a>> = blocks
             .iter()
             .filter(|b| !b.text.is_empty())
             .map(|block| AnthropicSystemBlockRef {
@@ -872,6 +874,13 @@ fn build_system_ref<'a>(
                 cache_control: block.cache.then_some(EPHEMERAL_CACHE_CONTROL),
             })
             .collect();
+        if let Some(text) = crate::chat::fallback_turn_context_row(ctx.options, ctx.messages) {
+            payload.push(AnthropicSystemBlockRef {
+                kind: "text",
+                text,
+                cache_control: None,
+            });
+        }
         if payload.is_empty() {
             None
         } else {
@@ -919,11 +928,10 @@ impl<'a> PendingUserTurnRef<'a> {
         if self.is_empty() {
             return;
         }
-        if self.tool_blocks.is_empty() && self.user_messages.len() == 1 {
-            let msg = self
-                .user_messages
-                .pop()
-                .expect("user_messages length checked");
+        if self.tool_blocks.is_empty()
+            && self.user_messages.len() == 1
+            && let Some(msg) = self.user_messages.pop()
+        {
             out.push(AnthropicMessageRef {
                 role: "user",
                 content: map_user_content_ref(msg),
@@ -1131,6 +1139,7 @@ fn anthropic_supports_sampling_params(model: &str) -> bool {
 mod tests {
     use super::*;
     use crate::chat::ChatOptions;
+    use crate::fixture::Fixture as _;
     use crate::openai::{ChatMessage, MessageContent};
     use crate::providers::adapter::ProviderResponsesContext;
     use crate::providers::credentials::ProviderCredentials;
@@ -1206,7 +1215,7 @@ mod tests {
             options: &options,
         };
         let req = AnthropicProvider::new().build_chat_request(&ctx);
-        let tools = req.body["tools"].as_array().expect("tools array");
+        let tools = req.body["tools"].as_array().or_fail_with("tools array");
         assert_eq!(tools.len(), 2);
         assert_eq!(tools[0]["name"].as_str(), Some("alpha"));
         assert!(tools[0].get("cache_control").is_none());
@@ -1214,12 +1223,73 @@ mod tests {
             tools[1]["cache_control"]["type"].as_str(),
             Some(CACHE_CONTROL_EPHEMERAL)
         );
-        let system = req.body["system"].as_array().expect("system blocks");
+        let system = req.body["system"].as_array().or_fail_with("system blocks");
         assert_eq!(system.len(), 1);
         assert_eq!(
             system[0]["cache_control"]["type"].as_str(),
             Some(CACHE_CONTROL_EPHEMERAL)
         );
+    }
+
+    #[test]
+    fn build_request_carries_turn_context_in_the_user_message() {
+        let mut creds = ProviderCredentials::new();
+        creds.insert_key(ProviderId::Anthropic, "sk-ant-test");
+        let model_ref = ModelRef {
+            provider: ProviderId::Anthropic,
+            capability: None,
+            model: "claude-sonnet-4-20250514".into(),
+            raw: "anthropic:claude-sonnet-4-20250514".into(),
+        };
+        let options = ChatOptions {
+            system_prompt_blocks: Some(vec![SystemPromptBlock::cached("base")]),
+            volatile_suffix_blocks: Some(vec![SystemPromptBlock::uncached("todos")]),
+            ..Default::default()
+        };
+        let mut messages = Vec::new();
+        crate::chat::prepend_system_messages(&options, &mut messages);
+        messages.push(ChatMessage::text("user", "hi"));
+        let request = crate::chat::TurnContext::new(&options, &messages).apply(&messages);
+        let ctx = ProviderRequestContext {
+            model_ref: &model_ref,
+            credentials: &creds,
+            messages: &request,
+            tools: None,
+            chat_tools: None,
+            chat_tools_raw: None,
+            stream: false,
+            options: &options,
+        };
+        let provider = AnthropicProvider::new();
+        let value = provider.build_chat_request(&ctx).body;
+        let bytes: Value =
+            serde_json::from_slice(&provider.build_chat_request_bytes(&ctx).body).or_fail();
+        for body in [value, bytes] {
+            let system = body["system"].as_array().or_fail_with("system blocks");
+            assert_eq!(system.len(), 1);
+            assert_eq!(system[0]["text"], "base");
+            let sent = body["messages"].to_string();
+            assert!(
+                sent.contains(r"<turn_context>\ntodos\n</turn_context>\n\nhi"),
+                "{sent}"
+            );
+        }
+
+        let without_user = [messages[0].clone(), ChatMessage::text("assistant", "hi")];
+        let request = crate::chat::TurnContext::new(&options, &without_user).apply(&without_user);
+        let ctx = ProviderRequestContext {
+            messages: &request,
+            ..ctx
+        };
+        let value = provider.build_chat_request(&ctx).body;
+        let bytes: Value =
+            serde_json::from_slice(&provider.build_chat_request_bytes(&ctx).body).or_fail();
+        for body in [value, bytes] {
+            assert_eq!(
+                body["system"][1]["text"],
+                "<turn_context>\ntodos\n</turn_context>"
+            );
+        }
     }
 
     #[test]
@@ -1316,7 +1386,9 @@ mod tests {
             ]),
         };
         let (_, mapped) = map_messages(&[ChatMessage::text("user", "hi"), message]);
-        let blocks = mapped[1]["content"].as_array().expect("assistant blocks");
+        let blocks = mapped[1]["content"]
+            .as_array()
+            .or_fail_with("assistant blocks");
         assert_eq!(blocks.len(), 3);
         assert_eq!(blocks[0]["signature"], "sig-a");
         assert_eq!(blocks[1]["signature"], "sig-b");
@@ -1354,8 +1426,8 @@ mod tests {
             "stop_reason": "tool_use",
             "usage": {"input_tokens": 10, "output_tokens": 5}
         });
-        let normalized = provider.parse_responses_response(&json).unwrap();
-        let output = normalized.output.as_array().expect("output array");
+        let normalized = provider.parse_responses_response(&json).or_fail();
+        let output = normalized.output.as_array().or_fail_with("output array");
         assert_eq!(output.len(), 1);
         assert_eq!(output[0]["type"].as_str(), Some("function_call"));
         assert_eq!(output[0]["name"].as_str(), Some("echo"));
@@ -1449,7 +1521,7 @@ mod tests {
 
         let blocks = mapped[2]["content"]
             .as_array()
-            .expect("merged user content array");
+            .or_fail_with("merged user content array");
         assert_eq!(blocks.len(), 4);
         assert_eq!(blocks[0]["type"].as_str(), Some("tool_result"));
         assert_eq!(blocks[0]["tool_use_id"].as_str(), Some("toolu_1"));
@@ -1499,14 +1571,14 @@ mod tests {
         assert_eq!(mapped.len(), 3);
         let first_blocks = mapped[0]["content"]
             .as_array()
-            .expect("coalesced initial user blocks");
+            .or_fail_with("coalesced initial user blocks");
         assert_eq!(first_blocks.len(), 2);
         assert_eq!(first_blocks[0]["text"].as_str(), Some("first"));
         assert_eq!(first_blocks[1]["text"].as_str(), Some("second"));
 
         let last_blocks = mapped[2]["content"]
             .as_array()
-            .expect("coalesced tool+user blocks");
+            .or_fail_with("coalesced tool+user blocks");
         assert_eq!(last_blocks.len(), 2);
         assert_eq!(last_blocks[0]["type"].as_str(), Some("tool_result"));
         assert_eq!(last_blocks[0]["tool_use_id"].as_str(), Some("toolu_1"));
@@ -1548,7 +1620,7 @@ mod tests {
         };
 
         let content = map_user_content(&msg);
-        let blocks = content.as_array().expect("multipart blocks");
+        let blocks = content.as_array().or_fail_with("multipart blocks");
         assert_eq!(blocks.len(), 3);
         assert_eq!(
             blocks[0],
@@ -1647,17 +1719,17 @@ mod tests {
         let provider = AnthropicProvider::new();
         let req = provider.build_chat_request(&ctx);
         let req_bytes = provider.build_chat_request_bytes(&ctx);
-        let parsed: Value = serde_json::from_slice(&req_bytes.body).unwrap();
+        let parsed: Value = serde_json::from_slice(&req_bytes.body).or_fail();
         assert_eq!(parsed, req.body);
     }
 
     #[test]
     fn parse_chat_response_bytes_matches_parse_chat_response() {
         let raw = br#"{"id":"m1","content":[{"type":"thinking","thinking":"hmm","signature":"sig1"},{"type":"text","text":"done"}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":5,"cache_read_input_tokens":4}}"#;
-        let val: Value = serde_json::from_slice(raw).unwrap();
+        let val: Value = serde_json::from_slice(raw).or_fail();
         let provider = AnthropicProvider::new();
-        let a = provider.parse_chat_response(&val).unwrap();
-        let b = provider.parse_chat_response_bytes(raw).unwrap();
+        let a = provider.parse_chat_response(&val).or_fail();
+        let b = provider.parse_chat_response_bytes(raw).or_fail();
         assert_eq!(a.content, b.content);
         assert_eq!(a.finish_reason, b.finish_reason);
         assert_eq!(a.stop_reason, b.stop_reason);

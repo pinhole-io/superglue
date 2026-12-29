@@ -337,6 +337,8 @@ fn word_from_verbose(word: VerboseWord) -> Option<TranscriptWord> {
 mod tests {
     use super::{check_audio_filename, parse_verbose_transcript, supports_transcription};
 
+    use crate::fixture::Fixture as _;
+
     #[test]
     fn rejects_a_path_filename() {
         assert!(check_audio_filename("sample.mp3").is_ok());
@@ -424,7 +426,7 @@ mod tests {
                 {"word": "world", "start": 0.5, "end": 0.9}
             ]
         }))
-        .expect("parse");
+        .or_fail_with("parse");
         assert_eq!(transcript.text, "hello world");
         assert_eq!(transcript.words.len(), 2);
         assert_eq!(transcript.words[0].text, "hello");
@@ -441,7 +443,7 @@ mod tests {
                 "words": [{"word": "hi", "start": 0.0, "end": 0.2}]
             }]
         }))
-        .expect("parse");
+        .or_fail_with("parse");
         assert_eq!(transcript.words[0].text, "hi");
     }
 
@@ -456,7 +458,7 @@ mod tests {
                 {"text": "world", "start": 0.5, "end": 0.9}
             ]
         }))
-        .expect("parse");
+        .or_fail_with("parse");
         assert_eq!(transcript.text, "hello world");
         assert_eq!(transcript.words[0].text, "hello");
         assert_eq!(transcript.words[1].start, 0.5);

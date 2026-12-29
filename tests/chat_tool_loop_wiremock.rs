@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use async_trait::async_trait;
 use serde_json::json;
 use superglue::chat::{ChatError, ChatOptions, Conversation, complete_with_tools};
+use superglue::fixture::{Fixture as _, FixtureError as _};
 use superglue::guardrails::GuardrailRegistry;
 use superglue::hooks::HookRegistry;
 use superglue::http::{ClientConfig, HttpClient};
@@ -145,7 +146,7 @@ async fn completion_text_only_no_tools() {
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let reg = ToolRegistry::new();
     let opts = ChatOptions {
         base_url: server.uri(),
@@ -164,7 +165,7 @@ async fn completion_text_only_no_tools() {
         &opts,
     )
     .await
-    .unwrap();
+    .or_fail();
     assert_eq!(out.content.as_deref(), Some("hello"));
     assert_eq!(out.rounds, 1);
     assert_eq!(out.messages.len(), 2);
@@ -191,9 +192,9 @@ async fn completion_tool_then_assistant_text() {
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let reg = ToolRegistry::new();
-    reg.register(std::sync::Arc::new(EchoTool)).await.unwrap();
+    reg.register(std::sync::Arc::new(EchoTool)).await.or_fail();
     let opts = ChatOptions {
         base_url: server.uri(),
         api_key: secrecy::SecretString::from("sk-test".to_string()),
@@ -211,7 +212,7 @@ async fn completion_tool_then_assistant_text() {
         &opts,
     )
     .await
-    .unwrap();
+    .or_fail();
     assert_eq!(out.content.as_deref(), Some("hello"));
     assert_eq!(out.rounds, 2);
     assert_eq!(out.messages.len(), 4);
@@ -232,14 +233,17 @@ async fn completion_refreshes_available_tools_after_a_tool_call() {
         .and(path("/v1/chat/completions"))
         .respond_with(move |request: &wiremock::Request| {
             let body: serde_json::Value =
-                serde_json::from_slice(&request.body).expect("request JSON");
+                serde_json::from_slice(&request.body).or_fail_with("request JSON");
             let names = body["tools"]
                 .as_array()
                 .into_iter()
                 .flatten()
                 .filter_map(|tool| tool["function"]["name"].as_str().map(str::to_string))
                 .collect();
-            requests_for_mock.lock().expect("requests lock").push(names);
+            requests_for_mock
+                .lock()
+                .or_fail_with("requests lock")
+                .push(names);
             let response = if calls_for_mock.fetch_add(1, Ordering::SeqCst) == 0 {
                 named_tool_call_response("unlock")
             } else {
@@ -257,11 +261,11 @@ async fn completion_refreshes_available_tools_after_a_tool_call() {
             available: Arc::clone(&available),
         }))
         .await
-        .unwrap();
+        .or_fail();
     registry
         .register(Arc::new(UnlockedTool { available }))
         .await
-        .unwrap();
+        .or_fail();
     let options = ChatOptions {
         base_url: server.uri(),
         api_key: secrecy::SecretString::from("sk-test".to_string()),
@@ -271,7 +275,7 @@ async fn completion_refreshes_available_tools_after_a_tool_call() {
     };
 
     let outcome = complete_with_tools(
-        &HttpClient::new(ClientConfig::default()).unwrap(),
+        &HttpClient::new(ClientConfig::default()).or_fail(),
         &registry,
         &HookRegistry::new(),
         &GuardrailRegistry::new(),
@@ -279,11 +283,11 @@ async fn completion_refreshes_available_tools_after_a_tool_call() {
         &options,
     )
     .await
-    .unwrap();
+    .or_fail();
 
     assert_eq!(outcome.rounds, 2);
     assert_eq!(
-        *requests.lock().expect("requests lock"),
+        *requests.lock().or_fail_with("requests lock"),
         vec![vec!["unlock".to_string()], vec!["unlocked".to_string()]]
     );
 }
@@ -297,9 +301,9 @@ async fn max_tool_rounds_returns_error() {
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let reg = ToolRegistry::new();
-    reg.register(std::sync::Arc::new(EchoTool)).await.unwrap();
+    reg.register(std::sync::Arc::new(EchoTool)).await.or_fail();
     let opts = ChatOptions {
         base_url: server.uri(),
         api_key: secrecy::SecretString::from("sk-test".to_string()),
@@ -317,7 +321,7 @@ async fn max_tool_rounds_returns_error() {
         &opts,
     )
     .await
-    .unwrap_err();
+    .err_or_fail();
     assert!(matches!(err.root_cause(), ChatError::MaxToolRounds(2)));
 }
 
@@ -330,7 +334,7 @@ async fn system_prompt_is_prepended() {
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let reg = ToolRegistry::new();
     let opts = ChatOptions {
         base_url: server.uri(),
@@ -350,7 +354,7 @@ async fn system_prompt_is_prepended() {
         &opts,
     )
     .await
-    .unwrap();
+    .or_fail();
     assert_eq!(out.content.as_deref(), Some("hello"));
     assert_eq!(out.messages.len(), 2);
     assert!(!out.messages.iter().any(|m| m.role == "system"));
@@ -365,7 +369,7 @@ async fn conversation_accumulates_two_user_turns() {
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let reg = ToolRegistry::new();
     let opts = ChatOptions {
         base_url: server.uri(),
@@ -385,7 +389,7 @@ async fn conversation_accumulates_two_user_turns() {
             &opts,
         )
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(o1.content.as_deref(), Some("hello"));
     assert_eq!(conv.messages.len(), 2);
 
@@ -399,7 +403,7 @@ async fn conversation_accumulates_two_user_turns() {
             &opts,
         )
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(o2.content.as_deref(), Some("hello"));
     assert_eq!(conv.messages.len(), 4);
     assert_eq!(conv.messages[0].role, "user");
@@ -431,8 +435,8 @@ async fn multipart_content_message() {
         refusal: None,
         provider_blocks: None,
     };
-    let v = serde_json::to_value(&msg).unwrap();
-    let parts = v["content"].as_array().unwrap();
+    let v = serde_json::to_value(&msg).or_fail();
+    let parts = v["content"].as_array().or_fail();
     assert_eq!(parts[0]["type"], "text");
     assert_eq!(parts[1]["type"], "image_url");
 }
@@ -479,7 +483,7 @@ async fn stream_complete_delivers_tokens() {
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let options = superglue::chat::ChatOptions {
         base_url: server.uri(),
         api_key: secrecy::SecretString::from("test".to_string()),
@@ -498,7 +502,7 @@ async fn stream_complete_delivers_tokens() {
         |delta| received.push(delta),
     )
     .await
-    .unwrap();
+    .or_fail();
 
     assert_eq!(received, words);
     assert_eq!(outcome.content, "Hello, world!");
@@ -568,9 +572,9 @@ async fn parallel_tool_calls_complete_in_one_round() {
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let reg = ToolRegistry::new();
-    reg.register(Arc::new(EchoTool)).await.unwrap();
+    reg.register(Arc::new(EchoTool)).await.or_fail();
 
     let opts = ChatOptions {
         base_url: server.uri(),
@@ -589,7 +593,7 @@ async fn parallel_tool_calls_complete_in_one_round() {
         &opts,
     )
     .await
-    .unwrap();
+    .or_fail();
 
     assert_eq!(out.content.as_deref(), Some("both done"));
     assert_eq!(

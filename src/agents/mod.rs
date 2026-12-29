@@ -12,18 +12,19 @@
 //! use superglue::http::{ClientConfig, HttpClient};
 //! use superglue::tools::ToolRegistry;
 //!
-//! async fn example() {
+//! async fn example() -> Result<(), Box<dyn std::error::Error>> {
 //!     let spec = AgentSpec::new("Research Assistant", "You are an expert research assistant.")
 //!         .with_goal("Provide accurate, well-sourced answers.")
 //!         .with_constraint("Never speculate without clearly labelling it as such.");
 //!
-//!     let http = HttpClient::new(ClientConfig::default()).unwrap();
+//!     let http = HttpClient::new(ClientConfig::default())?;
 //!     let tools = ToolRegistry::new();
 //!     let options = ChatOptions::new("https://api.openai.com", "sk-...", "gpt-5.4-nano-2026-03-17-mini");
 //!
 //!     let engine = AgentEngine::new(spec);
-//!     let outcome = engine.run(&http, &tools, "What is Rust's ownership model?", &options).await.unwrap();
+//!     let outcome = engine.run(&http, &tools, "What is Rust's ownership model?", &options).await?;
 //!     println!("{}", outcome.content.unwrap_or_default());
+//!     Ok(())
 //! }
 //! ```
 
@@ -343,6 +344,8 @@ impl AgentEngine {
 mod tests {
     use super::*;
 
+    use crate::fixture::Fixture as _;
+
     #[test]
     fn compile_prompt_persona_only() {
         let spec = AgentSpec::new("bot", "a helpful assistant");
@@ -375,9 +378,9 @@ mod tests {
         assert!(prompt.contains("## Instructions"), "{prompt}");
         assert!(prompt.contains("Step 1: investigate."), "{prompt}");
         assert!(prompt.contains("Step 2: write the plan."), "{prompt}");
-        let goals_pos = prompt.find("## Goals").unwrap();
-        let instructions_pos = prompt.find("## Instructions").unwrap();
-        let constraints_pos = prompt.find("## Constraints").unwrap();
+        let goals_pos = prompt.find("## Goals").or_fail();
+        let instructions_pos = prompt.find("## Instructions").or_fail();
+        let constraints_pos = prompt.find("## Constraints").or_fail();
         assert!(goals_pos < instructions_pos);
         assert!(instructions_pos < constraints_pos);
     }

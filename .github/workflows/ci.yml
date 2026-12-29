@@ -13,9 +13,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.100.1
+          components: clippy
       - uses: mozilla-actions/sccache-action@v0.0.9
       - name: Install mold
         run: sudo apt-get update && sudo apt-get install -y mold
+      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - run: cargo test --locked --features mcp,gateway
       - run: cargo test --locked --features grpc --lib
       - name: Generate proto stubs
@@ -26,6 +28,36 @@ jobs:
           bash scripts/generate-proto-clients.sh
       - name: Verify generated Python proto stubs are committed
         run: git diff --exit-code superglue-py/superglue/grpc/
+
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # Overrides rust-toolchain.toml, which stays on the stable release.
+      RUSTUP_TOOLCHAIN: nightly
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: nightly
+      - uses: mozilla-actions/sccache-action@v0.0.9
+      - name: Install mold
+        run: sudo apt-get update && sudo apt-get install -y mold
+      - run: cargo install --locked cargo-fuzz --version 0.13.2
+      - name: Reuse the root lockfile versions
+        run: cp Cargo.lock fuzz/Cargo.lock
+      - run: cargo fuzz build --codegen-units 16
+      - name: Run bounded fuzz smoke
+        run: |
+          for target in sse_parser model_ref retry_delay; do
+            cargo fuzz run --codegen-units 16 "$target" -- -max_total_time=30 -timeout=10
+          done
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts
+          if-no-files-found: ignore
 
   superglue-js:
     runs-on: ubuntu-latest

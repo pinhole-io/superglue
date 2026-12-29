@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use superglue::chat::ChatOptions;
+use superglue::fixture::Fixture as _;
 use superglue::guardrails::GuardrailRegistry;
 use superglue::hooks::HookRegistry;
 use superglue::http::{ClientConfig, HttpClient};
@@ -16,7 +17,7 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn http_client() -> HttpClient {
-    HttpClient::new(ClientConfig::default()).unwrap()
+    HttpClient::new(ClientConfig::default()).or_fail()
 }
 
 fn provider_opts(server_uri: &str, provider: ProviderId, model: &str) -> ChatOptions {
@@ -155,10 +156,13 @@ async fn responses_xai_posts_v1_responses_with_bearer() {
         &provider_opts(&server.uri(), ProviderId::Xai, "xai:grok-4"),
     )
     .await
-    .unwrap();
+    .or_fail();
 
-    let requests = server.received_requests().await.expect("recorded requests");
-    let req = requests.first().expect("one responses post");
+    let requests = server
+        .received_requests()
+        .await
+        .or_fail_with("recorded requests");
+    let req = requests.first().or_fail_with("one responses post");
     let auth = req
         .headers
         .get("authorization")
@@ -203,7 +207,7 @@ async fn responses_xai_sets_x_grok_conv_id() {
         &opts,
     )
     .await
-    .unwrap();
+    .or_fail();
 
     assert_eq!(out.content.as_deref(), Some("cached"));
 }
@@ -229,7 +233,7 @@ async fn responses_groq_tool_round_full_history_no_prev_id() {
                 let input = body
                     .get("input")
                     .and_then(|v| v.as_array())
-                    .expect("input array");
+                    .or_fail_with("input array");
                 assert!(
                     input.iter().any(|item| {
                         item.get("type").and_then(|t| t.as_str()) == Some("message")
@@ -249,7 +253,7 @@ async fn responses_groq_tool_round_full_history_no_prev_id() {
         .await;
 
     let reg = ToolRegistry::new();
-    reg.register(Arc::new(EchoTool)).await.unwrap();
+    reg.register(Arc::new(EchoTool)).await.or_fail();
 
     let out = complete_with_tools(
         &http_client(),
@@ -264,7 +268,7 @@ async fn responses_groq_tool_round_full_history_no_prev_id() {
         ),
     )
     .await
-    .unwrap();
+    .or_fail();
 
     assert_eq!(out.content.as_deref(), Some("done"));
     assert_eq!(out.rounds, 2);
@@ -292,7 +296,7 @@ async fn anthropic_responses_text_posts_messages() {
         ),
     )
     .await
-    .unwrap();
+    .or_fail();
 
     assert_eq!(out.content.as_deref(), Some("hello anthropic responses"));
     assert_eq!(out.rounds, 1);
@@ -317,7 +321,7 @@ async fn anthropic_responses_tool_round_then_text() {
         .await;
 
     let reg = ToolRegistry::new();
-    reg.register(Arc::new(EchoTool)).await.unwrap();
+    reg.register(Arc::new(EchoTool)).await.or_fail();
 
     let out = complete_with_tools(
         &http_client(),
@@ -332,7 +336,7 @@ async fn anthropic_responses_tool_round_then_text() {
         ),
     )
     .await
-    .unwrap();
+    .or_fail();
 
     assert_eq!(out.content.as_deref(), Some("hello anthropic responses"));
     assert_eq!(out.rounds, 2);
@@ -370,7 +374,7 @@ async fn anthropic_responses_thinking_budget_in_body() {
         &opts,
     )
     .await
-    .unwrap();
+    .or_fail();
 }
 
 #[tokio::test]
@@ -422,7 +426,7 @@ async fn anthropic_responses_stream_text() {
         |d| deltas.push(d),
     )
     .await
-    .unwrap();
+    .or_fail();
 
     assert_eq!(deltas, ["Hi", " there"]);
     assert_eq!(out.content, "Hi there");
@@ -442,7 +446,7 @@ async fn anthropic_responses_preserves_thinking_blocks_after_tool_round() {
                 let messages = body
                     .get("messages")
                     .and_then(|m| m.as_array())
-                    .expect("messages");
+                    .or_fail_with("messages");
                 let has_thinking = messages.iter().any(|m| {
                     m.get("content")
                         .and_then(|c| c.as_array())
@@ -481,7 +485,7 @@ async fn anthropic_responses_preserves_thinking_blocks_after_tool_round() {
         .await;
 
     let reg = ToolRegistry::new();
-    reg.register(Arc::new(EchoTool)).await.unwrap();
+    reg.register(Arc::new(EchoTool)).await.or_fail();
 
     let out = complete_with_tools(
         &http_client(),
@@ -496,7 +500,7 @@ async fn anthropic_responses_preserves_thinking_blocks_after_tool_round() {
         ),
     )
     .await
-    .unwrap();
+    .or_fail();
 
     assert_eq!(out.content.as_deref(), Some("hello anthropic responses"));
     assert_eq!(out.rounds, 2);

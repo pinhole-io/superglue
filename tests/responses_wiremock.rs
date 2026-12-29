@@ -8,15 +8,17 @@ use serde_json::json;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-use superglue::chat::ChatOptions;
+use superglue::chat::{ChatOptions, StreamCallbacks, SystemPromptBlock};
+use superglue::fixture::Fixture as _;
 use superglue::guardrails::GuardrailRegistry;
 use superglue::hooks::HookRegistry;
 use superglue::http::{ClientConfig, HttpClient};
-use superglue::responses::{complete_with_tools, stream_response};
+use superglue::openai::ChatMessage;
+use superglue::responses::{complete_with_tools, stream_complete_with_tools, stream_response};
 use superglue::tools::{Tool, ToolRegistry, ToolSpec};
 
 fn http_client() -> HttpClient {
-    HttpClient::new(ClientConfig::default()).unwrap()
+    HttpClient::new(ClientConfig::default()).or_fail()
 }
 
 fn opts(base_url: String) -> ChatOptions {
@@ -104,7 +106,7 @@ async fn responses_text_only() {
         &opts(server.uri()),
     )
     .await
-    .unwrap();
+    .or_fail();
 
     assert_eq!(out.content.as_deref(), Some("hello responses"));
     assert_eq!(out.rounds, 1);
@@ -130,7 +132,7 @@ async fn responses_tool_round_threads_previous_response_id() {
                     body.get("previous_response_id").and_then(|v| v.as_str()),
                     Some("resp_tool")
                 );
-                let input = body.get("input").expect("tool round input");
+                let input = body.get("input").or_fail_with("tool round input");
                 assert!(input.is_array());
                 ResponseTemplate::new(200).set_body_json(final_after_tool())
             }
@@ -139,7 +141,7 @@ async fn responses_tool_round_threads_previous_response_id() {
         .await;
 
     let reg = ToolRegistry::new();
-    reg.register(Arc::new(EchoTool)).await.unwrap();
+    reg.register(Arc::new(EchoTool)).await.or_fail();
 
     let out = complete_with_tools(
         &http_client(),
@@ -150,7 +152,7 @@ async fn responses_tool_round_threads_previous_response_id() {
         &opts(server.uri()),
     )
     .await
-    .unwrap();
+    .or_fail();
 
     assert_eq!(out.content.as_deref(), Some("done"));
     assert_eq!(out.rounds, 2);
@@ -203,9 +205,107 @@ async fn responses_stream_text_deltas() {
         |d| deltas.push(d),
     )
     .await
-    .unwrap();
+    .or_fail();
 
     assert_eq!(deltas, ["Hi", " there"]);
     assert_eq!(out.content, "Hi there");
     assert_eq!(out.id, "resp_stream");
+}
+
+fn volatile_opts(base_url: String) -> ChatOptions {
+    ChatOptions {
+        system_prompt_blocks: Some(vec![SystemPromptBlock::cached("base")]),
+        volatile_suffix_blocks: Some(vec![SystemPromptBlock::uncached("persona")]),
+        ..opts(base_url)
+    }
+}
+
+async fn assert_turn_context_sent(server: &MockServer) {
+    let requests = server.received_requests().await.or_fail_with("requests");
+    assert!(!requests.is_empty());
+    for request in requests {
+        let body: serde_json::Value =
+            serde_json::from_slice(&request.body).or_fail_with("json body");
+        assert_eq!(body["instructions"], "base");
+        let content = match body["input"].as_array() {
+            Some(input) => {
+                assert_eq!(input.len(), 1);
+                assert_eq!(input[0]["role"], "user");
+                &input[0]["content"]
+            }
+            None => &body["input"],
+        };
+        assert_eq!(content, "<turn_context>\npersona\n</turn_context>\n\nhi");
+    }
+}
+
+#[tokio::test]
+async fn responses_complete_leads_user_input_with_turn_context() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(text_response("ok")))
+        .mount(&server)
+        .await;
+
+    complete_with_tools(
+        &http_client(),
+        &ToolRegistry::new(),
+        &HookRegistry::new(),
+        &GuardrailRegistry::new(),
+        "hi",
+        &volatile_opts(server.uri()),
+    )
+    .await
+    .or_fail();
+
+    assert_turn_context_sent(&server).await;
+}
+
+#[tokio::test]
+async fn responses_streams_lead_user_input_with_turn_context() {
+    let server = MockServer::start().await;
+    let sse = format!(
+        "data: {}\n\ndata: {}\n\n",
+        json!({ "type": "response.output_text.delta", "delta": "ok" }),
+        json!({ "type": "response.completed", "response": { "id": "resp_stream" } }),
+    );
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream"))
+        .mount(&server)
+        .await;
+
+    let options = volatile_opts(server.uri());
+    stream_response(
+        &http_client(),
+        &HookRegistry::new(),
+        &GuardrailRegistry::new(),
+        "hi",
+        &options,
+        |_| {},
+    )
+    .await
+    .or_fail();
+    stream_complete_with_tools(
+        &http_client(),
+        &ToolRegistry::new(),
+        &HookRegistry::new(),
+        &GuardrailRegistry::new(),
+        vec![ChatMessage::text("user", "hi")],
+        &options,
+        StreamCallbacks::new(|_| {}, |_| {}),
+    )
+    .await
+    .or_fail();
+
+    assert_eq!(
+        server
+            .received_requests()
+            .await
+            .or_fail_with("requests")
+            .len(),
+        2
+    );
+    assert_turn_context_sent(&server).await;
 }

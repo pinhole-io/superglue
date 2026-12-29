@@ -229,6 +229,8 @@ mod tests {
     use serde_json::json;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    use crate::fixture::Fixture as _;
+
     struct EchoTool {
         name: String,
     }
@@ -275,8 +277,8 @@ mod tests {
     #[tokio::test]
     async fn unregister_removes_tools() {
         let registry = ToolRegistry::new();
-        registry.register(make_tool("foo")).await.unwrap();
-        registry.register(make_tool("bar")).await.unwrap();
+        registry.register(make_tool("foo")).await.or_fail();
+        registry.register(make_tool("bar")).await.or_fail();
 
         let removed = registry.unregister(&["foo".into(), "bar".into()]).await;
         assert_eq!(removed, 2);
@@ -288,7 +290,7 @@ mod tests {
     #[tokio::test]
     async fn unregister_invoke_returns_unknown_tool() {
         let registry = ToolRegistry::new();
-        registry.register(make_tool("foo")).await.unwrap();
+        registry.register(make_tool("foo")).await.or_fail();
         registry.unregister(&["foo".into()]).await;
 
         let result = registry.invoke("foo", json!({})).await;
@@ -305,8 +307,8 @@ mod tests {
     #[tokio::test]
     async fn unregister_partial_names() {
         let registry = ToolRegistry::new();
-        registry.register(make_tool("a")).await.unwrap();
-        registry.register(make_tool("b")).await.unwrap();
+        registry.register(make_tool("a")).await.or_fail();
+        registry.register(make_tool("b")).await.or_fail();
 
         let removed = registry.unregister(&["a".into(), "missing".into()]).await;
         assert_eq!(removed, 1);
@@ -319,9 +321,9 @@ mod tests {
     #[tokio::test]
     async fn list_specs_is_sorted_by_name() {
         let registry = ToolRegistry::new();
-        registry.register(make_tool("zeta")).await.unwrap();
-        registry.register(make_tool("alpha")).await.unwrap();
-        registry.register(make_tool("mu")).await.unwrap();
+        registry.register(make_tool("zeta")).await.or_fail();
+        registry.register(make_tool("alpha")).await.or_fail();
+        registry.register(make_tool("mu")).await.or_fail();
         let names: Vec<String> = registry
             .list_specs()
             .await
@@ -340,7 +342,7 @@ mod tests {
                 available: Arc::clone(&available),
             }))
             .await
-            .unwrap();
+            .or_fail();
 
         assert!(registry.list_specs().await.is_empty());
         assert!(matches!(
@@ -355,7 +357,10 @@ mod tests {
         available.store(true, Ordering::Release);
         assert_eq!(registry.list_specs().await[0].name, "gated");
         assert_eq!(
-            registry.invoke("gated", json!({"ok": true})).await.unwrap(),
+            registry
+                .invoke("gated", json!({"ok": true}))
+                .await
+                .or_fail(),
             json!({"ok": true})
         );
     }

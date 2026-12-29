@@ -433,6 +433,8 @@ impl AnthropicStreamAccumulator {
 mod tests {
     use super::*;
 
+    use crate::fixture::Fixture as _;
+
     #[test]
     fn interleaved_thinking_keeps_each_signature_and_redacted_block() {
         let mut acc = AnthropicStreamAccumulator::new();
@@ -449,10 +451,10 @@ mod tests {
             r#"{"type":"content_block_start","index":4,"content_block":{"type":"text","text":""}}"#,
             r#"{"type":"content_block_delta","index":4,"delta":{"type":"text_delta","text":"done"}}"#,
         ] {
-            acc.apply_sse_data(event).unwrap();
+            acc.apply_sse_data(event).or_fail();
         }
         let outcome = acc.into_round_outcome();
-        let blocks = outcome.provider_blocks.expect("blocks");
+        let blocks = outcome.provider_blocks.or_fail_with("blocks");
         assert_eq!(blocks[0]["thinking"], "first");
         assert_eq!(blocks[0]["signature"], "sig-a");
         assert_eq!(blocks[1]["type"], "tool_use");

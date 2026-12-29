@@ -20,6 +20,8 @@ pub use types::{
 mod serde_tests {
     use super::*;
 
+    use crate::fixture::Fixture as _;
+
     #[test]
     fn serializes_mixed_questions() {
         let mut questions = Questions::new();
@@ -43,14 +45,14 @@ mod serde_tests {
             ]),
         );
         let request = SystemOneRequest::new("Help ASAP", questions).with_model("jev-latest");
-        let json = serde_json::to_value(&request).expect("serialize");
+        let json = serde_json::to_value(&request).or_fail_with("serialize");
         assert_eq!(json["questions"]["is_urgent"]["type"], "noul");
         assert_eq!(json["questions"]["department"]["type"], "choice");
         assert_eq!(json["questions"]["frustration"]["type"], "score");
         assert_eq!(
             json["questions"]["frustration"]["criteria"]
                 .as_array()
-                .expect("levels")
+                .or_fail_with("levels")
                 .len(),
             3
         );
@@ -77,7 +79,7 @@ mod serde_tests {
             },
             "usage": { "input_tokens": 312, "output_tokens": 48 }
         });
-        let response: SystemOneResponse = serde_json::from_value(json).expect("parse");
+        let response: SystemOneResponse = serde_json::from_value(json).or_fail_with("parse");
         assert_eq!(
             response.answer("department").and_then(Answer::choice),
             Some("technical")
@@ -90,7 +92,7 @@ mod serde_tests {
             (response
                 .answer("frustration")
                 .and_then(Answer::score)
-                .unwrap()
+                .or_fail()
                 - 1.035)
                 .abs()
                 < f64::EPSILON

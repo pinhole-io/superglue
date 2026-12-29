@@ -124,10 +124,12 @@ pub async fn upload_spool_file_background(
 mod tests {
     use super::*;
 
+    use crate::fixture::Fixture as _;
+
     #[test]
     fn s3_key_is_date_partitioned() {
         let ts = DateTime::parse_from_rfc3339("2026-08-06T15:04:05Z")
-            .unwrap()
+            .or_fail()
             .with_timezone(&Utc);
         let key = s3_object_key("gateway-capture", "gateway-abc-1.ndjson.gz", ts);
         assert_eq!(

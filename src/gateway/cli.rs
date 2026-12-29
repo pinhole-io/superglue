@@ -1174,13 +1174,17 @@ fn require_master_key(db_args: &DbArgs) -> GatewayResult<String> {
         })
 }
 
+fn print_json(value: &(impl Serialize + ?Sized)) {
+    match serde_json::to_string_pretty(value) {
+        Ok(json) => println!("{json}"),
+        Err(err) => eprintln!("error: serialize output: {err}"),
+    }
+}
+
 fn print_models(models: &[serde_json::Value], format: OutputFormat) {
     match format {
         OutputFormat::Json => {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(models).expect("serialize")
-            );
+            print_json(models);
         }
         OutputFormat::Pretty => {
             if models.is_empty() {
@@ -1197,10 +1201,7 @@ fn print_models(models: &[serde_json::Value], format: OutputFormat) {
 fn print_value<T: Serialize>(value: &T, format: OutputFormat, pretty: impl FnOnce(&T)) {
     match format {
         OutputFormat::Json => {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(value).expect("serialize")
-            );
+            print_json(value);
         }
         OutputFormat::Pretty => pretty(value),
     }
@@ -1610,13 +1611,15 @@ fn route_update<'a>(
 mod tests {
     use super::*;
 
+    use crate::fixture::Fixture as _;
+
     #[test]
     fn user_create_and_list() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().or_fail();
         let db_path = dir.path().join("cli.db");
-        let db = Database::open(&db_path).unwrap();
-        db.create_user("alice", Some("Alice"), None).unwrap();
-        let users = db.list_users().unwrap();
+        let db = Database::open(&db_path).or_fail();
+        db.create_user("alice", Some("Alice"), None).or_fail();
+        let users = db.list_users().or_fail();
         assert_eq!(users.len(), 1);
         assert_eq!(users[0].id, "alice");
     }

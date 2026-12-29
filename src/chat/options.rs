@@ -13,7 +13,9 @@ use serde_json::Value;
 use crate::cancel::CancellationToken;
 use crate::context::SummarizeContextConfig;
 use crate::events::StatusEmitter;
-use crate::openai::{ChatMessage, MessageContent, ResponseFormat, StopSequence, ToolChoice};
+use crate::openai::{
+    ChatMessage, ContentPart, MessageContent, ResponseFormat, StopSequence, ToolChoice,
+};
 use crate::proto;
 use crate::tools::{ActiveToolSet, CodeLimits, ToolMode, ToolRegistry, ToolSpec};
 
@@ -161,14 +163,6 @@ pub(crate) fn injected_system_prefix_count(options: &ChatOptions) -> usize {
     }
 }
 
-/// Count of trailing `system` rows [`append_volatile_suffix`] will inject.
-#[must_use]
-pub(crate) fn injected_system_suffix_count(options: &ChatOptions) -> usize {
-    options.volatile_suffix_blocks.as_ref().map_or(0, |blocks| {
-        blocks.iter().filter(|b| !b.text.is_empty()).count()
-    })
-}
-
 /// Prepend configured system blocks. Returns the number of rows injected.
 pub(crate) fn prepend_system_messages(
     options: &ChatOptions,
@@ -189,33 +183,142 @@ pub(crate) fn prepend_system_messages(
     messages.len() - before
 }
 
-/// Append volatile system blocks after the conversation. Returns the number of rows injected.
-pub(crate) fn append_volatile_suffix(
-    options: &ChatOptions,
-    messages: &mut Vec<ChatMessage>,
-) -> usize {
-    let before = messages.len();
-    if let Some(blocks) = &options.volatile_suffix_blocks {
-        for block in blocks {
-            if !block.text.is_empty() {
-                messages.push(ChatMessage::text("system", &block.text));
-            }
-        }
-    }
-    messages.len() - before
+const TURN_CONTEXT_OPEN: &str = "<turn_context>";
+const TURN_CONTEXT_CLOSE: &str = "</turn_context>";
+
+#[derive(Debug)]
+enum TurnContextAnchor {
+    User(usize),
+    AfterPrefix(usize),
 }
 
-pub(crate) fn messages_with_volatile_suffix<'a>(
-    options: &ChatOptions,
-    messages: &'a [ChatMessage],
-) -> Cow<'a, [ChatMessage]> {
-    if injected_system_suffix_count(options) == 0 {
-        Cow::Borrowed(messages)
-    } else {
-        let mut owned = messages.to_vec();
-        append_volatile_suffix(options, &mut owned);
+/// Volatile prompt blocks rendered once and pinned to the user row that opened a completion.
+#[derive(Debug, Default)]
+pub(crate) struct TurnContext {
+    pinned: Option<(String, TurnContextAnchor)>,
+}
+
+impl TurnContext {
+    /// Render [`ChatOptions::volatile_suffix_blocks`] and fix the anchor in `messages`.
+    pub(crate) fn new(options: &ChatOptions, messages: &[ChatMessage]) -> Self {
+        let body = options
+            .volatile_suffix_blocks
+            .iter()
+            .flatten()
+            .map(|block| block.text.as_str())
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        if body.is_empty() {
+            return Self::default();
+        }
+        let body = body.replace("</turn_context", "&lt;/turn_context");
+        let block = format!("{TURN_CONTEXT_OPEN}\n{body}\n{TURN_CONTEXT_CLOSE}");
+        let anchor = messages
+            .iter()
+            .rposition(|message| message.role == "user")
+            .map_or_else(
+                || TurnContextAnchor::AfterPrefix(injected_system_prefix_count(options)),
+                TurnContextAnchor::User,
+            );
+        Self {
+            pinned: Some((block, anchor)),
+        }
+    }
+
+    /// The rendered block when the request had no user row to carry it.
+    pub(crate) fn fallback_block(&self) -> Option<&str> {
+        match &self.pinned {
+            Some((block, TurnContextAnchor::AfterPrefix(_))) => Some(block),
+            _ => None,
+        }
+    }
+
+    /// Follow the anchor through a summarization that replaced the head of the history.
+    pub(crate) fn rebase_after_summary(&mut self, len_before: usize, messages: &[ChatMessage]) {
+        let Some((_, TurnContextAnchor::User(index))) = &mut self.pinned else {
+            return;
+        };
+        let summary = usize::from(messages.first().is_some_and(|m| m.role == "system"));
+        let removed = len_before.saturating_sub(messages.len());
+        let shifted = index.saturating_sub(removed);
+        *index = if shifted > summary && messages.get(shifted).is_some_and(|m| m.role == "user") {
+            shifted
+        } else {
+            summary
+        };
+    }
+
+    /// Copy of `messages` with the block at the pinned anchor.
+    pub(crate) fn apply<'a>(&self, messages: &'a [ChatMessage]) -> Cow<'a, [ChatMessage]> {
+        let Some((block, anchor)) = &self.pinned else {
+            return Cow::Borrowed(messages);
+        };
+        let mut owned = Vec::with_capacity(messages.len() + 1);
+        owned.extend_from_slice(messages);
+        match *anchor {
+            TurnContextAnchor::User(index) => {
+                if let Some(message) = owned.get_mut(index) {
+                    message.content = Some(match message.content.take() {
+                        Some(MessageContent::Text(text)) => {
+                            MessageContent::Text(lead_with(block, &text))
+                        }
+                        Some(MessageContent::Parts(mut parts)) => {
+                            if let Some(ContentPart::Text { text }) = parts.first_mut() {
+                                *text = lead_with(block, text);
+                            } else {
+                                parts.insert(
+                                    0,
+                                    ContentPart::Text {
+                                        text: block.clone(),
+                                    },
+                                );
+                            }
+                            MessageContent::Parts(parts)
+                        }
+                        None => MessageContent::Text(block.clone()),
+                    });
+                }
+            }
+            TurnContextAnchor::AfterPrefix(prefix) => {
+                let at = owned
+                    .iter()
+                    .take(prefix)
+                    .take_while(|message| message.role == "system")
+                    .count();
+                owned.insert(at, ChatMessage::text("system", block));
+            }
+        }
         Cow::Owned(owned)
     }
+}
+
+fn lead_with(block: &str, text: &str) -> String {
+    if text.is_empty() {
+        block.to_string()
+    } else {
+        format!("{block}\n\n{text}")
+    }
+}
+
+/// Find a fallback turn-context row that [`TurnContext::apply`] inserted.
+pub(crate) fn fallback_turn_context_row<'a>(
+    options: &ChatOptions,
+    messages: &'a [ChatMessage],
+) -> Option<&'a str> {
+    if options
+        .volatile_suffix_blocks
+        .as_ref()
+        .is_none_or(Vec::is_empty)
+    {
+        return None;
+    }
+    messages
+        .iter()
+        .skip(injected_system_prefix_count(options).min(messages.len()))
+        .take_while(|message| message.role == "system")
+        .filter_map(|message| message.content.as_ref()?.as_text())
+        .find(|text| text.starts_with(TURN_CONTEXT_OPEN) && text.ends_with(TURN_CONTEXT_CLOSE))
 }
 
 #[must_use]
@@ -324,8 +427,9 @@ pub struct ChatOptions {
     /// Structured system sections (stable cached prefix first, dynamic tail after).
     /// When set, takes precedence over [`Self::system_prompt`] for message prepending.
     pub system_prompt_blocks: Option<Vec<SystemPromptBlock>>,
-    /// Volatile system sections appended after conversation history (todos, memory).
-    /// Excluded from returned client messages so they never persist into the next turn.
+    /// Volatile turn context (todos, memory), joined into one `<turn_context>` block at the
+    /// start of the user message that opens the completion. Without a user message the
+    /// block follows the stable system prefix. Returned client messages never include it.
     pub volatile_suffix_blocks: Option<Vec<SystemPromptBlock>>,
     /// Sticky cache routing key (OpenAI `prompt_cache_key`, xAI Responses).
     pub prompt_cache_key: Option<String>,
@@ -591,7 +695,7 @@ pub struct CompletionOutcome {
     /// Full caller-visible chat history after this turn (user / assistant / tool roles).
     ///
     /// Excludes synthetic `system` rows injected from [`ChatOptions::system_prompt_blocks`]
-    /// or [`ChatOptions::system_prompt`], and trailing [`ChatOptions::volatile_suffix_blocks`],
+    /// or [`ChatOptions::system_prompt`], and omits [`ChatOptions::volatile_suffix_blocks`],
     /// so this slice can be passed back into [`complete_with_tools`] on the next turn.
     pub messages: Vec<ChatMessage>,
     /// Model that produced the final successful HTTP response (after any fallback).

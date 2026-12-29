@@ -58,6 +58,8 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    use crate::fixture::Fixture as _;
+
     #[test]
     fn ndjson_line_ends_with_newline() {
         let record = CaptureRecord {
@@ -82,9 +84,9 @@ mod tests {
             cost_usd: Some(0.001),
             error: None,
         };
-        let line = record.to_ndjson_line().unwrap();
+        let line = record.to_ndjson_line().or_fail();
         assert_eq!(line.last(), Some(&b'\n'));
-        let parsed: Value = serde_json::from_slice(line.strip_suffix(b"\n").unwrap()).unwrap();
+        let parsed: Value = serde_json::from_slice(line.strip_suffix(b"\n").or_fail()).or_fail();
         assert_eq!(parsed["schema"], 1);
         assert_eq!(parsed["api"], "responses");
     }

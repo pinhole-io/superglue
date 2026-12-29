@@ -9,6 +9,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use superglue::chat::ChatError;
 use superglue::client::{CallOptions, Client};
+use superglue::fixture::{Fixture as _, FixtureError as _};
 use superglue::openai::JsonSchemaFormat;
 
 fn mock_client(base_url: String) -> Client {
@@ -18,7 +19,7 @@ fn mock_client(base_url: String) -> Client {
         .base_url(base_url)
         .max_retries(0)
         .build()
-        .expect("client")
+        .or_fail_with("client")
 }
 
 fn person_schema() -> JsonSchemaFormat {
@@ -52,7 +53,7 @@ type Bodies = Arc<Mutex<Vec<Value>>>;
 
 fn record(bodies: &Bodies, request: &wiremock::Request) {
     let body: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
-    bodies.lock().expect("bodies").push(body);
+    bodies.lock().or_fail_with("bodies").push(body);
 }
 
 #[tokio::test]
@@ -73,10 +74,10 @@ async fn valid_json_returns_the_value() {
     let object = client
         .complete_object("name a person", person_schema(), CallOptions::default())
         .await
-        .expect("object");
+        .or_fail_with("object");
 
     assert_eq!(object.value, json!({ "name": "ada" }));
-    let bodies = bodies.lock().expect("bodies");
+    let bodies = bodies.lock().or_fail_with("bodies");
     assert_eq!(bodies.len(), 1);
     assert_eq!(bodies[0]["response_format"]["type"], "json_schema");
     assert_eq!(
@@ -111,14 +112,14 @@ async fn prose_then_valid_json_uses_one_retry() {
     let object = client
         .complete_object("name a person", person_schema(), CallOptions::default())
         .await
-        .expect("object after retry");
+        .or_fail_with("object after retry");
 
     assert_eq!(object.value, json!({ "name": "ada" }));
-    let bodies = bodies.lock().expect("bodies");
+    let bodies = bodies.lock().or_fail_with("bodies");
     assert_eq!(bodies.len(), 2);
-    let retry_messages = bodies[1]["messages"].as_array().expect("messages");
-    let last = retry_messages.last().expect("repair note");
-    let note = last["content"].as_str().expect("note text");
+    let retry_messages = bodies[1]["messages"].as_array().or_fail_with("messages");
+    let last = retry_messages.last().or_fail_with("repair note");
+    let note = last["content"].as_str().or_fail_with("note text");
     assert!(note.contains("Return only a JSON object"), "note: {note}");
     assert!(
         !note.contains("Here is the person"),
@@ -139,7 +140,7 @@ async fn two_bad_replies_return_an_error() {
     let err = client
         .complete_object("name a person", person_schema(), CallOptions::default())
         .await
-        .expect_err("two bad replies");
+        .err_or_fail_with("two bad replies");
 
     assert!(
         matches!(&err, ChatError::Object(kind) if kind == "json"),
@@ -172,11 +173,11 @@ async fn a_bad_schema_makes_no_http_call() {
     let err = client
         .complete_object("name a person", schema, CallOptions::default())
         .await
-        .expect_err("bad schema");
+        .err_or_fail_with("bad schema");
 
     assert!(
         matches!(&err, ChatError::Object(kind) if kind == "schema document"),
         "got: {err:?}"
     );
-    assert!(bodies.lock().expect("bodies").is_empty());
+    assert!(bodies.lock().or_fail_with("bodies").is_empty());
 }

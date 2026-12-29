@@ -148,6 +148,7 @@ pub fn condense_tool_round(messages: &mut Vec<ChatMessage>, aaak_tool_condensing
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixture::Fixture as _;
     use crate::openai::{FunctionCall, ToolCall};
 
     fn assistant_with_tools() -> ChatMessage {
@@ -191,14 +192,14 @@ mod tests {
                 .content
                 .as_ref()
                 .and_then(|c| c.as_text())
-                .unwrap()
+                .or_fail()
                 .contains("[Tool Results]")
         );
         let text = messages[0]
             .content
             .as_ref()
             .and_then(|c| c.as_text())
-            .unwrap();
+            .or_fail();
         assert!(text.contains("echo({\"x\":1})"));
         assert!(text.contains("do not re-invoke these same tool calls"));
         assert!(text.contains("you may call new tools"));
@@ -240,7 +241,7 @@ mod tests {
             .content
             .as_ref()
             .and_then(|c| c.as_text())
-            .unwrap();
+            .or_fail();
         assert!(text.contains("grep("));
         assert!(text.contains("condense_tool_round"));
         assert!(text.contains("src/context"));
@@ -285,7 +286,7 @@ mod tests {
             .content
             .as_ref()
             .and_then(|c| c.as_text())
-            .unwrap();
+            .or_fail();
         assert!(text.contains("patch("));
         assert!(text.contains('…'));
         let args_span = text
@@ -334,7 +335,7 @@ mod tests {
             .content
             .as_ref()
             .and_then(|c| c.as_text())
-            .unwrap();
+            .or_fail();
         assert!(text.contains("ask_user"));
         assert!(text.contains("Use this message and commit"));
         assert!(text.contains("you may call new tools"));

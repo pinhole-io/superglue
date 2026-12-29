@@ -232,6 +232,8 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    use crate::fixture::Fixture as _;
+
     #[test]
     fn strips_one_json_fence() {
         let text = "```json\n{\"name\":\"ada\"}\n```";
@@ -251,7 +253,7 @@ mod tests {
             schema: json!({ "type": "object", "description": "x".repeat(SCHEMA_MAX_BYTES) }),
             strict: None,
         };
-        let err = prepare_schema(&schema).err().expect("size");
+        let err = prepare_schema(&schema).err().or_fail_with("size");
         assert!(matches!(err, ChatError::Object(kind) if kind == "schema document"));
     }
 
@@ -263,7 +265,7 @@ mod tests {
             schema: json!({ "type": "not-a-json-schema-type" }),
             strict: None,
         };
-        let err = prepare_schema(&schema).err().expect("compile");
+        let err = prepare_schema(&schema).err().or_fail_with("compile");
         assert!(matches!(err, ChatError::Object(kind) if kind == "schema document"));
     }
 }

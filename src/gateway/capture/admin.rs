@@ -254,6 +254,31 @@ pub async fn capture_status(
     }
 }
 
+/// Result of `POST /v1/capture/sync`.
+#[derive(Debug, Serialize)]
+pub struct CaptureSyncResponse {
+    pub rotated: bool,
+    pub uploaded: u64,
+    pub failed: u64,
+    pub status: CaptureStatusResponse,
+}
+
+pub async fn sync_capture(
+    State(state): State<std::sync::Arc<GatewayState>>,
+    Auth(_auth): Auth,
+) -> GatewayResult<impl axum::response::IntoResponse> {
+    let Some(runtime) = &state.capture else {
+        return Err(GatewayError::not_found("capture not enabled"));
+    };
+    let outcome = runtime.sync().await?;
+    Ok(json_ok(CaptureSyncResponse {
+        rotated: outcome.rotated,
+        uploaded: outcome.uploaded,
+        failed: outcome.failed,
+        status: runtime.status().await,
+    }))
+}
+
 pub async fn list_capture_records(
     State(state): State<std::sync::Arc<GatewayState>>,
     Auth(_auth): Auth,
@@ -746,6 +771,7 @@ fn decode_gzip_lines(bytes: &[u8]) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixture::{Fixture as _, FixtureError as _};
     use crate::gateway::capture::envelope::{CaptureKeyPair, seal_envelope};
     use crate::gateway::capture::record::CAPTURE_SCHEMA;
     use serde_json::json;
@@ -778,31 +804,31 @@ mod tests {
     }
 
     fn write_spool_file(path: &Path, records: &[CaptureRecord]) {
-        let file = std::fs::File::create(path).unwrap();
+        let file = std::fs::File::create(path).or_fail();
         let mut encoder = flate2::write::GzEncoder::new(file, flate2::Compression::default());
         for record in records {
-            let mut line = serde_json::to_vec(record).unwrap();
+            let mut line = serde_json::to_vec(record).or_fail();
             line.push(b'\n');
-            encoder.write_all(&line).unwrap();
+            encoder.write_all(&line).or_fail();
         }
-        encoder.finish().unwrap();
+        encoder.finish().or_fail();
     }
 
     fn gzip_records(records: &[CaptureRecord]) -> Vec<u8> {
         let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         for record in records {
-            let mut line = serde_json::to_vec(record).unwrap();
+            let mut line = serde_json::to_vec(record).or_fail();
             line.push(b'\n');
-            encoder.write_all(&line).unwrap();
+            encoder.write_all(&line).or_fail();
         }
-        encoder.finish().unwrap()
+        encoder.finish().or_fail()
     }
 
     #[tokio::test]
     async fn list_records_from_spool_with_filters() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().or_fail();
         let spool_dir = dir.path().join("spool");
-        std::fs::create_dir_all(&spool_dir).unwrap();
+        std::fs::create_dir_all(&spool_dir).or_fail();
         let path = spool_dir.join("gateway-test-1.ndjson.gz");
         write_spool_file(
             &path,
@@ -828,15 +854,16 @@ mod tests {
         };
         let s3 = super::super::uploader::build_s3_client(&config)
             .await
-            .expect("s3 client");
+            .or_fail_with("s3 client");
         let (tx, _rx) = tokio::sync::mpsc::channel(4);
         let runtime = CaptureRuntime {
             sink: std::sync::Arc::new(super::super::CaptureSink {
-                tx,
+                tx: tx.clone(),
                 dropped: std::sync::atomic::AtomicU64::new(0),
                 exclude_users: HashSet::new(),
                 max_response_bytes: 1024,
             }),
+            tx,
             config,
             s3,
         };
@@ -852,7 +879,7 @@ mod tests {
                 cursor: None,
             })
             .await
-            .unwrap();
+            .or_fail();
         assert_eq!(all.records.len(), 2);
 
         let alice = runtime
@@ -866,21 +893,21 @@ mod tests {
                 cursor: None,
             })
             .await
-            .unwrap();
+            .or_fail();
         assert_eq!(alice.records.len(), 1);
         assert_eq!(alice.records[0].request_id, "req-1");
     }
 
     #[tokio::test]
     async fn encrypted_spool_requires_private_key_and_decrypts_when_present() {
-        let kp = CaptureKeyPair::generate().unwrap();
-        let dir = tempfile::tempdir().unwrap();
+        let kp = CaptureKeyPair::generate().or_fail();
+        let dir = tempfile::tempdir().or_fail();
         let spool_dir = dir.path().join("spool");
-        std::fs::create_dir_all(&spool_dir).unwrap();
+        std::fs::create_dir_all(&spool_dir).or_fail();
 
         let gz = gzip_records(&[sample_record("req-enc-1", "alice", "2026-08-06T12:00:00Z")]);
-        let sealed = seal_envelope(&kp.public_key, &gz).unwrap();
-        std::fs::write(spool_dir.join("gateway-test-1.ndjson.gz.sgc1"), sealed).unwrap();
+        let sealed = seal_envelope(&kp.public_key, &gz).or_fail();
+        std::fs::write(spool_dir.join("gateway-test-1.ndjson.gz.sgc1"), sealed).or_fail();
 
         let base_cfg = super::super::CaptureConfig {
             s3_bucket: "unused".into(),
@@ -898,7 +925,7 @@ mod tests {
         };
         let s3 = super::super::uploader::build_s3_client(&base_cfg)
             .await
-            .expect("s3 client");
+            .or_fail_with("s3 client");
         let (tx, _rx) = tokio::sync::mpsc::channel(4);
         let runtime_no_key = CaptureRuntime {
             sink: std::sync::Arc::new(super::super::CaptureSink {
@@ -907,6 +934,7 @@ mod tests {
                 exclude_users: HashSet::new(),
                 max_response_bytes: 1024,
             }),
+            tx: tx.clone(),
             config: base_cfg.clone(),
             s3: s3.clone(),
         };
@@ -922,18 +950,19 @@ mod tests {
                 cursor: None,
             })
             .await
-            .unwrap_err();
+            .err_or_fail();
         assert!(err.to_string().contains("SUPERGLUE_CAPTURE_PRIVATE_KEY"));
 
         let mut cfg_with_key = base_cfg;
         cfg_with_key.decryption_private_key = Some(kp.private_key);
         let runtime_with_key = CaptureRuntime {
             sink: std::sync::Arc::new(super::super::CaptureSink {
-                tx,
+                tx: tx.clone(),
                 dropped: std::sync::atomic::AtomicU64::new(0),
                 exclude_users: HashSet::new(),
                 max_response_bytes: 1024,
             }),
+            tx,
             config: cfg_with_key,
             s3,
         };
@@ -948,7 +977,7 @@ mod tests {
                 cursor: None,
             })
             .await
-            .unwrap();
+            .or_fail();
         assert_eq!(list.records.len(), 1);
         assert_eq!(list.records[0].request_id, "req-enc-1");
     }

@@ -412,9 +412,8 @@ pub async fn maybe_summarize_messages(
     }
     let chars_before = estimate_context_chars(messages);
 
-    let system_msg = messages.first().cloned();
-    let has_system = system_msg.as_ref().is_some_and(|m| m.role == "system");
-    let start = if has_system { 1 } else { 0 };
+    let system_msg = messages.first().filter(|m| m.role == "system").cloned();
+    let start = usize::from(system_msg.is_some());
     if messages.len().saturating_sub(start) <= config.keep_recent {
         return Ok(false);
     }
@@ -485,8 +484,7 @@ pub async fn maybe_summarize_messages(
     };
 
     let mut new_messages = Vec::new();
-    if has_system {
-        let mut sys = system_msg.unwrap();
+    if let Some(mut sys) = system_msg {
         if aaak_enabled {
             AaakCompressor::ensure_preamble_in_system(&mut sys);
         }
@@ -681,6 +679,7 @@ pub fn condense_tool_round(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixture::Fixture as _;
     use crate::openai::{FunctionCall, ToolCall};
 
     fn tool_round() -> Vec<ChatMessage> {
@@ -722,12 +721,12 @@ mod tests {
 
         let text = messages
             .last()
-            .unwrap()
+            .or_fail()
             .content
             .as_ref()
-            .unwrap()
+            .or_fail()
             .as_text()
-            .unwrap();
+            .or_fail();
         assert!(text.contains("[Notepad index]\nentry-1"));
         assert!(messages.iter().any(|message| {
             message
@@ -746,12 +745,12 @@ mod tests {
 
         let text = messages
             .last()
-            .unwrap()
+            .or_fail()
             .content
             .as_ref()
-            .unwrap()
+            .or_fail()
             .as_text()
-            .unwrap();
+            .or_fail();
         assert!(!text.contains("Notepad index"));
     }
 
@@ -901,7 +900,7 @@ mod tests {
             },
             ..ClientConfig::default()
         })
-        .expect("http");
+        .or_fail_with("http");
         let specs = vec![
             ToolSpec::new("read", json!({})).with_description("Read a file"),
             ToolSpec::new("write", json!({})).with_description("Write a file"),

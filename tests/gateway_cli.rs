@@ -5,8 +5,10 @@
 use assert_cmd::Command;
 use predicates::prelude::*;
 
+use superglue::fixture::Fixture as _;
+
 fn superglue_cmd() -> Command {
-    let mut cmd = Command::cargo_bin("superglue").unwrap();
+    let mut cmd = Command::cargo_bin("superglue").or_fail();
     cmd.env_remove("SUPERGLUE_GATEWAY_URL")
         .env_remove("GATEWAY_MASTER_KEY");
     cmd
@@ -28,14 +30,14 @@ fn gateway_help_lists_manage_commands() {
 
 #[test]
 fn user_create_and_list_via_cli() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let db = dir.path().join("cli.db");
 
     superglue_cmd()
         .args([
             "gateway",
             "--db",
-            db.to_str().unwrap(),
+            db.to_str().or_fail(),
             "user",
             "create",
             "--user-id",
@@ -48,7 +50,7 @@ fn user_create_and_list_via_cli() {
         .stdout(predicate::str::contains("Created user alice"));
 
     superglue_cmd()
-        .args(["gateway", "--db", db.to_str().unwrap(), "user", "list"])
+        .args(["gateway", "--db", db.to_str().or_fail(), "user", "list"])
         .assert()
         .success()
         .stdout(predicate::str::contains("alice"));
@@ -56,14 +58,14 @@ fn user_create_and_list_via_cli() {
 
 #[test]
 fn key_create_requires_user() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let db = dir.path().join("cli.db");
 
     superglue_cmd()
         .args([
             "gateway",
             "--db",
-            db.to_str().unwrap(),
+            db.to_str().or_fail(),
             "key",
             "create",
             "--user-id",
@@ -77,14 +79,14 @@ fn key_create_requires_user() {
 
 #[test]
 fn key_create_and_list_via_cli() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let db = dir.path().join("cli.db");
 
     superglue_cmd()
         .args([
             "gateway",
             "--db",
-            db.to_str().unwrap(),
+            db.to_str().or_fail(),
             "user",
             "create",
             "--user-id",
@@ -97,7 +99,7 @@ fn key_create_and_list_via_cli() {
         .args([
             "gateway",
             "--db",
-            db.to_str().unwrap(),
+            db.to_str().or_fail(),
             "key",
             "create",
             "--user-id",
@@ -115,7 +117,7 @@ fn key_create_and_list_via_cli() {
         .stdout(predicate::str::contains("shown once"));
 
     superglue_cmd()
-        .args(["gateway", "--db", db.to_str().unwrap(), "key", "list"])
+        .args(["gateway", "--db", db.to_str().or_fail(), "key", "list"])
         .assert()
         .success()
         .stdout(predicate::str::contains("bob"))
@@ -124,14 +126,14 @@ fn key_create_and_list_via_cli() {
 
 #[test]
 fn user_delete_via_cli() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let db = dir.path().join("cli.db");
 
     superglue_cmd()
         .args([
             "gateway",
             "--db",
-            db.to_str().unwrap(),
+            db.to_str().or_fail(),
             "user",
             "create",
             "--user-id",
@@ -144,7 +146,7 @@ fn user_delete_via_cli() {
         .args([
             "gateway",
             "--db",
-            db.to_str().unwrap(),
+            db.to_str().or_fail(),
             "key",
             "create",
             "--user-id",
@@ -159,7 +161,7 @@ fn user_delete_via_cli() {
         .args([
             "gateway",
             "--db",
-            db.to_str().unwrap(),
+            db.to_str().or_fail(),
             "user",
             "delete",
             "--user-id",
@@ -171,7 +173,7 @@ fn user_delete_via_cli() {
         .stdout(predicate::str::contains("1 key(s) revoked"));
 
     superglue_cmd()
-        .args(["gateway", "--db", db.to_str().unwrap(), "user", "list"])
+        .args(["gateway", "--db", db.to_str().or_fail(), "user", "list"])
         .assert()
         .success()
         .stdout(predicate::str::contains("carol").not());
@@ -179,14 +181,14 @@ fn user_delete_via_cli() {
 
 #[test]
 fn budget_create_via_cli() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let db = dir.path().join("cli.db");
 
     superglue_cmd()
         .args([
             "gateway",
             "--db",
-            db.to_str().unwrap(),
+            db.to_str().or_fail(),
             "budget",
             "create",
             "--max-budget",

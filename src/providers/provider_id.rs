@@ -220,10 +220,12 @@ impl FromStr for ProviderId {
 mod tests {
     use super::*;
 
+    use crate::fixture::Fixture as _;
+
     #[test]
     fn parses_runinfra_prefix() {
         assert_eq!(
-            ProviderId::from_str("runinfra").unwrap(),
+            ProviderId::from_str("runinfra").or_fail(),
             ProviderId::RunInfra
         );
         assert_eq!(ProviderId::RunInfra.as_str(), "runinfra");
@@ -242,7 +244,7 @@ mod tests {
 
     #[test]
     fn parses_vercel_prefix() {
-        assert_eq!(ProviderId::from_str("vercel").unwrap(), ProviderId::Vercel);
+        assert_eq!(ProviderId::from_str("vercel").or_fail(), ProviderId::Vercel);
         assert_eq!(ProviderId::Vercel.as_str(), "vercel");
         assert_eq!(ProviderId::Vercel.env_var_for_key(), "VERCEL_GATEWAY_KEY");
         assert_eq!(
@@ -261,7 +263,7 @@ mod tests {
     #[test]
     fn parses_typesafe_prefix() {
         assert_eq!(
-            ProviderId::from_str("typesafe").unwrap(),
+            ProviderId::from_str("typesafe").or_fail(),
             ProviderId::TypeSafe
         );
         assert_eq!(ProviderId::TypeSafe.as_str(), "typesafe");
@@ -284,7 +286,7 @@ mod tests {
     #[test]
     fn parses_bedrock_prefix() {
         assert_eq!(
-            ProviderId::from_str("bedrock").unwrap(),
+            ProviderId::from_str("bedrock").or_fail(),
             ProviderId::Bedrock
         );
         assert_eq!(ProviderId::Bedrock.as_str(), "bedrock");

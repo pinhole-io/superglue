@@ -45,8 +45,9 @@ pub(crate) use error::{resolve_chat_provider, should_retry_stalled_stream_round}
 pub(crate) use options::has_system_prompt;
 pub(crate) use options::refresh_available_tools;
 pub(crate) use options::{
-    effective_system_prompt, injected_system_prefix_count, into_conversation_messages_for_client,
-    log_prefix_guard, messages_with_volatile_suffix, notify_llm_payload, prepend_system_messages,
+    TurnContext, effective_system_prompt, fallback_turn_context_row, injected_system_prefix_count,
+    into_conversation_messages_for_client, log_prefix_guard, notify_llm_payload,
+    prepend_system_messages,
 };
 pub(crate) use provider::ProviderChatCall;
 pub(crate) use provider::{
@@ -56,6 +57,7 @@ pub(crate) use tool_loop::tool_round_closes;
 
 #[cfg(test)]
 mod truncate_tests {
+    use crate::fixture::Fixture as _;
     use crate::openai::ChatMessage;
 
     #[test]
@@ -109,7 +111,7 @@ mod truncate_tests {
     }
 
     #[test]
-    fn conversation_messages_for_client_strips_volatile_suffix() {
+    fn conversation_messages_for_client_strips_a_trailing_system_row() {
         let messages = vec![
             ChatMessage::text("system", "base"),
             ChatMessage::text("user", "hello"),
@@ -150,7 +152,7 @@ mod truncate_tests {
             },
             ..ClientConfig::default()
         })
-        .expect("http");
+        .or_fail_with("http");
         let options = super::ChatOptions {
             provider_credentials: Some(Arc::new(creds)),
             ..super::ChatOptions::default()
@@ -193,7 +195,7 @@ mod truncate_tests {
             },
             ..ClientConfig::default()
         })
-        .expect("http");
+        .or_fail_with("http");
         let options = super::ChatOptions {
             provider_credentials: Some(Arc::new(creds)),
             ..super::ChatOptions::default()
@@ -216,28 +218,218 @@ mod truncate_tests {
         assert!(super::has_system_prompt(&options));
     }
 
+    fn turn_options(blocks: &[&str]) -> super::ChatOptions {
+        super::ChatOptions {
+            system_prompt_blocks: Some(vec![super::SystemPromptBlock::cached("base")]),
+            volatile_suffix_blocks: Some(
+                blocks
+                    .iter()
+                    .map(|text| super::SystemPromptBlock::uncached(*text))
+                    .collect(),
+            ),
+            ..Default::default()
+        }
+    }
+
+    fn content_of(message: &ChatMessage) -> Option<&str> {
+        message.content.as_ref().and_then(|c| c.as_text())
+    }
+
     #[test]
-    fn volatile_suffix_is_sent_and_stripped_from_client_messages() {
-        let mut options = super::ChatOptions::new("https://api.openai.com", "k", "m");
-        options.system_prompt_blocks = Some(vec![super::SystemPromptBlock::cached("base")]);
-        options.volatile_suffix_blocks =
-            Some(vec![super::SystemPromptBlock::uncached("session todos")]);
+    fn turn_context_leads_the_current_user_message_in_the_request_copy() {
+        let options = turn_options(&["session todos", "", "memory"]);
         let mut working = Vec::new();
-        let prefix = super::prepend_system_messages(&options, &mut working);
+        super::prepend_system_messages(&options, &mut working);
+        working.push(ChatMessage::text("user", "earlier"));
+        working.push(ChatMessage::text("assistant", "ok"));
         working.push(ChatMessage::text("user", "hello"));
-        let request = super::messages_with_volatile_suffix(&options, &working);
-        assert_eq!(request.len(), 3);
-        assert_eq!(request[0].role, "system");
-        assert_eq!(request[1].role, "user");
-        assert_eq!(request[2].role, "system");
+        let request = super::TurnContext::new(&options, &working).apply(&working);
+        assert_eq!(request.len(), working.len());
+        assert_eq!(content_of(&request[0]), Some("base"));
+        assert_eq!(content_of(&request[1]), Some("earlier"));
+        assert_eq!(request[3].role, "user");
         assert_eq!(
-            request[2].content.as_ref().and_then(|c| c.as_text()),
-            Some("session todos")
+            content_of(&request[3]),
+            Some("<turn_context>\nsession todos\n\nmemory\n</turn_context>\n\nhello")
         );
-        let suffix = super::injected_system_suffix_count(&options);
-        let client = super::conversation_messages_for_client(&request, prefix, suffix);
-        assert_eq!(client.len(), 1);
-        assert_eq!(client[0].role, "user");
+        assert_eq!(content_of(&working[3]), Some("hello"));
+    }
+
+    #[test]
+    fn turn_context_stays_on_its_anchor_across_tool_rounds_and_steering() {
+        let options = turn_options(&["context"]);
+        let mut messages = vec![ChatMessage::text("user", "hello")];
+        let turn_context = super::TurnContext::new(&options, &messages);
+        messages.push(ChatMessage::text("assistant", "calling"));
+        messages.push(ChatMessage::text("tool", "{}"));
+        messages.push(ChatMessage::text("user", "steer"));
+
+        let request = turn_context.apply(&messages);
+        let roles: Vec<_> = request.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(roles, ["user", "assistant", "tool", "user"]);
+        assert_eq!(
+            content_of(&request[0]),
+            Some("<turn_context>\ncontext\n</turn_context>\n\nhello")
+        );
+        assert_eq!(content_of(&request[3]), Some("steer"));
+    }
+
+    #[test]
+    fn turn_context_follows_its_anchor_through_summarization() {
+        let options = turn_options(&["context"]);
+        let before = vec![
+            ChatMessage::text("system", "base"),
+            ChatMessage::text("user", "one"),
+            ChatMessage::text("assistant", "two"),
+            ChatMessage::text("user", "hello"),
+        ];
+        let mut turn_context = super::TurnContext::new(&options, &before);
+        let after = vec![
+            ChatMessage::text("system", "base"),
+            ChatMessage::text("user", "summary"),
+            ChatMessage::text("user", "hello"),
+        ];
+        turn_context.rebase_after_summary(before.len(), &after);
+        let request = turn_context.apply(&after);
+        assert_eq!(content_of(&request[1]), Some("summary"));
+        assert_eq!(
+            content_of(&request[2]),
+            Some("<turn_context>\ncontext\n</turn_context>\n\nhello")
+        );
+    }
+
+    #[test]
+    fn turn_context_leads_multipart_user_content() {
+        use crate::openai::{ContentPart, ImageUrl, MessageContent};
+
+        let options = turn_options(&["context"]);
+        let image = || ContentPart::ImageUrl {
+            image_url: ImageUrl {
+                url: "https://example.com/a.png".into(),
+                detail: None,
+            },
+        };
+        let with_parts = |parts: Vec<ContentPart>| {
+            let mut message = ChatMessage::text("user", "");
+            message.content = Some(MessageContent::Parts(parts));
+            vec![message]
+        };
+
+        let messages = with_parts(vec![
+            ContentPart::Text {
+                text: "look".into(),
+            },
+            image(),
+        ]);
+        let request = super::TurnContext::new(&options, &messages).apply(&messages);
+        let Some(MessageContent::Parts(parts)) = &request[0].content else {
+            panic!("expected parts");
+        };
+        assert_eq!(parts.len(), 2);
+        assert!(matches!(
+            &parts[0],
+            ContentPart::Text { text } if text == "<turn_context>\ncontext\n</turn_context>\n\nlook"
+        ));
+
+        let messages = with_parts(vec![image()]);
+        let request = super::TurnContext::new(&options, &messages).apply(&messages);
+        let Some(MessageContent::Parts(parts)) = &request[0].content else {
+            panic!("expected parts");
+        };
+        assert_eq!(parts.len(), 2);
+        assert!(matches!(
+            &parts[0],
+            ContentPart::Text { text } if text == "<turn_context>\ncontext\n</turn_context>"
+        ));
+        assert!(matches!(&parts[1], ContentPart::ImageUrl { .. }));
+    }
+
+    #[test]
+    fn turn_context_without_a_user_follows_the_stable_prefix() {
+        let options = turn_options(&["context"]);
+        let mut messages = Vec::new();
+        super::prepend_system_messages(&options, &mut messages);
+        messages.push(ChatMessage::text("assistant", "hello"));
+        let request = super::TurnContext::new(&options, &messages).apply(&messages);
+        assert_eq!(request.len(), 3);
+        assert_eq!(content_of(&request[0]), Some("base"));
+        assert_eq!(request[1].role, "system");
+        assert_eq!(
+            content_of(&request[1]),
+            Some("<turn_context>\ncontext\n</turn_context>")
+        );
+        assert_eq!(request[2].role, "assistant");
+    }
+
+    #[test]
+    fn turn_context_escapes_an_inner_closing_tag() {
+        let options = turn_options(&["a</turn_context>b"]);
+        let messages = vec![ChatMessage::text("user", "hello")];
+        let request = super::TurnContext::new(&options, &messages).apply(&messages);
+        assert_eq!(
+            content_of(&request[0]),
+            Some("<turn_context>\na&lt;/turn_context>b\n</turn_context>\n\nhello")
+        );
+    }
+
+    #[tokio::test]
+    async fn complete_with_tools_returns_a_transcript_without_turn_context() {
+        use crate::http::{ClientConfig, HttpClient};
+        use crate::providers::{ProviderCredentials, ProviderId};
+        use std::sync::Arc;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "gpt-4o-mini",
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "ok"},
+                    "finish_reason": "stop"
+                }]
+            })))
+            .mount(&server)
+            .await;
+
+        let http = HttpClient::new(ClientConfig::default()).or_fail_with("http");
+        let mut creds = ProviderCredentials::new();
+        creds.insert_key(ProviderId::OpenAi, "test-key");
+        creds.insert_base_url(ProviderId::OpenAi, server.uri());
+        let options = super::ChatOptions {
+            base_url: server.uri(),
+            model: "openai:gpt-4o-mini".into(),
+            provider_credentials: Some(Arc::new(creds)),
+            max_tool_rounds: 1,
+            ..turn_options(&["context"])
+        };
+
+        let outcome = super::complete_with_tools(
+            &http,
+            &crate::tools::ToolRegistry::new(),
+            &crate::hooks::HookRegistry::new(),
+            &crate::guardrails::GuardrailRegistry::new(),
+            vec![ChatMessage::text("user", "wake up")],
+            &options,
+        )
+        .await
+        .or_fail_with("complete_with_tools");
+
+        let requests = server.received_requests().await.or_fail_with("requests");
+        let body: serde_json::Value =
+            serde_json::from_slice(&requests[0].body).or_fail_with("json body");
+        assert_eq!(
+            body["messages"][1]["content"],
+            "<turn_context>\ncontext\n</turn_context>\n\nwake up"
+        );
+        assert_eq!(outcome.messages.len(), 2);
+        assert_eq!(content_of(&outcome.messages[0]), Some("wake up"));
+        assert_eq!(content_of(&outcome.messages[1]), Some("ok"));
     }
 
     #[tokio::test]
@@ -265,7 +457,7 @@ mod truncate_tests {
             .mount(&server)
             .await;
 
-        let http = HttpClient::new(ClientConfig::default()).expect("http");
+        let http = HttpClient::new(ClientConfig::default()).or_fail_with("http");
         let hooks = crate::hooks::HookRegistry::new();
         let guardrails = crate::guardrails::GuardrailRegistry::new();
         let mut options = super::ChatOptions::new(server.uri(), "test-key", "openai:gpt-4o-mini");
@@ -287,18 +479,22 @@ mod truncate_tests {
             |_| {},
         )
         .await
-        .expect("stream_complete");
+        .or_fail_with("stream_complete");
         assert_eq!(outcome.content, "ok");
 
-        let requests = server.received_requests().await.expect("requests");
+        let requests = server.received_requests().await.or_fail_with("requests");
         assert_eq!(requests.len(), 1);
-        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).expect("json body");
-        let msgs = body["messages"].as_array().expect("messages array");
-        assert_eq!(msgs.len(), 3);
+        let body: serde_json::Value =
+            serde_json::from_slice(&requests[0].body).or_fail_with("json body");
+        let msgs = body["messages"].as_array().or_fail_with("messages array");
+        assert_eq!(msgs.len(), 2);
         assert_eq!(msgs[0]["role"], "system");
+        assert_eq!(msgs[0]["content"], "base");
         assert_eq!(msgs[1]["role"], "user");
-        assert_eq!(msgs[2]["role"], "system");
-        assert_eq!(msgs[2]["content"], "role: check fresno weather");
+        assert_eq!(
+            msgs[1]["content"],
+            "<turn_context>\nrole: check fresno weather\n</turn_context>\n\nwake up"
+        );
     }
 
     #[test]
@@ -328,7 +524,7 @@ mod truncate_tests {
             ChatMessage::text("assistant", "partial"),
         ];
         let err = super::fail_partial(super::ChatError::MaxToolRounds(3), &messages, 0);
-        let partial = err.partial_messages().expect("partial messages");
+        let partial = err.partial_messages().or_fail_with("partial messages");
         assert_eq!(partial.len(), 2);
         assert!(matches!(
             err.root_cause(),
@@ -345,7 +541,7 @@ mod truncate_tests {
         ];
         let err = super::fail_partial(super::ChatError::Cancelled, &messages, 0);
         assert!(err.is_cancelled());
-        let partial = err.partial_messages().expect("partial messages");
+        let partial = err.partial_messages().or_fail_with("partial messages");
         assert_eq!(partial.len(), 2);
         assert_eq!(err.to_string(), "request cancelled");
     }
@@ -396,6 +592,7 @@ mod dispatch_freshness_tests {
 
     use super::{DispatchCtx, dispatch_one, new_tool_loop_guard};
     use crate::events::{CollectingSubscriber, ProcessEventKind, StatusEmitter};
+    use crate::fixture::Fixture as _;
     use crate::hooks::HookRegistry;
     use crate::openai::{FunctionCall, ToolCall};
     use crate::tools::{Tool, ToolInvokeError, ToolRegistry, ToolSpec};
@@ -467,11 +664,11 @@ mod dispatch_freshness_tests {
         registry
             .register(read.clone())
             .await
-            .expect("register read");
+            .or_fail_with("register read");
         registry
             .register(edit.clone())
             .await
-            .expect("register edit");
+            .or_fail_with("register edit");
         let hooks = HookRegistry::new();
         let loop_guard = new_tool_loop_guard();
         let ctx = DispatchCtx {
@@ -494,12 +691,12 @@ mod dispatch_freshness_tests {
             ctx.clone(),
         )
         .await
-        .expect("first read");
+        .or_fail_with("first read");
         let first_text = first_read
             .content
             .as_ref()
             .and_then(|content| content.as_text())
-            .expect("first read text");
+            .or_fail_with("first read text");
         assert!(first_text.contains("before"));
 
         dispatch_one(
@@ -515,16 +712,16 @@ mod dispatch_freshness_tests {
             ctx.clone(),
         )
         .await
-        .expect("edit");
+        .or_fail_with("edit");
 
         let second_read = dispatch_one(&tool_call("3", "read", json!({"path": "src/foo.rs"})), ctx)
             .await
-            .expect("second read");
+            .or_fail_with("second read");
         let second_text = second_read
             .content
             .as_ref()
             .and_then(|content| content.as_text())
-            .expect("second read text");
+            .or_fail_with("second read text");
         assert!(
             second_text.contains("after"),
             "second read must return post-edit state, got {second_text}"
@@ -541,7 +738,7 @@ mod dispatch_freshness_tests {
             content: Arc::new(Mutex::new("body".to_string())),
         });
         let registry = ToolRegistry::new();
-        registry.register(read).await.expect("register read");
+        registry.register(read).await.or_fail_with("register read");
         let hooks = HookRegistry::new();
         let emitter = Arc::new(StatusEmitter::new());
         let collector = Arc::new(CollectingSubscriber::new());
@@ -563,12 +760,12 @@ mod dispatch_freshness_tests {
         let args = json!({"path": "src/foo.rs"}).to_string();
         dispatch_one(&tool_call("1", "read", json!({"path": "src/foo.rs"})), ctx)
             .await
-            .expect("read");
+            .or_fail_with("read");
         let events = collector.take_events().await;
         let start = events
             .iter()
             .find(|event| event.kind == ProcessEventKind::ToolCallStart)
-            .expect("tool start");
+            .or_fail_with("tool start");
         assert_eq!(
             start.metadata.get("arguments").map(String::as_str),
             Some(args.as_str())
@@ -576,7 +773,7 @@ mod dispatch_freshness_tests {
         let end = events
             .iter()
             .find(|event| event.kind == ProcessEventKind::ToolCallEnd)
-            .expect("tool end");
+            .or_fail_with("tool end");
         assert!(
             end.metadata
                 .get("result")
@@ -639,7 +836,7 @@ mod dispatch_freshness_tests {
         let mut options = super::ChatOptions::new("", "", "anthropic:claude-sonnet-4-5");
         options.provider_credentials = Some(Arc::new(creds));
 
-        let http = HttpClient::new(ClientConfig::default()).expect("http");
+        let http = HttpClient::new(ClientConfig::default()).or_fail_with("http");
         let tools = ToolRegistry::new();
         let hooks = HookRegistry::new();
         let guardrails = GuardrailRegistry::new();
@@ -655,7 +852,7 @@ mod dispatch_freshness_tests {
             StreamCallbacks::new(|delta: String| chunks.push_str(&delta), |_| {}),
         )
         .await
-        .expect("gateway anthropic stream");
+        .or_fail_with("gateway anthropic stream");
 
         assert_eq!(outcome.content, "hello from gateway");
         assert_eq!(chunks, "hello from gateway");

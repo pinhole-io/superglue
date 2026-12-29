@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use serde_json::json;
 use superglue::chat::{StreamCallbacks, StreamToolHandlers};
 use superglue::events::{CollectingSubscriber, ProcessEventKind, StatusEmitter, StatusSubscriber};
+use superglue::fixture::{Fixture as _, FixtureError as _};
 use superglue::guardrails::GuardrailRegistry;
 use superglue::hooks::HookRegistry;
 use superglue::http::{ClientConfig, HttpClient};
@@ -176,9 +177,9 @@ async fn responses_stream_tool_then_text() {
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let reg = ToolRegistry::new();
-    reg.register(Arc::new(EchoTool)).await.unwrap();
+    reg.register(Arc::new(EchoTool)).await.or_fail();
 
     let emitter = Arc::new(StatusEmitter::new());
     let collector = Arc::new(CollectingSubscriber::new());
@@ -208,7 +209,7 @@ async fn responses_stream_tool_then_text() {
         StreamCallbacks::new(|d| deltas.push(d), |r| reasoning.push(r)),
     )
     .await
-    .unwrap();
+    .or_fail();
 
     assert_eq!(out.content, "done");
     assert_eq!(out.rounds, 2);
@@ -244,7 +245,7 @@ async fn responses_stream_tool_round_uses_call_id_from_completed_output() {
         .and(path("/v1/responses"))
         .respond_with(move |req: &wiremock::Request| {
             let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
-            captured2.lock().unwrap().push(body);
+            captured2.lock().or_fail().push(body);
             let i = n2.fetch_add(1, Ordering::SeqCst);
             let sse = if i == 0 {
                 tool_round_sse_item_id_only_arguments_done()
@@ -256,9 +257,9 @@ async fn responses_stream_tool_round_uses_call_id_from_completed_output() {
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let reg = ToolRegistry::new();
-    reg.register(Arc::new(EchoTool)).await.unwrap();
+    reg.register(Arc::new(EchoTool)).await.or_fail();
 
     let opts = superglue::chat::ChatOptions {
         base_url: server.uri(),
@@ -278,17 +279,17 @@ async fn responses_stream_tool_round_uses_call_id_from_completed_output() {
         StreamCallbacks::new(|_| {}, |_| {}),
     )
     .await
-    .unwrap();
+    .or_fail();
 
     assert_eq!(out.content, "done");
     assert_eq!(out.rounds, 2);
 
-    let bodies = captured.lock().unwrap();
+    let bodies = captured.lock().or_fail();
     assert_eq!(bodies.len(), 2);
     let tool_outputs = bodies[1]
         .pointer("/input")
         .and_then(|v| v.as_array())
-        .expect("second request should send tool outputs");
+        .or_fail_with("second request should send tool outputs");
     assert_eq!(tool_outputs.len(), 1);
     assert_eq!(
         tool_outputs[0].get("type").and_then(|v| v.as_str()),
@@ -316,7 +317,7 @@ async fn responses_stream_output_item_done_only_text() {
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let opts = superglue::chat::ChatOptions {
         base_url: server.uri(),
         api_key: secrecy::SecretString::from("sk-test".to_string()),
@@ -336,7 +337,7 @@ async fn responses_stream_output_item_done_only_text() {
         StreamCallbacks::new(|d| deltas.push(d), |_r| {}),
     )
     .await
-    .unwrap();
+    .or_fail();
 
     assert_eq!(out.content, "hello from item done");
     assert_eq!(out.rounds, 1);
@@ -355,7 +356,7 @@ async fn responses_stream_content_part_done_only_text() {
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let opts = superglue::chat::ChatOptions {
         base_url: server.uri(),
         api_key: secrecy::SecretString::from("sk-test".to_string()),
@@ -375,7 +376,7 @@ async fn responses_stream_content_part_done_only_text() {
         StreamCallbacks::new(|d| deltas.push(d), |_r| {}),
     )
     .await
-    .unwrap();
+    .or_fail();
 
     assert_eq!(out.content, "hello from content part");
     assert_eq!(out.rounds, 1);
@@ -422,7 +423,7 @@ async fn responses_stream_response_failed_returns_error() {
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let opts = superglue::chat::ChatOptions {
         base_url: server.uri(),
         api_key: secrecy::SecretString::from("sk-test".to_string()),
@@ -441,7 +442,7 @@ async fn responses_stream_response_failed_returns_error() {
         StreamCallbacks::new(|_d| {}, |_r| {}),
     )
     .await
-    .unwrap_err();
+    .err_or_fail();
 
     let msg = err.to_string();
     assert!(
@@ -465,7 +466,7 @@ async fn responses_stream_boundary_injects_message_and_resets_chain() {
         .and(path("/v1/responses"))
         .respond_with(move |req: &wiremock::Request| {
             let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
-            captured2.lock().unwrap().push(body);
+            captured2.lock().or_fail().push(body);
             let i = n2.fetch_add(1, Ordering::SeqCst);
             let sse = if i == 0 {
                 tool_round_sse()
@@ -477,9 +478,9 @@ async fn responses_stream_boundary_injects_message_and_resets_chain() {
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let reg = ToolRegistry::new();
-    reg.register(Arc::new(EchoTool)).await.unwrap();
+    reg.register(Arc::new(EchoTool)).await.or_fail();
 
     let opts = superglue::chat::ChatOptions {
         base_url: server.uri(),
@@ -487,6 +488,9 @@ async fn responses_stream_boundary_injects_message_and_resets_chain() {
         model: "openai:gpt-6.3-astra".into(),
         max_tool_rounds: 4,
         reasoning_effort: Some("none".into()),
+        volatile_suffix_blocks: Some(vec![superglue::chat::SystemPromptBlock::uncached(
+            "context",
+        )]),
         ..Default::default()
     };
 
@@ -513,17 +517,27 @@ async fn responses_stream_boundary_injects_message_and_resets_chain() {
         },
     )
     .await
-    .unwrap();
+    .or_fail();
 
     assert_eq!(out.content, "done");
     assert_eq!(out.rounds, 2);
     assert_eq!(boundary_calls.load(Ordering::SeqCst), 1);
 
-    let bodies = captured.lock().unwrap();
+    let bodies = captured.lock().or_fail();
     assert_eq!(bodies.len(), 2);
     assert_eq!(bodies[0]["reasoning"]["effort"], "low");
     assert!(bodies[1].get("previous_response_id").is_none());
-    let round2_input = bodies[1]["input"].as_array().expect("round 2 input array");
+    let round2_input = bodies[1]["input"]
+        .as_array()
+        .or_fail_with("round 2 input array");
+    assert_eq!(
+        round2_input[0]["content"],
+        "<turn_context>\ncontext\n</turn_context>\n\ngo"
+    );
+    assert_eq!(
+        out.messages[0].content.as_ref().and_then(|c| c.as_text()),
+        Some("go")
+    );
     assert!(
         round2_input.iter().any(|item| {
             item["type"] == "message"

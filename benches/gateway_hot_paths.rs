@@ -2,12 +2,13 @@ use std::hint::black_box;
 use std::sync::Arc;
 
 use criterion::{Criterion, criterion_group, criterion_main};
+use superglue::fixture::Fixture as _;
 use superglue::gateway::{CreateProfileParams, Database, ProfileRouteStep};
 
 fn setup_gateway_db() -> (tempfile::TempDir, Database, Vec<String>) {
-    let dir = tempfile::tempdir().unwrap();
-    let db = Database::open(dir.path().join("bench.db")).unwrap();
-    let budget = db.create_budget(1000.0, 86400, true).unwrap();
+    let dir = tempfile::tempdir().or_fail();
+    let db = Database::open(dir.path().join("bench.db")).or_fail();
+    let budget = db.create_budget(1000.0, 86400, true).or_fail();
     let profile = db
         .create_profile(CreateProfileParams {
             name: "bench-profile",
@@ -22,12 +23,13 @@ fn setup_gateway_db() -> (tempfile::TempDir, Database, Vec<String>) {
             max_reasoning_effort: None,
             enabled: true,
         })
-        .unwrap();
+        .or_fail();
 
     let mut user_ids = Vec::with_capacity(500);
     for i in 0..500 {
         let uid = format!("user-{i:04}");
-        db.create_user(&uid, Some(&uid), Some(&profile.id)).unwrap();
+        db.create_user(&uid, Some(&uid), Some(&profile.id))
+            .or_fail();
         user_ids.push(uid);
     }
     (dir, db, user_ids)
@@ -43,7 +45,7 @@ fn bench_gateway_sqlite(c: &mut Criterion) {
         b.iter(|| {
             let uid = &user_ids[idx % user_ids.len()];
             idx += 1;
-            black_box(db.active_chat_route(black_box(uid)).unwrap())
+            black_box(db.active_chat_route(black_box(uid)).or_fail())
         });
     });
 
@@ -54,7 +56,7 @@ fn bench_gateway_sqlite(c: &mut Criterion) {
                     let db = Arc::clone(&db);
                     s.spawn(move || {
                         for _ in 0..25 {
-                            black_box(db.active_chat_route(uid).unwrap());
+                            black_box(db.active_chat_route(uid).or_fail());
                         }
                     });
                 }

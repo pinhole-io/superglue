@@ -284,9 +284,11 @@ fn parse_embedding_response(value: serde_json::Value) -> Result<EmbeddingOutcome
 mod tests {
     use super::*;
 
+    use crate::fixture::{Fixture as _, FixtureError as _};
+
     #[tokio::test]
     async fn bedrock_unknown_embedding_model_fails_before_http() {
-        let http = HttpClient::new(crate::http::ClientConfig::default()).unwrap();
+        let http = HttpClient::new(crate::http::ClientConfig::default()).or_fail();
         let credentials = ProviderCredentials::new();
         let err = embed(
             &http,
@@ -298,7 +300,7 @@ mod tests {
             },
         )
         .await
-        .expect_err("chat model is not an embedding model");
+        .err_or_fail_with("chat model is not an embedding model");
         assert!(matches!(
             err,
             EmbedError::UnsupportedModel {
@@ -310,7 +312,7 @@ mod tests {
 
     #[tokio::test]
     async fn bedrock_rejects_a_model_id_that_changes_the_path() {
-        let http = HttpClient::new(crate::http::ClientConfig::default()).unwrap();
+        let http = HttpClient::new(crate::http::ClientConfig::default()).or_fail();
         let mut credentials = ProviderCredentials::new();
         credentials.insert_key(ProviderId::Bedrock, "bedrock-test");
         let err = embed(
@@ -323,13 +325,13 @@ mod tests {
             },
         )
         .await
-        .expect_err("slash is not a model id");
+        .err_or_fail_with("slash is not a model id");
         assert!(matches!(err, EmbedError::InvalidModelId));
     }
 
     #[tokio::test]
     async fn bedrock_titan_rejects_more_than_32_texts_before_http() {
-        let http = HttpClient::new(crate::http::ClientConfig::default()).unwrap();
+        let http = HttpClient::new(crate::http::ClientConfig::default()).or_fail();
         let credentials = ProviderCredentials::new();
         let err = embed(
             &http,
@@ -341,7 +343,7 @@ mod tests {
             },
         )
         .await
-        .expect_err("titan batch is capped");
+        .err_or_fail_with("titan batch is capped");
         assert!(matches!(
             err,
             EmbedError::TooManyInputs { count: 33, max: 32 }

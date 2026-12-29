@@ -97,6 +97,7 @@ pub(crate) fn session_update(config: &VoiceConfig) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixture::Fixture as _;
     use crate::providers::{ProviderCredentials, ProviderId};
     use crate::realtime::resolve_voice_provider;
 
@@ -143,7 +144,7 @@ mod tests {
         let Message::Text(text) = message else {
             panic!("OpenAI audio must be a text frame");
         };
-        let value: Value = serde_json::from_str(&text).unwrap();
+        let value: Value = serde_json::from_str(&text).or_fail();
         assert_eq!(value["type"], "input_audio_buffer.append");
         assert_eq!(value["audio"], "cGNt");
     }
@@ -165,7 +166,7 @@ mod tests {
 
     #[test]
     fn xai_keeps_binary_audio_and_plain_cancel() {
-        let xai = resolve_voice_provider(ProviderId::Xai).unwrap();
+        let xai = resolve_voice_provider(ProviderId::Xai).or_fail();
         assert!(matches!(
             xai.encode_audio(Bytes::from_static(b"pcm")),
             Message::Binary(_)
@@ -181,7 +182,7 @@ mod tests {
     fn resolves_openai_and_rejects_other_providers() {
         assert_eq!(
             resolve_voice_provider(ProviderId::OpenAi)
-                .unwrap()
+                .or_fail()
                 .provider_id(),
             ProviderId::OpenAi
         );

@@ -8,7 +8,8 @@
 //!
 //! ```rust,no_run
 //! # #[cfg(feature = "grpc")]
-//! # async fn run() {
+//! # async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+//! # Ok({
 //! use std::sync::Arc;
 //! use superglue::grpc::serve;
 //! use superglue::guardrails::GuardrailRegistry;
@@ -16,12 +17,13 @@
 //! use superglue::http::{ClientConfig, HttpClient};
 //! use superglue::tools::ToolRegistry;
 //!
-//! let http = Arc::new(HttpClient::new(ClientConfig::default()).unwrap());
+//! let http = Arc::new(HttpClient::new(ClientConfig::default())?);
 //! let tools = Arc::new(ToolRegistry::new());
 //! let hooks = Arc::new(HookRegistry::new());
 //! let guardrails = Arc::new(GuardrailRegistry::new());
 //!
-//! serve("127.0.0.1:50051", http, tools, hooks, guardrails).await.unwrap();
+//! serve("127.0.0.1:50051", http, tools, hooks, guardrails).await?;
+//! # })
 //! # }
 //! ```
 
@@ -626,10 +628,12 @@ pub async fn serve_tls_with_auth(
 mod tests {
     use super::*;
 
+    use crate::fixture::{Fixture as _, FixtureError as _};
+
     #[test]
     fn non_loopback_bind_requires_auth() {
-        let public_addr: SocketAddr = "0.0.0.0:50051".parse().expect("valid addr");
-        let loopback_addr: SocketAddr = "127.0.0.1:50051".parse().expect("valid addr");
+        let public_addr: SocketAddr = "0.0.0.0:50051".parse().or_fail_with("valid addr");
+        let loopback_addr: SocketAddr = "127.0.0.1:50051".parse().or_fail_with("valid addr");
 
         assert!(matches!(
             ensure_grpc_bind_policy(public_addr, false),
@@ -642,24 +646,27 @@ mod tests {
     #[test]
     fn bearer_interceptor_validates_token_in_constant_time() {
         let secret = SecretString::from("grpc-secret-token");
-        let mut interceptor = BearerAuthInterceptor::new(Some(&secret)).expect("interceptor");
+        let mut interceptor = BearerAuthInterceptor::new(Some(&secret)).or_fail_with("interceptor");
 
         let mut ok_req = Request::new(());
         ok_req.metadata_mut().insert(
             "authorization",
-            "Bearer grpc-secret-token".parse().expect("header"),
+            "Bearer grpc-secret-token".parse().or_fail_with("header"),
         );
         assert!(interceptor.call(ok_req).is_ok());
 
         let mut bad_req = Request::new(());
-        bad_req
-            .metadata_mut()
-            .insert("authorization", "Bearer wrong".parse().expect("header"));
-        let err = interceptor.call(bad_req).expect_err("wrong token");
+        bad_req.metadata_mut().insert(
+            "authorization",
+            "Bearer wrong".parse().or_fail_with("header"),
+        );
+        let err = interceptor.call(bad_req).err_or_fail_with("wrong token");
         assert_eq!(err.code(), tonic::Code::Unauthenticated);
 
         let missing_req = Request::new(());
-        let err = interceptor.call(missing_req).expect_err("missing token");
+        let err = interceptor
+            .call(missing_req)
+            .err_or_fail_with("missing token");
         assert_eq!(err.code(), tonic::Code::Unauthenticated);
     }
 

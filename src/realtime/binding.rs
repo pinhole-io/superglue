@@ -162,6 +162,8 @@ pub fn voice_event_audio(event: &VoiceEvent) -> Option<&Bytes> {
 mod tests {
     use super::*;
 
+    use crate::fixture::Fixture as _;
+
     #[test]
     fn openai_config_needs_model_and_keeps_fields() {
         let missing =
@@ -173,7 +175,7 @@ mod tests {
                 "tools":[{"name":"lookup"}]}"#,
             ProviderCredentials::new(),
         )
-        .unwrap();
+        .or_fail();
         assert_eq!(config.provider, ProviderId::OpenAi);
         assert_eq!(config.model, "gpt-realtime");
         assert_eq!(config.voice, "cedar");

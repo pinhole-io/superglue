@@ -182,7 +182,7 @@ Each virtual key requires at least one pattern in `allowed_models`:
 
 Keys with no allowlist rows are denied (explicit opt-in). The master key is unrestricted.
 
-`GET /v1/models` returns allowed model patterns for scoped keys. For the master key, or a `*` allowlist, it returns the cached upstream model ids. The gateway fills that cache at startup. It fills the cache again every hour. `POST /v1/models/refresh` with the master key fetches the upstream lists now. A failed refresh keeps the previous list.
+`GET /v1/models` returns concrete model ids. A scoped key expands each allowlist glob against the cached upstream catalog. The list omits a glob. The list omits a glob whose catalog fetch fails. The master key, or a `*` allowlist, returns the cached upstream model ids. The gateway fills that cache at startup. It fills the cache again every hour. `POST /v1/models/refresh` with the master key fetches the upstream lists now. A failed refresh keeps the previous list.
 
 ## Completions
 
@@ -291,7 +291,8 @@ xAI is not a fallback when the requested provider has no key.
 Build with `--features capture`.
 Set `SUPERGLUE_CAPTURE_S3_BUCKET` or pass `--capture-s3-bucket` on `gateway serve`.
 The gateway writes gzip NDJSON and can upload it to S3.
-Admin routes are `GET /v1/capture/status`, `GET /v1/capture/records`, and `GET /v1/capture/records/{request_id}`.
+Admin routes are `GET /v1/capture/status`, `GET /v1/capture/records`, `GET /v1/capture/records/{request_id}`, and `POST /v1/capture/sync`.
+`POST /v1/capture/sync` seals the open spool when it has data, then uploads every finished spool file.
 Host setup is in [deploy/README.md](../deploy/README.md).
 
 ## Costing
@@ -388,6 +389,7 @@ Capture routes exist only in a `capture` build.
 | GET | `/v1/capture/status` | master | Capture status. Requires `capture`. |
 | GET | `/v1/capture/records` | master | Capture index. Requires `capture`. |
 | GET | `/v1/capture/records/{request_id}` | master | One capture record. Requires `capture`. |
+| POST | `/v1/capture/sync` | master | Seal the open spool and upload finished files. Requires `capture`. |
 
 ## Usage cost
 

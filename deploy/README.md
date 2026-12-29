@@ -9,8 +9,11 @@ Private LLM gateway and admin UI reachable only on your Tailscale network.
 - Security group allows temporary SSH from your IP during bootstrap, then revokes all public inbound rules
 - Tailscale runs on the host with Tailscale SSH enabled (`--ssh`)
 - `superglue gateway serve` binds only to the host Tailscale IPv4 address on port `8080`
+- The gateway serves HTTPS with a Tailscale certificate for the MagicDNS name
 - Admin UI is embedded at `/admin`
 - SQLite database lives at `~/superglue/superglue-gateway.db`
+- The gateway builds with the `capture` feature and writes traffic to `s3://superglue-gateway-capture`
+- The instance profile `superglue-gateway-ec2` grants that bucket access
 
 ## Prerequisites
 
@@ -19,6 +22,7 @@ Private LLM gateway and admin UI reachable only on your Tailscale network.
 - SSH public key at `~/.ssh/default.pub` (override with `SUPERGLUE_EC2_PUBLIC_KEY`)
 - At least one provider key locally (`OPENAI_API_KEY`, etc.)
 - Reusable, pre-approved Tailscale auth key exported as `TAILSCALE_AUTHKEY`
+- Tailscale HTTPS Certificates enabled on the DNS page of the admin console
 - Local ARM64 cross-build tools when building from `x86_64`: `rustup target add aarch64-unknown-linux-gnu`, `zig`, and `cargo-zigbuild`
 
 ## Deploy
@@ -118,6 +122,8 @@ Store the returned plaintext key. The gateway shows it once.
 | `SUPERGLUE_EC2_VOLUME_GB` | `8` |
 | `SUPERGLUE_TAILSCALE_HOSTNAME` | `superglue-gateway` |
 | `SUPERGLUE_GATEWAY_PORT` | `8080` |
+| `SUPERGLUE_CAPTURE_S3_BUCKET` | `superglue-gateway-capture` |
+| `SUPERGLUE_EC2_INSTANCE_PROFILE` | `superglue-gateway-ec2` |
 | `TAILSCALE_AUTHKEY` | required on first join |
 | `GATEWAY_MASTER_KEY` | generated if unset |
 | `SUPERGLUE_RESTORE_DB` | unset |

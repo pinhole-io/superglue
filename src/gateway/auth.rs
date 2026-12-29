@@ -15,8 +15,14 @@ use subtle::ConstantTimeEq;
 use crate::gateway::db::{ApiKeyRecord, Database};
 use crate::gateway::error::{GatewayError, GatewayResult};
 
-const AUTH_FAILURES_PER_MINUTE: u32 = 20;
-const AUTH_FAILURE_BURST: u32 = 10;
+const AUTH_FAILURES_PER_MINUTE: NonZeroU32 = match NonZeroU32::new(20) {
+    Some(value) => value,
+    None => panic!("auth rate limit must be nonzero"),
+};
+const AUTH_FAILURE_BURST: NonZeroU32 = match NonZeroU32::new(10) {
+    Some(value) => value,
+    None => panic!("auth burst must be nonzero"),
+};
 const AUTH_LIMITER_RETAIN_THRESHOLD: usize = 4096;
 const MAX_AUTH_CACHE_ENTRIES: usize = 8192;
 
@@ -35,10 +41,7 @@ impl Default for AuthFailureLimiter {
 impl AuthFailureLimiter {
     #[must_use]
     pub(crate) fn new() -> Self {
-        let quota = Quota::per_minute(
-            NonZeroU32::new(AUTH_FAILURES_PER_MINUTE).expect("non-zero auth rate limit"),
-        )
-        .allow_burst(NonZeroU32::new(AUTH_FAILURE_BURST).expect("non-zero auth burst"));
+        let quota = Quota::per_minute(AUTH_FAILURES_PER_MINUTE).allow_burst(AUTH_FAILURE_BURST);
         Self {
             inner: Arc::new(RateLimiter::keyed(quota)),
         }
@@ -377,6 +380,8 @@ pub fn require_master(auth: &AuthContext) -> GatewayResult<()> {
 mod tests {
     use super::*;
 
+    use crate::fixture::{Fixture as _, FixtureError as _};
+
     fn sample_context() -> AuthContext {
         AuthContext {
             key_id: Some("key-1".into()),
@@ -398,8 +403,8 @@ mod tests {
     fn auth_cache_hit_returns_context() {
         let cache = AuthCache::new();
         let hash = hash_key("sgw-test");
-        cache.insert(hash, sample_context(), None).unwrap();
-        let got = cache.get(&hash).unwrap().expect("cache hit");
+        cache.insert(hash, sample_context(), None).or_fail();
+        let got = cache.get(&hash).or_fail().or_fail_with("cache hit");
         assert_eq!(got.user_id, "user-1");
         assert_eq!(got.key_id.as_deref(), Some("key-1"));
     }
@@ -414,31 +419,33 @@ mod tests {
                 sample_context(),
                 Some("2000-01-01T00:00:00+00:00".into()),
             )
-            .unwrap();
-        let err = cache.get(&hash).expect_err("expired key");
+            .or_fail();
+        let err = cache.get(&hash).err_or_fail_with("expired key");
         assert!(err.to_string().contains("expired"));
-        assert!(cache.get(&hash).unwrap().is_none());
+        assert!(cache.get(&hash).or_fail().is_none());
     }
 
     #[test]
     fn auth_cache_invalidate_all_forces_miss() {
         let cache = AuthCache::new();
         let hash = hash_key("sgw-test");
-        cache.insert(hash, sample_context(), None).unwrap();
-        cache.invalidate_all().unwrap();
-        assert!(cache.get(&hash).unwrap().is_none());
+        cache.insert(hash, sample_context(), None).or_fail();
+        cache.invalidate_all().or_fail();
+        assert!(cache.get(&hash).or_fail().is_none());
     }
 
     #[test]
     fn auth_failure_limiter_throttles_after_burst_per_ip() {
         let limiter = AuthFailureLimiter::new();
-        let ip_a: IpAddr = "203.0.113.10".parse().unwrap();
-        let ip_b: IpAddr = "203.0.113.11".parse().unwrap();
+        let ip_a: IpAddr = "203.0.113.10".parse().or_fail();
+        let ip_b: IpAddr = "203.0.113.11".parse().or_fail();
 
-        for _ in 0..AUTH_FAILURE_BURST {
+        for _ in 0..AUTH_FAILURE_BURST.get() {
             assert!(limiter.record_failure(ip_a).is_ok());
         }
-        let blocked = limiter.record_failure(ip_a).expect_err("should rate-limit");
+        let blocked = limiter
+            .record_failure(ip_a)
+            .err_or_fail_with("should rate-limit");
         assert!(blocked.to_string().contains("too many failed"));
         assert!(limiter.record_failure(ip_b).is_ok());
     }

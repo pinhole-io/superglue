@@ -8,6 +8,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use superglue::chat::{ChatOptions, complete_with_tools};
 use superglue::events::{CollectingSubscriber, ProcessEventKind, StatusEmitter, StatusSubscriber};
+use superglue::fixture::{Fixture as _, FixtureError as _};
 use superglue::guardrails::GuardrailRegistry;
 use superglue::hooks::HookRegistry;
 use superglue::http::{ClientConfig, HttpClient};
@@ -22,7 +23,7 @@ fn http() -> HttpClient {
         },
         ..Default::default()
     };
-    HttpClient::new(cfg).unwrap()
+    HttpClient::new(cfg).or_fail()
 }
 
 fn opts(base_url: String, emitter: Arc<StatusEmitter>) -> ChatOptions {
@@ -71,7 +72,7 @@ async fn completion_emits_llm_call_end_with_cost() {
         &options,
     )
     .await
-    .expect("completion should succeed");
+    .or_fail_with("completion should succeed");
 
     assert_eq!(outcome.content.as_deref(), Some("hello"));
 
@@ -84,7 +85,7 @@ async fn completion_emits_llm_call_end_with_cost() {
     let end = events
         .iter()
         .find(|e| e.kind == ProcessEventKind::LlmCallEnd)
-        .expect("llm_call_end");
+        .or_fail_with("llm_call_end");
     assert!(end.estimated_cost_usd.unwrap_or(0.0) > 0.0);
     assert_eq!(end.usage.as_ref().map(|u| u.total_tokens), Some(1500));
 }
@@ -114,7 +115,7 @@ async fn http_error_emits_llm_call_error() {
         &options,
     )
     .await
-    .expect_err("should fail on 500");
+    .err_or_fail_with("should fail on 500");
 
     let events = collector.take_events().await;
     assert!(

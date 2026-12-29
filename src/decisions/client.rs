@@ -290,16 +290,18 @@ fn map_http_error(err: HttpError) -> DecisionError {
 mod tests {
     use super::*;
 
+    use crate::fixture::{Fixture as _, FixtureError as _};
+
     #[test]
     fn qualify_defaults_to_gpt_6_luna() {
-        let model_ref = qualify_model(None).expect("default");
+        let model_ref = qualify_model(None).or_fail_with("default");
         assert_eq!(model_ref.provider, ProviderId::OpenAi);
         assert_eq!(model_ref.model, DEFAULT_MODEL);
     }
 
     #[test]
     fn qualify_rejects_typesafe() {
-        let err = qualify_model(Some("typesafe:jev-latest")).expect_err("typesafe");
+        let err = qualify_model(Some("typesafe:jev-latest")).err_or_fail_with("typesafe");
         assert!(matches!(err, DecisionError::UnsupportedProvider(_)));
     }
 

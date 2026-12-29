@@ -912,6 +912,7 @@ pub fn source_from_arguments(arguments: &Value) -> Result<String, ToolInvokeErro
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixture::{Fixture as _, FixtureError as _};
     use crate::tools::{Tool, ToolSpec};
     use async_trait::async_trait;
 
@@ -967,7 +968,7 @@ mod tests {
         registry
             .register(std::sync::Arc::new(AddTool))
             .await
-            .unwrap();
+            .or_fail();
         let out = execute_code(
             r#"
               const a = await tools.add({a: 2, b: 3});
@@ -979,10 +980,10 @@ mod tests {
             CodeLimits::default(),
         )
         .await
-        .unwrap();
+        .or_fail();
         assert_eq!(out["ok"], true);
         assert_eq!(out["result"]["total"], 9);
-        assert_eq!(out["calls"].as_array().unwrap().len(), 2);
+        assert_eq!(out["calls"].as_array().or_fail().len(), 2);
     }
 
     #[tokio::test]
@@ -993,7 +994,7 @@ mod tests {
                 delay: Duration::from_millis(80),
             }))
             .await
-            .unwrap();
+            .or_fail();
         let start = std::time::Instant::now();
         let out = execute_code(
             r#"
@@ -1009,7 +1010,7 @@ mod tests {
             CodeLimits::default(),
         )
         .await
-        .unwrap();
+        .or_fail();
         let elapsed = start.elapsed();
         assert_eq!(out["ok"], true);
         assert_eq!(out["result"], json!([1, 2, 3]));
@@ -1029,12 +1030,12 @@ mod tests {
             CodeLimits::default(),
         )
         .await
-        .unwrap();
+        .or_fail();
         assert_eq!(out["ok"], false);
         assert!(
             out["error"]
                 .as_str()
-                .unwrap()
+                .or_fail()
                 .contains("not available to code")
         );
     }
@@ -1049,9 +1050,9 @@ mod tests {
             CodeLimits::default(),
         )
         .await
-        .unwrap();
+        .or_fail();
         assert_eq!(out["ok"], false);
-        assert!(out["error"].as_str().unwrap().contains("cannot be called"));
+        assert!(out["error"].as_str().or_fail().contains("cannot be called"));
     }
 
     #[tokio::test]
@@ -1059,7 +1060,7 @@ mod tests {
         let registry = ToolRegistry::new();
         let err = execute_code("   ", &allow(&[]), &registry, CodeLimits::default())
             .await
-            .unwrap_err();
+            .err_or_fail();
         assert!(err.to_string().contains("empty"));
     }
 
@@ -1077,12 +1078,12 @@ mod tests {
             execute_code("while (true) {}", &allow(&[]), &registry, limits),
         )
         .await
-        .expect("tight loop should return promptly");
+        .or_fail_with("tight loop should return promptly");
 
         match result {
             Ok(value) => {
                 assert_eq!(value["ok"], false);
-                assert!(value["error"].as_str().unwrap().contains("loop"));
+                assert!(value["error"].as_str().or_fail().contains("loop"));
             }
             Err(err) => assert!(err.to_string().contains("timed out")),
         }
@@ -1102,7 +1103,7 @@ mod tests {
             Some(&token),
         )
         .await
-        .unwrap_err();
+        .err_or_fail();
 
         assert!(err.to_string().contains("cancelled"));
     }
@@ -1128,10 +1129,10 @@ mod tests {
             limits,
         )
         .await
-        .unwrap();
+        .or_fail();
         assert_eq!(out["ok"], true);
         assert_eq!(out["result"], 42);
-        let logs = out["logs"].as_array().unwrap();
+        let logs = out["logs"].as_array().or_fail();
         assert_eq!(logs[0], "first {\"a\":1}");
         assert_eq!(logs[1], "[warn] second");
         assert_eq!(logs[2], "[error] third");
@@ -1155,7 +1156,7 @@ mod tests {
             CodeLimits::default(),
         )
         .await
-        .unwrap();
+        .or_fail();
         assert_eq!(out["ok"], true);
         assert_eq!(out["result"]["keys"], json!(["add", "zeta"]));
         assert_eq!(out["result"]["listed"], json!(["add", "zeta"]));
@@ -1177,9 +1178,9 @@ mod tests {
             },
         )
         .await
-        .unwrap();
+        .or_fail();
         assert_eq!(out["ok"], false);
-        assert!(out["error"].as_str().unwrap().contains("recursive"));
+        assert!(out["error"].as_str().or_fail().contains("recursive"));
 
         let out = execute_code(
             "return 'x'.repeat(200);",
@@ -1191,9 +1192,9 @@ mod tests {
             },
         )
         .await
-        .unwrap();
+        .or_fail();
         assert_eq!(out["ok"], false);
-        assert!(out["error"].as_str().unwrap().contains("max_output_chars"));
+        assert!(out["error"].as_str().or_fail().contains("max_output_chars"));
     }
 
     #[tokio::test]
@@ -1206,8 +1207,8 @@ mod tests {
             CodeLimits::default(),
         )
         .await
-        .unwrap();
+        .or_fail();
         assert_eq!(out["ok"], false);
-        assert!(out["error"].as_str().unwrap().contains("never resolved"));
+        assert!(out["error"].as_str().or_fail().contains("never resolved"));
     }
 }

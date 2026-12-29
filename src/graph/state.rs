@@ -94,16 +94,18 @@ mod tests {
 
     use super::*;
 
+    use crate::fixture::{Fixture as _, FixtureError as _};
+
     #[test]
     fn template_inserts_text_and_json() {
         let state = json!({"draft": "hello", "grade": {"pass": true}});
-        let text = render_template("A {draft} B {grade.pass} C {{x}}", &state).unwrap();
+        let text = render_template("A {draft} B {grade.pass} C {{x}}", &state).or_fail();
         assert_eq!(text, "A hello B true C {x}");
     }
 
     #[test]
     fn missing_path_fails() {
-        let error = render_template("{missing}", &json!({})).unwrap_err();
+        let error = render_template("{missing}", &json!({})).err_or_fail();
         assert!(matches!(error, GraphError::MissingKey(path) if path == "missing"));
     }
 }

@@ -143,7 +143,8 @@ where
         .key_for(model_ref.provider)
         .map_err(ChatError::Credentials)?;
     let provider = resolve_chat_provider(&model_ref, &credentials)?;
-    let request_messages = messages_with_volatile_suffix(options, &full_messages);
+    let turn_context = TurnContext::new(options, &full_messages);
+    let request_messages = turn_context.apply(&full_messages);
     let ctx = crate::providers::ProviderRequestContext {
         model_ref: &model_ref,
         credentials: &credentials,
@@ -609,10 +610,12 @@ pub fn parse_fast_chat_delta(data: &str) -> Option<Cow<'_, str>> {
 mod fast_chunk_tests {
     use super::*;
 
+    use crate::fixture::Fixture as _;
+
     #[test]
     fn fast_chunk_borrows_plain_text_delta() {
         let data = r#"{"id":"c1","choices":[{"index":0,"delta":{"content":"hello"},"finish_reason":null}],"usage":null}"#;
-        let FastChatChunkResult::One(choice) = try_parse_fast_chat_chunk(data).unwrap() else {
+        let FastChatChunkResult::One(choice) = try_parse_fast_chat_chunk(data).or_fail() else {
             panic!("expected single choice");
         };
         assert!(matches!(choice.delta.content, Some(Cow::Borrowed("hello"))));

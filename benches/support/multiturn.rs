@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Value, json};
 use superglue::chat::{ChatError, ChatOptions, complete_with_tools};
 use superglue::context::SummarizeContextConfig;
+use superglue::fixture::Fixture as _;
 use superglue::guardrails::GuardrailRegistry;
 use superglue::hooks::HookRegistry;
 use superglue::http::{ClientConfig, HttpClient};
@@ -200,7 +201,9 @@ fn final_text_response() -> Value {
 
 fn record_tokens(body: &[u8], collector: &Mutex<TokenCollector>) {
     let prompt_est = (body.len() / 4) as u32;
-    let mut guard = collector.lock().unwrap();
+    let mut guard = collector
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     guard.cum_total_tokens += prompt_est + COMPLETION_TOKENS_ESTIMATE;
 }
 
@@ -283,11 +286,11 @@ pub async fn run_multiturn_wiremock(cfg: &BenchConfig) -> Result<MultiTurnMetric
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).unwrap();
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
     let registry = ToolRegistry::new();
     benchmark_tools::register_benchmark_tools(&registry)
         .await
-        .expect("register tools");
+        .or_fail_with("register tools");
 
     let mut opts = chat_options_for_multiturn(cfg);
     opts.base_url = server.uri();
@@ -327,7 +330,10 @@ pub async fn run_multiturn_wiremock(cfg: &BenchConfig) -> Result<MultiTurnMetric
     let final_context_msgs = history.len();
     let final_context_tokens = approx_context_tokens(&history);
     let peak_context_tokens = per_turn_context_tokens.iter().copied().max().unwrap_or(0);
-    let cum_total_tokens = token_collector.lock().unwrap().cum_total_tokens;
+    let cum_total_tokens = token_collector
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .cum_total_tokens;
 
     Ok(MultiTurnMetrics {
         per_turn_context_msgs,

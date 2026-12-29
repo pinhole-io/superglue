@@ -189,9 +189,11 @@ mod tests {
     use super::*;
     use secrecy::ExposeSecret;
 
+    use crate::fixture::{Fixture as _, FixtureError as _};
+
     #[test]
     fn seal_round_trip_hides_the_plaintext() {
-        let sealed = seal_api_key("master-secret", "local-vllm", "sk-proxy-token").unwrap();
+        let sealed = seal_api_key("master-secret", "local-vllm", "sk-proxy-token").or_fail();
         assert!(sealed.ciphertext.starts_with(V2_MAGIC));
         assert!(!sealed.ciphertext.windows(4).any(|w| w == b"sk-p"));
         let opened = open_api_key(
@@ -200,33 +202,33 @@ mod tests {
             &sealed.nonce,
             &sealed.ciphertext,
         )
-        .unwrap();
+        .or_fail();
         assert_eq!(opened.expose_secret(), "sk-proxy-token");
     }
 
     #[test]
     fn wrong_master_key_does_not_open() {
-        let sealed = seal_api_key("master-secret", "local-vllm", "sk-proxy-token").unwrap();
+        let sealed = seal_api_key("master-secret", "local-vllm", "sk-proxy-token").or_fail();
         let err = open_api_key(
             "other-secret",
             "local-vllm",
             &sealed.nonce,
             &sealed.ciphertext,
         )
-        .unwrap_err();
+        .err_or_fail();
         assert!(!err.to_string().contains("sk-proxy"));
     }
 
     #[test]
     fn cross_slug_relocation_fails_decryption() {
-        let sealed = seal_api_key("master-secret", "trusted-upstream", "sk-proxy-token").unwrap();
+        let sealed = seal_api_key("master-secret", "trusted-upstream", "sk-proxy-token").or_fail();
         let err = open_api_key(
             "master-secret",
             "evil-upstream",
             &sealed.nonce,
             &sealed.ciphertext,
         )
-        .unwrap_err();
+        .err_or_fail();
         assert!(!err.to_string().contains("sk-proxy"));
     }
 
@@ -235,9 +237,11 @@ mod tests {
         let digest = Sha256::digest(b"master-secret");
         let cipher = ChaCha20Poly1305::new(Key::from_slice(digest.as_slice()));
         let nonce = ChaCha20Poly1305::generate_nonce(&mut OsRng);
-        let legacy_ct = cipher.encrypt(&nonce, b"sk-legacy-token".as_ref()).unwrap();
+        let legacy_ct = cipher
+            .encrypt(&nonce, b"sk-legacy-token".as_ref())
+            .or_fail();
 
-        let opened = open_api_key("master-secret", "any-slug", &nonce, &legacy_ct).unwrap();
+        let opened = open_api_key("master-secret", "any-slug", &nonce, &legacy_ct).or_fail();
         assert_eq!(opened.expose_secret(), "sk-legacy-token");
     }
 

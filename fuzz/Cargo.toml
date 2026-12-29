@@ -1,0 +1,40 @@
+[package]
+name = "superglue-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+superglue = { path = ".." }
+
+# Keep the fuzz package out of the parent workspace.
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "sse_parser"
+path = "fuzz_targets/sse_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "model_ref"
+path = "fuzz_targets/model_ref.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "retry_delay"
+path = "fuzz_targets/retry_delay.rs"
+test = false
+doc = false
+bench = false

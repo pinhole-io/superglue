@@ -235,9 +235,11 @@ mod tests {
 
     use super::*;
 
+    use crate::fixture::{Fixture as _, FixtureError as _};
+
     #[tokio::test]
     async fn bedrock_file_upload_is_unsupported() {
-        let http = HttpClient::new(crate::http::ClientConfig::default()).unwrap();
+        let http = HttpClient::new(crate::http::ClientConfig::default()).or_fail();
         let credentials = ProviderCredentials::new();
         let err = upload_file(
             &http,
@@ -248,7 +250,7 @@ mod tests {
             1024,
         )
         .await
-        .expect_err("bedrock has no files route");
+        .err_or_fail_with("bedrock has no files route");
         assert!(matches!(
             err,
             FileError::UnsupportedProvider(ProviderId::Bedrock)

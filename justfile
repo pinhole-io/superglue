@@ -5,7 +5,7 @@ target_dir := env("CARGO_TARGET_DIR", justfile_directory() / "target")
 target := "aarch64-unknown-linux-gnu"
 zig_target := "aarch64-unknown-linux-gnu.2.39"
 binary := target_dir / target / "release" / "superglue"
-features := "gateway"
+features := "gateway,capture"
 
 # List recipes
 [private]

@@ -11,14 +11,23 @@ use tracing::warn;
 
 use crate::gateway::auth::AuthContext;
 use crate::gateway::error::{GatewayError, GatewayResult};
-use crate::gateway::model_access::is_unrestricted;
+use crate::gateway::model_access::{is_allowed, is_unrestricted};
 use crate::gateway::proxy_provider::{self, ProxyListTarget};
 use crate::http::{HttpClient, join_base_url};
 use crate::providers::{ProviderCredentials, ProviderId};
 
 /// Model list entries for exact route ids.
+///
+/// A glob id is omitted. The list returns concrete model ids only.
 pub fn entries_for_ids(ids: &[String]) -> Vec<Value> {
-    ids.iter().map(|id| model_entry(id)).collect()
+    ids.iter()
+        .filter(|id| !is_glob(id))
+        .map(|id| model_entry(id))
+        .collect()
+}
+
+fn is_glob(id: &str) -> bool {
+    id.contains('*')
 }
 
 fn model_entry(id: &str) -> Value {
@@ -98,6 +107,7 @@ fn provider_for_model_id(id: &str) -> Option<ProviderId> {
 }
 
 fn dedupe_sort_models(models: &mut Vec<Value>) {
+    models.retain(|model| model["id"].as_str().is_some_and(|id| !is_glob(id)));
     models.sort_by(|a, b| {
         a["id"]
             .as_str()
@@ -105,6 +115,18 @@ fn dedupe_sort_models(models: &mut Vec<Value>) {
             .cmp(b["id"].as_str().unwrap_or_default())
     });
     models.dedup_by(|a, b| a["id"] == b["id"]);
+}
+
+fn catalog_models_matching_globs(models: &[Value], globs: &[String]) -> Vec<Value> {
+    models
+        .iter()
+        .filter(|model| {
+            model["id"]
+                .as_str()
+                .is_some_and(|id| !is_glob(id) && is_allowed(id, globs))
+        })
+        .cloned()
+        .collect()
 }
 
 /// List builtin and proxy models for a gateway caller.
@@ -140,20 +162,23 @@ async fn assemble_model_list(
     let mut fetch_providers = HashSet::new();
     let mut fetch_proxy_slugs = HashSet::new();
     let mut literals = Vec::new();
+    let mut globs = Vec::new();
     let mut enrich_providers = HashSet::new();
     let mut enrich_proxy_slugs = HashSet::new();
 
     for pattern in patterns {
-        if let Some(prefix) = pattern.strip_suffix(":*") {
-            if let Ok(provider) = ProviderId::from_str(prefix) {
-                fetch_providers.insert(provider);
-                continue;
+        if is_glob(pattern) {
+            if queue_glob_fetch(
+                pattern,
+                proxies,
+                &mut fetch_providers,
+                &mut fetch_proxy_slugs,
+            ) {
+                globs.push(pattern.to_string());
+            } else {
+                warn!(pattern = %pattern, "skipping a model glob with no catalog");
             }
-            let slug = prefix.to_ascii_lowercase();
-            if proxies.iter().any(|proxy| proxy.slug == slug) {
-                fetch_proxy_slugs.insert(slug);
-                continue;
-            }
+            continue;
         }
         if let Some(provider) = provider_for_model_id(pattern) {
             enrich_providers.insert(provider);
@@ -213,21 +238,29 @@ async fn assemble_model_list(
 
     for (provider, res) in provider_results {
         match res {
-            Ok(models) if !models.is_empty() => {
+            Ok(models) => {
                 record_windows(&models, &mut windows);
-                result.extend(models.iter().cloned());
+                result.extend(catalog_models_matching_globs(&models, &globs));
             }
-            _ => result.push(model_entry(&format!("{}:*", provider.as_str()))),
+            Err(err) => warn!(
+                provider = %provider,
+                error = %err,
+                "failed to expand a provider model glob"
+            ),
         }
     }
 
     for (slug, res) in proxy_results {
         match res {
-            Ok(models) if !models.is_empty() => {
+            Ok(models) => {
                 record_windows(&models, &mut windows);
-                result.extend(models.iter().cloned());
+                result.extend(catalog_models_matching_globs(&models, &globs));
             }
-            _ => result.push(model_entry(&format!("{slug}:*"))),
+            Err(err) => warn!(
+                slug = %slug,
+                error = %err,
+                "failed to expand a proxy model glob"
+            ),
         }
     }
 
@@ -307,6 +340,27 @@ async fn list_all_provider_models(
     }
     dedupe_sort_models(&mut result);
     Ok(result)
+}
+
+fn queue_glob_fetch(
+    pattern: &str,
+    proxies: &[ProxyListTarget],
+    fetch_providers: &mut HashSet<ProviderId>,
+    fetch_proxy_slugs: &mut HashSet<String>,
+) -> bool {
+    let Some((prefix, _)) = pattern.split_once(':') else {
+        return false;
+    };
+    if let Ok(provider) = ProviderId::from_str(prefix) {
+        fetch_providers.insert(provider);
+        return true;
+    }
+    let slug = prefix.to_ascii_lowercase();
+    if proxies.iter().any(|proxy| proxy.slug == slug) {
+        fetch_proxy_slugs.insert(slug);
+        return true;
+    }
+    false
 }
 
 fn proxy_slug_for_literal(pattern: &str, proxies: &[ProxyListTarget]) -> Option<String> {
@@ -581,6 +635,7 @@ pub async fn fetch_provider_models_for_status(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixture::Fixture as _;
     use crate::gateway::auth::AuthContext;
 
     fn unrestricted_auth() -> AuthContext {
@@ -595,7 +650,7 @@ mod tests {
 
     #[test]
     fn literal_patterns_are_returned_without_fetch() {
-        let rt = tokio::runtime::Runtime::new().unwrap();
+        let rt = tokio::runtime::Runtime::new().or_fail();
         let auth = AuthContext {
             key_id: Some("k1".into()),
             user_id: "u1".into(),
@@ -607,11 +662,11 @@ mod tests {
             ]),
             max_reasoning_effort: None,
         };
-        let http = HttpClient::new(crate::http::ClientConfig::default()).unwrap();
+        let http = HttpClient::new(crate::http::ClientConfig::default()).or_fail();
         let creds = ProviderCredentials::new();
         let models = rt
             .block_on(list_gateway_models(&http, &http, &creds, &auth, None, &[]))
-            .unwrap();
+            .or_fail();
         let ids: Vec<_> = models.iter().filter_map(|m| m["id"].as_str()).collect();
         assert!(ids.contains(&"openai:gpt-4o-mini"));
         assert!(ids.contains(&"anthropic:claude-3-5-sonnet-20241022"));
@@ -619,15 +674,95 @@ mod tests {
         let embedding = models
             .iter()
             .find(|model| model["id"] == "openai:embedding:text-embedding-3-small")
-            .unwrap();
+            .or_fail();
         assert_eq!(embedding["capabilities"], json!(["embedding"]));
         let chat = models
             .iter()
             .find(|model| model["id"] == "openai:gpt-4o-mini")
-            .unwrap();
+            .or_fail();
         assert_eq!(chat["capabilities"], json!([]));
         assert!(chat.get("context_length").is_none());
         assert_eq!(model_entry("openai:embedding:*")["capabilities"], json!([]));
+    }
+
+    #[test]
+    fn failed_provider_glob_does_not_return_the_glob() {
+        let rt = tokio::runtime::Runtime::new().or_fail();
+        let auth = AuthContext {
+            key_id: Some("k1".into()),
+            user_id: "u1".into(),
+            is_master: false,
+            allowed_models: Some(vec!["anthropic:*".into(), "openai:gpt-4o-mini".into()]),
+            max_reasoning_effort: None,
+        };
+        let http = HttpClient::new(crate::http::ClientConfig::default()).or_fail();
+        let creds = ProviderCredentials::new();
+        let models = rt
+            .block_on(list_gateway_models(&http, &http, &creds, &auth, None, &[]))
+            .or_fail();
+        let ids: Vec<_> = models.iter().filter_map(|m| m["id"].as_str()).collect();
+        assert!(ids.contains(&"openai:gpt-4o-mini"));
+        assert!(
+            ids.iter().all(|id| !id.contains('*')),
+            "model list must not contain globs: {ids:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn partial_glob_expands_to_matching_catalog_ids() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [
+                    { "id": "gpt-4o-mini", "object": "model" },
+                    { "id": "gpt-3.5-turbo", "object": "model" }
+                ]
+            })))
+            .mount(&server)
+            .await;
+
+        let auth = AuthContext {
+            key_id: Some("k1".into()),
+            user_id: "u1".into(),
+            is_master: false,
+            allowed_models: Some(vec!["openai:gpt-4*".into()]),
+            max_reasoning_effort: None,
+        };
+        let http = HttpClient::new(crate::http::ClientConfig::default()).or_fail();
+        let mut creds = ProviderCredentials::new();
+        creds.insert_key(ProviderId::OpenAi, "sk-test");
+        creds.insert_base_url(ProviderId::OpenAi, server.uri());
+        let models = list_gateway_models(&http, &http, &creds, &auth, None, &[])
+            .await
+            .or_fail();
+        let ids: Vec<_> = models.iter().filter_map(|m| m["id"].as_str()).collect();
+        assert_eq!(ids, vec!["openai:gpt-4o-mini"]);
+    }
+
+    #[test]
+    fn partial_glob_is_not_returned_as_a_literal() {
+        let rt = tokio::runtime::Runtime::new().or_fail();
+        let auth = AuthContext {
+            key_id: Some("k1".into()),
+            user_id: "u1".into(),
+            is_master: false,
+            allowed_models: Some(vec!["openai:gpt-*".into()]),
+            max_reasoning_effort: None,
+        };
+        let http = HttpClient::new(crate::http::ClientConfig::default()).or_fail();
+        let creds = ProviderCredentials::new();
+        let models = rt
+            .block_on(list_gateway_models(&http, &http, &creds, &auth, None, &[]))
+            .or_fail();
+        let ids: Vec<_> = models.iter().filter_map(|m| m["id"].as_str()).collect();
+        assert!(
+            ids.iter().all(|id| !id.contains('*')),
+            "model list must not contain globs: {ids:?}"
+        );
     }
 
     #[test]
@@ -724,13 +859,13 @@ mod tests {
             .mount(&server)
             .await;
 
-        let http = HttpClient::new(crate::http::ClientConfig::default()).unwrap();
+        let http = HttpClient::new(crate::http::ClientConfig::default()).or_fail();
         let mut creds = ProviderCredentials::new();
         creds.insert_key(ProviderId::Bedrock, "bedrock-test");
         creds.insert_base_url(ProviderId::Bedrock, format!("{}/openai", server.uri()));
         let models = fetch_provider_models(&http, &creds, ProviderId::Bedrock)
             .await
-            .expect("bedrock catalog");
+            .or_fail_with("bedrock catalog");
         let ids: Vec<_> = models
             .iter()
             .filter_map(|model| model["id"].as_str())
@@ -747,17 +882,17 @@ mod tests {
         let embedding = models
             .iter()
             .find(|model| model["id"] == "bedrock:embedding:amazon.titan-embed-text-v2:0")
-            .expect("embedding model");
+            .or_fail_with("embedding model");
         assert_eq!(embedding["capabilities"], json!(["embedding"]));
     }
 
     #[tokio::test]
     async fn unrestricted_without_credentials_is_empty() {
-        let http = HttpClient::new(crate::http::ClientConfig::default()).unwrap();
+        let http = HttpClient::new(crate::http::ClientConfig::default()).or_fail();
         let creds = ProviderCredentials::new();
         let models = list_gateway_models(&http, &http, &creds, &unrestricted_auth(), None, &[])
             .await
-            .unwrap();
+            .or_fail();
         assert!(models.is_empty());
     }
 }

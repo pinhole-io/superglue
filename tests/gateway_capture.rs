@@ -14,6 +14,7 @@ use tower::ServiceExt;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+use superglue::fixture::Fixture as _;
 use superglue::gateway::capture::CaptureConfig;
 use superglue::gateway::{router, test_state_with_openai, test_state_with_openai_and_capture};
 
@@ -27,10 +28,10 @@ fn auth_request(method: &str, uri: &str, key: &str, body: Option<Value>) -> Requ
     if let Some(b) = body {
         builder = builder.header("content-type", "application/json");
         builder
-            .body(Body::from(serde_json::to_vec(&b).unwrap()))
-            .unwrap()
+            .body(Body::from(serde_json::to_vec(&b).or_fail()))
+            .or_fail()
     } else {
-        builder.body(Body::empty()).unwrap()
+        builder.body(Body::empty()).or_fail()
     }
 }
 
@@ -65,14 +66,14 @@ fn read_spool_records(spool_dir: &Path) -> Vec<Value> {
         {
             continue;
         }
-        let file = fs::File::open(&path).expect("open spool");
+        let file = fs::File::open(&path).or_fail_with("open spool");
         let mut decoder = GzDecoder::new(file);
         let mut body = String::new();
         if decoder.read_to_string(&mut body).is_err() {
             continue;
         }
         for line in body.lines().filter(|l| !l.trim().is_empty()) {
-            records.push(serde_json::from_str(line).expect("parse capture ndjson"));
+            records.push(serde_json::from_str(line).or_fail_with("parse capture ndjson"));
         }
     }
     records
@@ -87,7 +88,7 @@ async fn setup_user_and_key(app: &axum::Router) -> String {
             Some(json!({ "user_id": "user-1", "alias": "Alice" })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     let key_resp = app
         .clone()
         .oneshot(auth_request(
@@ -101,12 +102,12 @@ async fn setup_user_and_key(app: &axum::Router) -> String {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(key_resp.status(), StatusCode::OK);
-    let bytes = key_resp.into_body().collect().await.unwrap().to_bytes();
-    serde_json::from_slice::<Value>(&bytes).unwrap()["key"]
+    let bytes = key_resp.into_body().collect().await.or_fail().to_bytes();
+    serde_json::from_slice::<Value>(&bytes).or_fail()["key"]
         .as_str()
-        .unwrap()
+        .or_fail()
         .to_string()
 }
 
@@ -130,7 +131,7 @@ async fn capture_disabled_when_not_configured() {
         .mount(&server)
         .await;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let state = test_state_with_openai(
         MASTER_KEY,
         &dir.path().join("gw.db"),
@@ -152,7 +153,7 @@ async fn capture_disabled_when_not_configured() {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(resp.status(), StatusCode::OK);
 }
 
@@ -176,7 +177,7 @@ async fn capture_records_non_streaming_chat_completion() {
         .mount(&server)
         .await;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let spool_dir = dir.path().join("spool");
     let state = test_state_with_openai_and_capture(
         MASTER_KEY,
@@ -200,7 +201,7 @@ async fn capture_records_non_streaming_chat_completion() {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(resp.status(), StatusCode::OK);
 
     drop(app);
@@ -232,7 +233,7 @@ async fn capture_records_streaming_responses_with_raw_sse() {
         .mount(&server)
         .await;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let spool_dir = dir.path().join("spool");
     let state = test_state_with_openai_and_capture(
         MASTER_KEY,
@@ -257,9 +258,9 @@ async fn capture_records_streaming_responses_with_raw_sse() {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(resp.status(), StatusCode::OK);
-    let _ = resp.into_body().collect().await.unwrap();
+    let _ = resp.into_body().collect().await.or_fail();
 
     drop(app);
     drop(state);
@@ -269,12 +270,12 @@ async fn capture_records_streaming_responses_with_raw_sse() {
     assert_eq!(records[0]["api"], "responses");
     assert_eq!(records[0]["stream"], true);
     assert_eq!(records[0]["request"]["input"], "stream me");
-    let sse_events = records[0]["sse"].as_array().expect("sse array");
+    let sse_events = records[0]["sse"].as_array().or_fail_with("sse array");
     assert!(!sse_events.is_empty());
     assert!(
         sse_events
             .iter()
-            .any(|v| v.as_str().unwrap().contains("output_text.delta"))
+            .any(|v| v.as_str().or_fail().contains("output_text.delta"))
     );
 }
 
@@ -298,7 +299,7 @@ async fn capture_excludes_configured_users() {
         .mount(&server)
         .await;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let spool_dir = dir.path().join("spool");
     let mut cfg = capture_config(spool_dir.clone());
     cfg.exclude_users.insert("user-1".into());
@@ -324,7 +325,7 @@ async fn capture_excludes_configured_users() {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(resp.status(), StatusCode::OK);
     drop(app);
     drop(state);
@@ -334,7 +335,7 @@ async fn capture_excludes_configured_users() {
 
 #[tokio::test]
 async fn capture_admin_status_when_disabled() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let state = test_state_with_openai(
         MASTER_KEY,
         &dir.path().join("gw.db"),
@@ -345,18 +346,18 @@ async fn capture_admin_status_when_disabled() {
     let resp = app
         .oneshot(auth_request("GET", "/v1/capture/status", MASTER_KEY, None))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(resp.status(), StatusCode::OK);
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    let bytes = resp.into_body().collect().await.or_fail().to_bytes();
+    let body: Value = serde_json::from_slice(&bytes).or_fail();
     assert_eq!(body["enabled"], false);
 }
 
 #[tokio::test]
 async fn capture_admin_list_and_detail_from_spool() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().or_fail();
     let spool_dir = dir.path().join("spool");
-    std::fs::create_dir_all(&spool_dir).unwrap();
+    std::fs::create_dir_all(&spool_dir).or_fail();
     let record = json!({
         "schema": 1,
         "request_id": "req-admin-1",
@@ -377,12 +378,12 @@ async fn capture_admin_list_and_detail_from_spool() {
     let path = spool_dir.join("gateway-admin-test.ndjson.gz");
     {
         use std::io::Write;
-        let file = std::fs::File::create(&path).unwrap();
+        let file = std::fs::File::create(&path).or_fail();
         let mut encoder = flate2::write::GzEncoder::new(file, flate2::Compression::default());
-        let mut line = serde_json::to_vec(&record).unwrap();
+        let mut line = serde_json::to_vec(&record).or_fail();
         line.push(b'\n');
-        encoder.write_all(&line).unwrap();
-        encoder.finish().unwrap();
+        encoder.write_all(&line).or_fail();
+        encoder.finish().or_fail();
     }
 
     let state = test_state_with_openai_and_capture(
@@ -399,13 +400,13 @@ async fn capture_admin_list_and_detail_from_spool() {
         .clone()
         .oneshot(auth_request("GET", "/v1/capture/status", MASTER_KEY, None))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(status_resp.status(), StatusCode::OK);
     let status: Value =
-        serde_json::from_slice(&status_resp.into_body().collect().await.unwrap().to_bytes())
-            .unwrap();
+        serde_json::from_slice(&status_resp.into_body().collect().await.or_fail().to_bytes())
+            .or_fail();
     assert_eq!(status["enabled"], true);
-    assert!(status["stats"]["pending_spool_files"].as_u64().unwrap() >= 1);
+    assert!(status["stats"]["pending_spool_files"].as_u64().or_fail() >= 1);
 
     let list_resp = app
         .clone()
@@ -416,11 +417,12 @@ async fn capture_admin_list_and_detail_from_spool() {
             None,
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(list_resp.status(), StatusCode::OK);
     let list: Value =
-        serde_json::from_slice(&list_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_eq!(list["records"].as_array().unwrap().len(), 1);
+        serde_json::from_slice(&list_resp.into_body().collect().await.or_fail().to_bytes())
+            .or_fail();
+    assert_eq!(list["records"].as_array().or_fail().len(), 1);
     assert_eq!(list["records"][0]["request_id"], "req-admin-1");
 
     let detail_resp = app
@@ -432,11 +434,11 @@ async fn capture_admin_list_and_detail_from_spool() {
             None,
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(detail_resp.status(), StatusCode::OK);
     let detail: Value =
-        serde_json::from_slice(&detail_resp.into_body().collect().await.unwrap().to_bytes())
-            .unwrap();
+        serde_json::from_slice(&detail_resp.into_body().collect().await.or_fail().to_bytes())
+            .or_fail();
     assert_eq!(detail["record"]["request_id"], "req-admin-1");
     assert_eq!(detail["record"]["request"]["messages"][0]["content"], "hi");
 }
@@ -463,8 +465,8 @@ async fn capture_envelope_encrypts_spool_and_decrypts_in_admin() {
         .mount(&server)
         .await;
 
-    let kp = CaptureKeyPair::generate().unwrap();
-    let dir = tempfile::tempdir().unwrap();
+    let kp = CaptureKeyPair::generate().or_fail();
+    let dir = tempfile::tempdir().or_fail();
     let spool_dir = dir.path().join("spool");
     let mut cfg = capture_config(spool_dir.clone());
     cfg.encryption_public_key = Some(kp.public_key.clone());
@@ -492,7 +494,7 @@ async fn capture_envelope_encrypts_spool_and_decrypts_in_admin() {
             })),
         ))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(resp.status(), StatusCode::OK);
 
     // Drop sink/state so writer flushes, rotates, seals to .sgc1, and deletes plaintext .ndjson.gz.
@@ -501,7 +503,7 @@ async fn capture_envelope_encrypts_spool_and_decrypts_in_admin() {
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
 
     let entries: Vec<PathBuf> = fs::read_dir(&spool_dir)
-        .unwrap()
+        .or_fail()
         .flatten()
         .map(|e| e.path())
         .filter(|p| p.is_file())
@@ -535,10 +537,116 @@ async fn capture_envelope_encrypts_spool_and_decrypts_in_admin() {
     let list_resp = admin_app
         .oneshot(auth_request("GET", "/v1/capture/records", MASTER_KEY, None))
         .await
-        .unwrap();
+        .or_fail();
     assert_eq!(list_resp.status(), StatusCode::OK);
     let list: Value =
-        serde_json::from_slice(&list_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_eq!(list["records"].as_array().unwrap().len(), 1);
+        serde_json::from_slice(&list_resp.into_body().collect().await.or_fail().to_bytes())
+            .or_fail();
+    assert_eq!(list["records"].as_array().or_fail().len(), 1);
     assert_eq!(list["records"][0]["user_id"], "user-1");
+}
+
+#[tokio::test]
+async fn capture_sync_requires_master_key_and_enabled_capture() {
+    let dir = tempfile::tempdir().or_fail();
+    let state = test_state_with_openai(
+        MASTER_KEY,
+        &dir.path().join("gw.db"),
+        "http://127.0.0.1:9",
+        "sk-test",
+    );
+    let app = router(state);
+    let missing = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/capture/sync")
+                .body(Body::empty())
+                .or_fail(),
+        )
+        .await
+        .or_fail();
+    assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
+
+    let disabled = app
+        .oneshot(auth_request("POST", "/v1/capture/sync", MASTER_KEY, None))
+        .await
+        .or_fail();
+    assert_eq!(disabled.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn capture_sync_seals_the_open_spool() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "cmpl-sync",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "gpt-4o-mini",
+            "choices": [{
+                "index": 0,
+                "message": { "role": "assistant", "content": "hi" },
+                "finish_reason": "stop"
+            }],
+            "usage": { "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15 }
+        })))
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().or_fail();
+    let spool_dir = dir.path().join("spool");
+    let state = test_state_with_openai_and_capture(
+        MASTER_KEY,
+        &dir.path().join("gw.db"),
+        &server.uri(),
+        "sk-test",
+        capture_config(spool_dir.clone()),
+    )
+    .await;
+    let app = router(state);
+    let virtual_key = setup_user_and_key(&app).await;
+    let resp = app
+        .clone()
+        .oneshot(auth_request(
+            "POST",
+            "/v1/chat/completions",
+            &virtual_key,
+            Some(json!({
+                "model": "openai:gpt-4o-mini",
+                "messages": [{ "role": "user", "content": "sync me" }]
+            })),
+        ))
+        .await
+        .or_fail();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let sync_resp = app
+        .clone()
+        .oneshot(auth_request("POST", "/v1/capture/sync", MASTER_KEY, None))
+        .await
+        .or_fail();
+    assert_eq!(sync_resp.status(), StatusCode::OK);
+    let sync: Value =
+        serde_json::from_slice(&sync_resp.into_body().collect().await.or_fail().to_bytes())
+            .or_fail();
+    assert_eq!(sync["rotated"], true);
+    assert_eq!(sync["status"]["enabled"], true);
+
+    let records = read_spool_records(&spool_dir);
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["request"]["messages"][0]["content"], "sync me");
+
+    let list_resp = app
+        .oneshot(auth_request("GET", "/v1/capture/records", MASTER_KEY, None))
+        .await
+        .or_fail();
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let list: Value =
+        serde_json::from_slice(&list_resp.into_body().collect().await.or_fail().to_bytes())
+            .or_fail();
+    assert_eq!(list["records"].as_array().or_fail().len(), 1);
 }

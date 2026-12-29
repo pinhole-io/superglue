@@ -2,6 +2,7 @@
 
 use serde_json::json;
 use superglue::audio::{TranscribeError, transcribe};
+use superglue::fixture::{Fixture as _, FixtureError as _};
 use superglue::http::{ClientConfig, HttpClient};
 use superglue::providers::{ProviderCredentials, ProviderId};
 use wiremock::matchers::{method, path};
@@ -22,7 +23,7 @@ async fn openai_verbose_json_returns_words() {
         .mount(&server)
         .await;
 
-    let http = HttpClient::new(ClientConfig::default()).expect("http client");
+    let http = HttpClient::new(ClientConfig::default()).or_fail_with("http client");
     let mut creds = ProviderCredentials::new();
     creds.insert_key(ProviderId::OpenAi, "sk-test");
     creds.insert_base_url(ProviderId::OpenAi, server.uri());
@@ -35,7 +36,7 @@ async fn openai_verbose_json_returns_words() {
         b"RIFF".to_vec(),
     )
     .await
-    .expect("transcribe");
+    .or_fail_with("transcribe");
 
     assert_eq!(transcript.text, "hello world");
     assert_eq!(transcript.words.len(), 2);
@@ -44,7 +45,7 @@ async fn openai_verbose_json_returns_words() {
 
 #[tokio::test]
 async fn anthropic_is_unsupported() {
-    let http = HttpClient::new(ClientConfig::default()).expect("http client");
+    let http = HttpClient::new(ClientConfig::default()).or_fail_with("http client");
     let mut creds = ProviderCredentials::new();
     creds.insert_key(ProviderId::Anthropic, "sk-ant");
 
@@ -56,7 +57,7 @@ async fn anthropic_is_unsupported() {
         b"RIFF".to_vec(),
     )
     .await
-    .expect_err("anthropic has no file STT");
+    .err_or_fail_with("anthropic has no file STT");
 
     assert!(matches!(
         error,

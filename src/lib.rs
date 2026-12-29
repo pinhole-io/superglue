@@ -41,6 +41,9 @@ pub mod usage;
 #[cfg(feature = "realtime")]
 pub mod realtime;
 
+#[doc(hidden)]
+pub mod fixture;
+
 pub use usage::{
     UsageBreakdown, accumulate_usage, usage_from_breakdown, usage_from_compat, usage_to_json,
 };

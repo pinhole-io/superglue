@@ -1,0 +1,28 @@
+examine_globs = [
+    "src/gateway/model_access.rs",
+    "src/http/sse.rs",
+    "src/http/retry.rs",
+    "src/audit/jsonl.rs",
+    "src/gateway/budget.rs",
+    "src/providers/model_ref.rs",
+]
+features = ["gateway"]
+# Equivalent mutants. A listed change cannot alter observable behavior.
+exclude_re = [
+    # With `==`, every batch takes the fallback, which writes the same steps one by one.
+    'jsonl\.rs:.* replace != with == in <impl AuditStore for JsonlRunStore>::append_batch',
+    # With no carry, the carry branch decodes a prefix of `bytes` and the loop finishes the rest.
+    'sse\.rs:.* replace > with >= in SseParser::append_utf8_bytes',
+]
+profile = "mutants"
+additional_cargo_args = ["--locked", "--lib", "--test", "audit"]
+# Run only the tests that cover the examined files.
+additional_cargo_test_args = [
+    "--",
+    "gateway::model_access::tests",
+    "http::sse::tests",
+    "http::retry::tests",
+    "jsonl",
+    "gateway::budget::tests",
+    "providers::model_ref::tests",
+]

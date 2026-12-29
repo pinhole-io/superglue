@@ -203,6 +203,8 @@ async fn judge_page_usable(
 mod tests {
     use super::*;
 
+    use crate::fixture::Fixture as _;
+
     #[test]
     fn empty_is_low_signal() {
         assert!(is_low_signal_web_text(""));
@@ -262,7 +264,7 @@ mod tests {
             },
             ..ClientConfig::default()
         })
-        .expect("http");
+        .or_fail_with("http");
         assert!(is_low_signal_web_text_judged(&http, &creds, &gray_page()).await);
     }
 
@@ -300,7 +302,7 @@ mod tests {
             },
             ..ClientConfig::default()
         })
-        .expect("http");
+        .or_fail_with("http");
         assert!(!is_low_signal_web_text_judged(&http, &creds, &gray_page()).await);
     }
 }

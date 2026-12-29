@@ -45,52 +45,54 @@ pub(crate) async fn invoke_with_policy(
             metrics::counter!(crate::telemetry::metrics::TOOL_CALLS_TOTAL, "tool_name" => name.to_string()).increment(1);
             Ok(v)
         }
-        Err(ToolInvokeError::HandlerFailed { ref message, .. }) => {
-            metrics::counter!(crate::telemetry::metrics::TOOL_CALLS_ERRORS, "tool_name" => name.to_string(), "error_kind" => "handler_failed").increment(1);
-            match &policy.on_error {
-                OnToolError::FailFast => Err(result.unwrap_err()),
-                OnToolError::Skip => {
-                    tracing::warn!(tool = name, error = %message, "tool failed (skip policy)");
-                    Ok(json!({
-                        "ok": false,
-                        "error": message,
-                    }))
-                }
-                OnToolError::Retry {
-                    max,
-                    initial_delay_ms,
-                } => {
-                    let mut delay = *initial_delay_ms;
-                    for attempt in 1..=*max {
-                        tracing::warn!(
-                            tool = name,
-                            attempt,
-                            max,
-                            delay_ms = delay,
-                            "tool failed, retrying"
-                        );
-                        sleep(Duration::from_millis(delay)).await;
-                        delay = delay.saturating_mul(2);
-
-                        match tool.call(arguments.clone()).await {
-                            Ok(v) => {
-                                metrics::counter!(crate::telemetry::metrics::TOOL_CALLS_TOTAL, "tool_name" => name.to_string()).increment(1);
-                                return Ok(v);
-                            }
-                            Err(ToolInvokeError::HandlerFailed { .. }) if attempt < *max => {
-                                continue;
-                            }
-                            Err(e) => return Err(e),
-                        }
+        Err(err) => match &err {
+            ToolInvokeError::HandlerFailed { message, .. } => {
+                metrics::counter!(crate::telemetry::metrics::TOOL_CALLS_ERRORS, "tool_name" => name.to_string(), "error_kind" => "handler_failed").increment(1);
+                match &policy.on_error {
+                    OnToolError::FailFast => Err(err),
+                    OnToolError::Skip => {
+                        tracing::warn!(tool = name, error = %message, "tool failed (skip policy)");
+                        Ok(json!({
+                            "ok": false,
+                            "error": message,
+                        }))
                     }
-                    Err(result.unwrap_err())
+                    OnToolError::Retry {
+                        max,
+                        initial_delay_ms,
+                    } => {
+                        let mut delay = *initial_delay_ms;
+                        for attempt in 1..=*max {
+                            tracing::warn!(
+                                tool = name,
+                                attempt,
+                                max,
+                                delay_ms = delay,
+                                "tool failed, retrying"
+                            );
+                            sleep(Duration::from_millis(delay)).await;
+                            delay = delay.saturating_mul(2);
+
+                            match tool.call(arguments.clone()).await {
+                                Ok(v) => {
+                                    metrics::counter!(crate::telemetry::metrics::TOOL_CALLS_TOTAL, "tool_name" => name.to_string()).increment(1);
+                                    return Ok(v);
+                                }
+                                Err(ToolInvokeError::HandlerFailed { .. }) if attempt < *max => {
+                                    continue;
+                                }
+                                Err(e) => return Err(e),
+                            }
+                        }
+                        Err(err)
+                    }
                 }
             }
-        }
-        Err(other) => {
-            metrics::counter!(crate::telemetry::metrics::TOOL_CALLS_ERRORS, "tool_name" => name.to_string(), "error_kind" => "other").increment(1);
-            Err(other)
-        }
+            _ => {
+                metrics::counter!(crate::telemetry::metrics::TOOL_CALLS_ERRORS, "tool_name" => name.to_string(), "error_kind" => "other").increment(1);
+                Err(err)
+            }
+        },
     }
 }
 

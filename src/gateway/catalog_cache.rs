@@ -233,6 +233,8 @@ mod tests {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    use crate::fixture::Fixture as _;
+
     #[tokio::test]
     async fn failed_refresh_keeps_the_previous_list() {
         let server = MockServer::start().await;
@@ -244,7 +246,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let http = HttpClient::new(crate::http::ClientConfig::default()).unwrap();
+        let http = HttpClient::new(crate::http::ClientConfig::default()).or_fail();
         let mut credentials = ProviderCredentials::new();
         credentials.insert_key(ProviderId::OpenAi, "sk-test");
         credentials.insert_base_url(ProviderId::OpenAi, server.uri());
@@ -254,7 +256,7 @@ mod tests {
         let first = cache
             .provider_models(&http, &credentials, ProviderId::OpenAi)
             .await
-            .unwrap();
+            .or_fail();
         assert_eq!(first[0]["id"], "openai:gpt-4o-mini");
         let stamped = cache.refreshed_at_ms();
         assert!(stamped.is_some());
@@ -270,7 +272,7 @@ mod tests {
         let second = cache
             .provider_models(&http, &credentials, ProviderId::OpenAi)
             .await
-            .unwrap();
+            .or_fail();
         assert_eq!(second[0]["id"], "openai:gpt-4o-mini");
         assert_eq!(cache.refreshed_at_ms(), stamped);
     }

@@ -80,10 +80,12 @@ pub fn init_metrics() {
 pub fn init_metrics_with_addr(_addr: std::net::SocketAddr) {
     #[cfg(feature = "prometheus")]
     {
-        metrics_exporter_prometheus::PrometheusBuilder::new()
+        if let Err(err) = metrics_exporter_prometheus::PrometheusBuilder::new()
             .with_http_listener(_addr)
             .install()
-            .expect("failed to install Prometheus metrics recorder");
+        {
+            panic!("failed to install Prometheus metrics recorder: {err}");
+        }
     }
 
     #[cfg(not(feature = "prometheus"))]

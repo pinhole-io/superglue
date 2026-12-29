@@ -716,6 +716,7 @@ fn retry_delay_ms(policy: &RetryPolicy, attempt: u32, err: &Error) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixture::{Fixture as _, FixtureError as _};
     use crate::http::StreamTimeoutPhase;
     use futures_util::stream;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -736,7 +737,9 @@ mod tests {
         assert_eq!(cfg.timeout, Duration::from_secs(600));
         assert_eq!(cfg.stream_first_byte_timeout, Duration::from_secs(600));
         assert_eq!(cfg.stream_idle_timeout, Duration::from_secs(180));
-        let registry = cfg.rate_limit_registry.expect("shared rate limit registry");
+        let registry = cfg
+            .rate_limit_registry
+            .or_fail_with("shared rate limit registry");
         let key = RateLimitKey {
             provider: crate::providers::ProviderId::TypeSafe,
             key_id: crate::providers::api_key_id(&secrecy::SecretString::from("ts-llm")),
@@ -794,7 +797,7 @@ mod tests {
             Instant::now() + Duration::from_millis(5),
             Duration::from_secs(1),
         );
-        let error = stream.next().await.unwrap().unwrap_err();
+        let error = stream.next().await.or_fail().err_or_fail();
         assert!(matches!(
             error,
             Error::StreamTimeout {
@@ -817,8 +820,8 @@ mod tests {
             Instant::now() + Duration::from_secs(1),
             Duration::from_millis(5),
         );
-        assert!(stream.next().await.unwrap().is_ok());
-        let error = stream.next().await.unwrap().unwrap_err();
+        assert!(stream.next().await.or_fail().is_ok());
+        let error = stream.next().await.or_fail().err_or_fail();
         assert!(matches!(
             error,
             Error::StreamTimeout {
@@ -848,7 +851,7 @@ mod tests {
         );
         let mut chunks = Vec::new();
         while let Some(chunk) = stream.next().await {
-            chunks.push(chunk.unwrap());
+            chunks.push(chunk.or_fail());
         }
         assert_eq!(chunks.len(), 5);
         assert_eq!(chunks.last(), Some(&Bytes::from_static(b"data: done\n\n")));
@@ -856,24 +859,24 @@ mod tests {
 
     #[tokio::test]
     async fn http_stream_can_outlive_non_stream_timeout() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.or_fail();
+        let address = listener.local_addr().or_fail();
         let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
+            let (mut socket, _) = listener.accept().await.or_fail();
             let mut request = [0_u8; 4096];
-            let _ = socket.read(&mut request).await.unwrap();
+            let _ = socket.read(&mut request).await.or_fail();
             socket
                 .write_all(
                     b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
                 )
                 .await
-                .unwrap();
+                .or_fail();
             for event in [
                 &b"data: one\n\n"[..],
                 &b"data: two\n\n"[..],
                 &b"data: three\n\n"[..],
             ] {
-                socket.write_all(event).await.unwrap();
+                socket.write_all(event).await.or_fail();
                 tokio::time::sleep(Duration::from_millis(15)).await;
             }
         });
@@ -884,16 +887,16 @@ mod tests {
             stream_idle_timeout: Duration::from_millis(100),
             ..ClientConfig::default()
         };
-        let client = HttpClient::new(config).unwrap();
+        let client = HttpClient::new(config).or_fail();
         let url = format!("http://{address}/events");
-        let mut response = client.get_stream(&url).await.unwrap();
+        let mut response = client.get_stream(&url).await.or_fail();
         let mut body = Vec::new();
         while let Some(chunk) = response.next().await {
-            body.extend_from_slice(&chunk.unwrap());
+            body.extend_from_slice(&chunk.or_fail());
         }
         assert!(body.starts_with(b"data: one"));
         assert!(body.windows(5).any(|window| window == b"three"));
-        server.await.unwrap();
+        server.await.or_fail();
     }
 
     #[tokio::test]
@@ -901,16 +904,16 @@ mod tests {
         // Server sends non-2xx headers then never writes the body. Without the
         // bound on read_error_body this would hang forever; with `timeout: 100ms`
         // the buffered body read must give up and return Unsuccessful quickly.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.or_fail();
+        let address = listener.local_addr().or_fail();
         let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
+            let (mut socket, _) = listener.accept().await.or_fail();
             let mut request = [0_u8; 4096];
-            let _ = socket.read(&mut request).await.unwrap();
+            let _ = socket.read(&mut request).await.or_fail();
             socket
                 .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 999\r\n\r\n")
                 .await
-                .unwrap();
+                .or_fail();
             // Hold the socket open without sending the body.
             tokio::time::sleep(Duration::from_secs(5)).await;
         });
@@ -926,7 +929,7 @@ mod tests {
             },
             ..ClientConfig::default()
         };
-        let client = HttpClient::new(config).unwrap();
+        let client = HttpClient::new(config).or_fail();
         let url = format!("http://{address}/boom");
         let started = Instant::now();
         let err = match client.get_stream(&url).await {
@@ -956,24 +959,24 @@ mod tests {
         // First request: 429 with Retry-After: 0 (no meaningful backoff). The
         // retry must get a fresh first-byte deadline computed after the limiter
         // and backoff — a stale deadline would fail the retry immediately.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.or_fail();
+        let address = listener.local_addr().or_fail();
         let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
+            let (mut socket, _) = listener.accept().await.or_fail();
             // First request: 429, keep-alive (no Connection: close).
             let mut request = [0_u8; 4096];
-            let _ = socket.read(&mut request).await.unwrap();
+            let _ = socket.read(&mut request).await.or_fail();
             socket
                 .write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\n\r\n")
                 .await
-                .unwrap();
+                .or_fail();
             // Second (retry) request on the same socket: valid SSE stream.
             let mut request2 = [0_u8; 4096];
-            let _ = socket.read(&mut request2).await.unwrap();
+            let _ = socket.read(&mut request2).await.or_fail();
             socket
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: ok\n\n")
                 .await
-                .unwrap();
+                .or_fail();
         });
         let config = ClientConfig {
             timeout: Duration::from_millis(500),
@@ -988,15 +991,15 @@ mod tests {
             },
             ..ClientConfig::default()
         };
-        let client = HttpClient::new(config).unwrap();
+        let client = HttpClient::new(config).or_fail();
         let url = format!("http://{address}/retry");
         let mut response = client
             .post_json_stream_with_headers(&url, &serde_json::json!({}), &[], None)
             .await
-            .unwrap();
+            .or_fail();
         let mut body = Vec::new();
         while let Some(chunk) = response.next().await {
-            body.extend_from_slice(&chunk.unwrap());
+            body.extend_from_slice(&chunk.or_fail());
         }
         assert_eq!(&body, b"data: ok\n\n");
         server.abort();
@@ -1004,41 +1007,41 @@ mod tests {
 
     #[tokio::test]
     async fn post_json_bytes_does_not_duplicate_content_type() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.or_fail();
+        let address = listener.local_addr().or_fail();
         let server = tokio::spawn(async move {
             let mut captured = Vec::new();
             for _ in 0..2 {
-                let (mut socket, _) = listener.accept().await.unwrap();
+                let (mut socket, _) = listener.accept().await.or_fail();
                 let mut buf = [0_u8; 4096];
-                let n = socket.read(&mut buf).await.unwrap();
+                let n = socket.read(&mut buf).await.or_fail();
                 captured.push(String::from_utf8_lossy(&buf[..n]).into_owned());
                 socket
                     .write_all(
                         b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
                     )
                     .await
-                    .unwrap();
+                    .or_fail();
             }
             captured
         });
-        let client = HttpClient::new(ClientConfig::default()).unwrap();
+        let client = HttpClient::new(ClientConfig::default()).or_fail();
         let url = format!("http://{address}/v1/chat/completions");
         let headers = [("Content-Type", "application/json")];
         let body = Bytes::from_static(b"{\"model\":\"gpt-4o\"}");
         let resp = client
             .post_json_bytes_raw_with_headers(&url, body.clone(), &headers, None)
             .await
-            .unwrap();
+            .or_fail();
         assert_eq!(resp.as_ref(), b"{}");
         let mut stream = client
             .post_json_bytes_stream_with_headers(&url, body, &headers, None)
             .await
-            .unwrap();
+            .or_fail();
         while let Some(chunk) = stream.next().await {
-            let _ = chunk.unwrap();
+            let _ = chunk.or_fail();
         }
-        for raw_req in server.await.unwrap() {
+        for raw_req in server.await.or_fail() {
             let ct_count = raw_req
                 .lines()
                 .filter(|line| line.to_ascii_lowercase().starts_with("content-type:"))

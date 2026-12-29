@@ -1,0 +1,60 @@
+name: mutants
+
+on:
+  push:
+    branches: [main]
+    paths: &mutated
+      - src/gateway/model_access.rs
+      - src/http/sse.rs
+      - src/http/retry.rs
+      - src/audit/jsonl.rs
+      - src/gateway/budget.rs
+      - src/providers/model_ref.rs
+      - tests/audit.rs
+      - .cargo/mutants.toml
+      - .github/workflows/mutants.yml
+  pull_request:
+    paths: *mutated
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  mutants:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    env:
+      # sccache disables incremental builds. Each mutant is an incremental rebuild.
+      RUSTC_WRAPPER: ""
+      CARGO_INCREMENTAL: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+      - name: Install mold
+        run: sudo apt-get update && sudo apt-get install -y mold
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-mutants@27.1.0
+      - name: Run cargo-mutants
+        run: |
+          status=0
+          cargo mutants -p superglue --in-place --timeout 30 \
+            --sharding round-robin --shard "${{ matrix.shard }}/4" || status=$?
+          # Exit 3 leaves only timeouts. A mutant that hangs the tests counts as caught.
+          if [ "$status" -eq 3 ] && [ ! -s mutants.out/missed.txt ]; then
+            exit 0
+          fi
+          exit "$status"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mutants-out-${{ matrix.shard }}
+          path: mutants.out
+          if-no-files-found: ignore

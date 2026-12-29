@@ -278,6 +278,8 @@ mod tests {
 
     use super::*;
 
+    use crate::fixture::Fixture as _;
+
     #[test]
     fn bedrock_base_url_uses_region_or_explicit_override() {
         let default_url = ProviderId::Bedrock.default_base_url();
@@ -321,7 +323,7 @@ mod tests {
         creds.insert_base_url(ProviderId::OpenAi, "https://env.example/v1");
         creds.replace_openai_key_from_constructor("sk-invalid-key", Some("https://api.openai.com"));
         assert_eq!(
-            creds.key_for(ProviderId::OpenAi).unwrap().expose_secret(),
+            creds.key_for(ProviderId::OpenAi).or_fail().expose_secret(),
             "sk-invalid-key"
         );
         assert_eq!(
@@ -336,7 +338,7 @@ mod tests {
         creds.insert_key(ProviderId::OpenAi, "sk-from-map");
         creds.with_legacy_openai_key("sk-constructor", Some("https://api.openai.com"));
         assert_eq!(
-            creds.key_for(ProviderId::OpenAi).unwrap().expose_secret(),
+            creds.key_for(ProviderId::OpenAi).or_fail().expose_secret(),
             "sk-from-map"
         );
         assert_eq!(
@@ -355,14 +357,17 @@ mod tests {
         assert!(creds.uses_gateway());
         for provider in ProviderId::ALL {
             assert!(creds.has_key(provider));
-            assert_eq!(creds.key_for(provider).unwrap().expose_secret(), "sgw-test");
+            assert_eq!(
+                creds.key_for(provider).or_fail().expose_secret(),
+                "sgw-test"
+            );
             assert_eq!(creds.base_url_for(provider), "https://gateway.myharn.sh");
         }
 
         creds.clear_gateway();
         assert!(!creds.uses_gateway());
         assert_eq!(
-            creds.key_for(ProviderId::OpenAi).unwrap().expose_secret(),
+            creds.key_for(ProviderId::OpenAi).or_fail().expose_secret(),
             "sk-direct"
         );
         assert_eq!(

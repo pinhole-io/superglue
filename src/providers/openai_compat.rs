@@ -18,10 +18,13 @@ use crate::openai::{
 use super::adapter::{
     LlmProvider, NormalizedCompletion, NormalizedResponse, ProviderParseError, ProviderRequest,
     ProviderRequestBytes, ProviderRequestContext, ProviderResponsesBody,
-    ProviderResponsesBytesContext, ProviderResponsesContext, rate_limit_key_for,
+    ProviderResponsesBytesContext, ProviderResponsesContext, encode_request_bytes,
+    encode_request_value,
 };
+use super::credentials::api_key_id;
 use super::model_ref::wire_model_id;
 use super::provider_id::ProviderId;
+use super::rate_limit::RateLimitKey;
 
 type ChatExtraPrep = (
     Option<String>,
@@ -58,7 +61,7 @@ impl OpenAiCompatProvider {
         let api_key = ctx
             .credentials
             .key_for(ctx.model_ref.provider)
-            .expect("credentials checked before build");
+            .unwrap_or_else(|err| panic!("credentials checked before build: {err}"));
         let auth = format!("Bearer {}", api_key.expose_secret());
         let mut headers = vec![
             ("Authorization".to_string(), auth),
@@ -78,8 +81,10 @@ impl OpenAiCompatProvider {
             );
         }
         let wire_model = wire_model_id(ctx.model_ref, &base_url, ctx.model_ref.provider);
-        let rate_limit_key =
-            rate_limit_key_for(ctx.model_ref, ctx.credentials).expect("credentials checked");
+        let rate_limit_key = RateLimitKey {
+            provider: ctx.model_ref.provider,
+            key_id: api_key_id(&api_key),
+        };
         (url, headers, uses_gateway, wire_model, rate_limit_key)
     }
 
@@ -146,7 +151,7 @@ impl OpenAiCompatProvider {
         let url = join_base_url(&base_url, "/v1/responses");
         let api_key = credentials
             .key_for(model_ref.provider)
-            .expect("credentials checked before build");
+            .unwrap_or_else(|err| panic!("credentials checked before build: {err}"));
         let auth = format!("Bearer {}", api_key.expose_secret());
         let mut headers = vec![
             ("Authorization".to_string(), auth),
@@ -162,8 +167,10 @@ impl OpenAiCompatProvider {
             append_client_request_id(self.provider, &mut headers, options.request_id.as_deref());
         }
         let wire_model = wire_model_id(model_ref, &base_url, model_ref.provider);
-        let rate_limit_key =
-            rate_limit_key_for(model_ref, credentials).expect("credentials checked");
+        let rate_limit_key = RateLimitKey {
+            provider: model_ref.provider,
+            key_id: api_key_id(&api_key),
+        };
         (url, headers, wire_model, rate_limit_key)
     }
 }
@@ -221,7 +228,7 @@ impl LlmProvider for OpenAiCompatProvider {
             extra_json: None,
         };
 
-        let mut body = serde_json::to_value(&req_ref).expect("ChatCompletionRequestRef serializes");
+        let mut body = encode_request_value(&req_ref);
         if let Some(extra) = &options.extra_json {
             merge_extra_json(&mut body, extra);
         }
@@ -325,9 +332,7 @@ impl LlmProvider for OpenAiCompatProvider {
                 extra: &extra,
                 extra_json: Some(extra_map),
             };
-            bytes::Bytes::from(
-                serde_json::to_vec(&req_ref).expect("ChatCompletionRequestRef serializes"),
-            )
+            encode_request_bytes(&req_ref)
         } else {
             let req_ref = ChatCompletionRequestRef {
                 model: &wire_model,
@@ -357,16 +362,11 @@ impl LlmProvider for OpenAiCompatProvider {
             if let Some(extra_json) = &options.extra_json
                 && overrides_required
             {
-                let mut val =
-                    serde_json::to_value(&req_ref).expect("ChatCompletionRequestRef serializes");
+                let mut val = encode_request_value(&req_ref);
                 merge_extra_json(&mut val, extra_json);
-                bytes::Bytes::from(
-                    serde_json::to_vec(&val).expect("ChatCompletionRequest serializes"),
-                )
+                encode_request_bytes(&val)
             } else {
-                bytes::Bytes::from(
-                    serde_json::to_vec(&req_ref).expect("ChatCompletionRequestRef serializes"),
-                )
+                encode_request_bytes(&req_ref)
             }
         };
 
@@ -484,9 +484,7 @@ impl LlmProvider for OpenAiCompatProvider {
                         obj.remove("prompt_cache_key");
                     }
                 }
-                let body = bytes::Bytes::from(
-                    serde_json::to_vec(&shaped_body).expect("ProviderRequest body serializes"),
-                );
+                let body = encode_request_bytes(&shaped_body);
                 return ProviderRequestBytes {
                     url: req.url,
                     headers: req.headers,
@@ -535,9 +533,7 @@ impl LlmProvider for OpenAiCompatProvider {
                     strip_prompt_cache_key: !allow_cache_key,
                 }),
             };
-            bytes::Bytes::from(
-                serde_json::to_vec(&req_ref).expect("ResponseCreateRequestBytesRef serializes"),
-            )
+            encode_request_bytes(&req_ref)
         } else {
             let req_ref = ResponseCreateRequestBytesRef {
                 model: &wire_model,
@@ -554,8 +550,7 @@ impl LlmProvider for OpenAiCompatProvider {
             if let Some(extra_json) = &ctx.options.extra_json
                 && overrides_required
             {
-                let mut val = serde_json::to_value(&req_ref)
-                    .expect("ResponseCreateRequestBytesRef serializes");
+                let mut val = encode_request_value(&req_ref);
                 merge_extra_json(&mut val, extra_json);
                 if let Some(obj) = val.as_object_mut() {
                     if !allow_prev_id {
@@ -566,13 +561,9 @@ impl LlmProvider for OpenAiCompatProvider {
                         obj.remove("prompt_cache_key");
                     }
                 }
-                bytes::Bytes::from(
-                    serde_json::to_vec(&val).expect("ResponseCreateRequest serializes"),
-                )
+                encode_request_bytes(&val)
             } else {
-                bytes::Bytes::from(
-                    serde_json::to_vec(&req_ref).expect("ResponseCreateRequestBytesRef serializes"),
-                )
+                encode_request_bytes(&req_ref)
             }
         };
 
@@ -796,6 +787,7 @@ struct ResponseCreateRequestBytesRef<'a> {
 mod tests {
     use super::*;
     use crate::chat::{ChatOptions, SystemPromptBlock};
+    use crate::fixture::Fixture as _;
     use crate::openai::ChatMessage;
     use crate::providers::adapter::ProviderResponsesContext;
     use crate::providers::credentials::ProviderCredentials;
@@ -1263,9 +1255,9 @@ mod tests {
         let messages = [ChatMessage::text("user", "hi")];
         let req = OpenAiCompatProvider::new(ProviderId::OpenAi)
             .build_chat_request_bytes(&openai_chat_ctx(&creds, &model_ref, &messages, &options));
-        let raw = std::str::from_utf8(&req.body).unwrap();
+        let raw = std::str::from_utf8(&req.body).or_fail();
         assert_eq!(raw.matches("\"temperature\"").count(), 1);
-        let parsed: Value = serde_json::from_slice(&req.body).unwrap();
+        let parsed: Value = serde_json::from_slice(&req.body).or_fail();
         assert_eq!(parsed["temperature"].as_f64(), Some(0.9));
         assert_eq!(parsed["custom_flag"].as_bool(), Some(true));
     }
@@ -1307,7 +1299,7 @@ mod tests {
                 options: &options,
             },
         );
-        let parsed: Value = serde_json::from_slice(&req.body).unwrap();
+        let parsed: Value = serde_json::from_slice(&req.body).or_fail();
         assert_eq!(parsed["model"].as_str(), Some("llama-3.3-70b-versatile"));
         assert_eq!(parsed["stream"].as_bool(), Some(true));
         assert_eq!(parsed["top_k"].as_u64(), Some(40));
@@ -1352,15 +1344,15 @@ mod tests {
             ..ctx_raw
         };
         let req_raw: Value =
-            serde_json::from_slice(&provider.build_chat_request_bytes(&ctx_raw).body).unwrap();
+            serde_json::from_slice(&provider.build_chat_request_bytes(&ctx_raw).body).or_fail();
         let req_slice: Value =
-            serde_json::from_slice(&provider.build_chat_request_bytes(&ctx_slice).body).unwrap();
+            serde_json::from_slice(&provider.build_chat_request_bytes(&ctx_slice).body).or_fail();
         assert_eq!(req_raw, req_slice);
 
         let resp_bytes = br#"{"id":"c1","choices":[{"index":0,"message":{"role":"assistant","content":"hi","reasoning_content":"thought"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}"#;
-        let val: Value = serde_json::from_slice(resp_bytes).unwrap();
-        let a = provider.parse_chat_response(&val).unwrap();
-        let b = provider.parse_chat_response_bytes(resp_bytes).unwrap();
+        let val: Value = serde_json::from_slice(resp_bytes).or_fail();
+        let a = provider.parse_chat_response(&val).or_fail();
+        let b = provider.parse_chat_response_bytes(resp_bytes).or_fail();
         assert_eq!(a.content, b.content);
         assert_eq!(a.finish_reason, b.finish_reason);
         assert_eq!(a.provider_blocks, b.provider_blocks);
