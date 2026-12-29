@@ -17,8 +17,15 @@ struct ModelRates {
     cached_prompt_multiplier: f64,
 }
 
+fn without_provider_prefix(model: &str) -> &str {
+    match model.split_once(':') {
+        Some((provider, bare)) if provider.parse::<crate::providers::ProviderId>().is_ok() => bare,
+        _ => model,
+    }
+}
+
 fn rates_for_model(model: &str) -> Option<ModelRates> {
-    let m = model.trim().to_ascii_lowercase();
+    let m = without_provider_prefix(model.trim()).to_ascii_lowercase();
     if m.contains("nano") {
         return Some(ModelRates {
             prompt_per_m: 0.15,
@@ -54,7 +61,7 @@ fn rates_for_model(model: &str) -> Option<ModelRates> {
             cached_prompt_multiplier: 0.5,
         });
     }
-    if m.starts_with("gpt-5") || m.contains("gpt-5.") {
+    if m.rsplit('/').next().unwrap_or(&m).starts_with("gpt-5") || m.contains("gpt-5.") {
         return Some(ModelRates {
             prompt_per_m: 2.50,
             completion_per_m: 15.0,
@@ -190,6 +197,15 @@ mod tests {
         let cost = estimate_model_call_cost_usd("gpt-5.4-nano-2026-03-17-mini", &usage);
         let expected = (200_000.0 * 0.15 + 800_000.0 * 0.15 * 0.5) / 1_000_000.0;
         assert!((cost - expected).abs() < 1e-9);
+    }
+
+    #[test]
+    fn prices_models_with_a_provider_prefix() {
+        let usage = test_usage(1_000_000, 0, None);
+        assert!((estimate_model_call_cost_usd("openai:gpt-5", &usage) - 2.5).abs() < 1e-9);
+        assert!(
+            (estimate_model_call_cost_usd("openrouter:openai/gpt-5", &usage) - 2.5).abs() < 1e-9
+        );
     }
 
     #[test]

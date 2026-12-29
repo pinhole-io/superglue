@@ -3,6 +3,7 @@
 use std::convert::Infallible;
 use std::ops::ControlFlow;
 
+use fuzzkit::{ChunkedInput, assert_chunked_matches_whole};
 use libfuzzer_sys::fuzz_target;
 use superglue::http::{SseEvent, SseParser};
 
@@ -23,15 +24,16 @@ fn collect<'a>(chunks: impl IntoIterator<Item = &'a [u8]>) -> (Vec<SseEvent>, bo
 }
 
 fuzz_target!(|data: &[u8]| {
-    let Some((&size, stream)) = data.split_first() else {
+    let Some(input) = ChunkedInput::split(data) else {
         return;
     };
-    let size = usize::from(size).max(1);
 
     let mut parser = SseParser::new();
-    for chunk in stream.chunks(size) {
+    for chunk in input.chunks() {
         let _ = parser.push_bytes(chunk);
     }
 
-    assert_eq!(collect([stream]), collect(stream.chunks(size)));
+    assert_chunked_matches_whole(input.stream(), input.size(), |chunks| {
+        collect(chunks.iter().copied())
+    });
 });

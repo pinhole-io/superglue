@@ -1013,7 +1013,11 @@ async fn responses_tool_loop(
 
     let outcome = loop {
         if api_calls >= options.max_tool_rounds {
-            return Err(ResponseError::MaxToolRounds(options.max_tool_rounds));
+            if options.answer_after_tool_cap && !closing && api_calls > 0 {
+                closing = true;
+            } else {
+                return Err(ResponseError::MaxToolRounds(options.max_tool_rounds));
+            }
         }
         api_calls += 1;
         if let Some(logger) = &options.context_event_logger {
@@ -2624,11 +2628,15 @@ where
 
     let outcome = loop {
         if api_calls >= options.max_tool_rounds {
-            return Err(fail_response_partial(
-                ResponseError::MaxToolRounds(options.max_tool_rounds),
-                &messages,
-                injected_prefix,
-            ));
+            if options.answer_after_tool_cap && !closing && api_calls > 0 {
+                closing = true;
+            } else {
+                return Err(fail_response_partial(
+                    ResponseError::MaxToolRounds(options.max_tool_rounds),
+                    &messages,
+                    injected_prefix,
+                ));
+            }
         }
         api_calls += 1;
         if let Some(logger) = &options.context_event_logger {

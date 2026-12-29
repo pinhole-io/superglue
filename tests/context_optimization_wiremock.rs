@@ -1119,7 +1119,7 @@ async fn responses_unary_and_streaming_support_code_and_dynamic_modes() {
     );
     assert_eq!(
         seen[1],
-        vec!["get_weather".to_string(), "get_time".to_string()]
+        vec!["get_time".to_string(), "get_weather".to_string()]
     );
     // Code stream: round 3 has [request_tools, get_time], round 4 has [code, get_time]
     assert_eq!(

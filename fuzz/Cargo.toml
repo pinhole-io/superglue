@@ -8,6 +8,7 @@ edition = "2024"
 cargo-fuzz = true
 
 [dependencies]
+fuzzkit = { git = "https://github.com/pinhole-io/fuzzkit", rev = "ece69b7cfb0f96dcc7d7f7d93b1fd9c4e280d44b" }
 libfuzzer-sys = "0.4"
 superglue = { path = ".." }
 

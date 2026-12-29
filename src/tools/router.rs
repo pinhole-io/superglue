@@ -201,6 +201,7 @@ impl ActiveToolSet {
         }
         self.active_specs = matched;
         self.active_specs.extend(self.static_specs.clone());
+        self.active_specs.sort_by(|a, b| a.name.cmp(&b.name));
         (self.llm_chat_tools, self.llm_chat_tools_raw) =
             build_llm_chat_tools_pair(&self.active_specs);
         self.router_spec = None;
@@ -547,6 +548,26 @@ mod tests {
         assert_eq!(set.specs_for_llm().or_fail().len(), 2);
         assert_eq!(set.specs_for_llm().or_fail()[0].name, ROUTER_TOOL_NAME);
         assert_eq!(set.specs_for_llm().or_fail()[1].name, "pinned");
+    }
+
+    #[test]
+    fn apply_route_sorts_routed_tools_by_name() {
+        let spec = |name: &str, static_tool| ToolSpec {
+            name: name.into(),
+            description: None,
+            parameters_schema: json!({}),
+            static_tool,
+        };
+        let specs = vec![spec("mid", true), spec("alpha", false), spec("zeta", false)];
+        let mut set = ActiveToolSet::new(specs.clone(), ToolMode::Dynamic);
+        set.apply_route(vec![specs[2].clone(), specs[1].clone()]);
+        let names: Vec<_> = set
+            .specs_for_llm()
+            .or_fail()
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["alpha", "mid", "zeta"]);
     }
 
     #[test]

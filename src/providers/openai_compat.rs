@@ -21,6 +21,7 @@ use super::adapter::{
     ProviderResponsesBytesContext, ProviderResponsesContext, encode_request_bytes,
     encode_request_value,
 };
+use super::anthropic::{CacheControlRef, EPHEMERAL_CACHE_CONTROL, has_cached_blocks};
 use super::credentials::api_key_id;
 use super::model_ref::wire_model_id;
 use super::provider_id::ProviderId;
@@ -115,6 +116,9 @@ impl OpenAiCompatProvider {
         if !uses_gateway && self.provider.exposes_generation_cost() {
             extra.insert("usage".to_string(), json!({ "include": true }));
         }
+        if let Some(marker) = self.cache_control(ctx.model_ref, options) {
+            extra.insert("cache_control".to_string(), encode_request_value(&marker));
+        }
         let mut max_completion_tokens = options.max_completion_tokens;
         if !uses_gateway
             && self.provider.uses_legacy_max_tokens()
@@ -133,6 +137,21 @@ impl OpenAiCompatProvider {
             max_completion_tokens,
             sampling,
         )
+    }
+
+    /// OpenRouter caches Claude prompts only on request. The top-level marker
+    /// moves the breakpoint to the last block and survives a gateway hop.
+    fn cache_control(
+        &self,
+        model_ref: &super::model_ref::ModelRef,
+        options: &crate::chat::ChatOptions,
+    ) -> Option<CacheControlRef> {
+        let claude = model_ref
+            .model
+            .trim_start_matches('~')
+            .starts_with("anthropic/");
+        (self.provider == ProviderId::OpenRouter && claude && has_cached_blocks(options))
+            .then_some(EPHEMERAL_CACHE_CONTROL)
     }
 
     fn build_responses_meta(
@@ -447,6 +466,10 @@ impl LlmProvider for OpenAiCompatProvider {
             if ctx.stream {
                 obj.insert("stream".to_string(), json!(true));
             }
+            if let Some(marker) = self.cache_control(ctx.model_ref, ctx.options) {
+                obj.entry("cache_control")
+                    .or_insert_with(|| encode_request_value(&marker));
+            }
         }
 
         ProviderRequest {
@@ -499,6 +522,7 @@ impl LlmProvider for OpenAiCompatProvider {
             self.build_responses_meta(ctx.model_ref, ctx.credentials, ctx.options);
         let allow_prev_id = self.supports_previous_response_id();
         let allow_cache_key = self.supports_prompt_cache_key();
+        let cache_control = self.cache_control(ctx.model_ref, ctx.options);
 
         let extra_map = ctx
             .options
@@ -527,6 +551,7 @@ impl LlmProvider for OpenAiCompatProvider {
                 prompt_cache_key: (allow_cache_key && omit("prompt_cache_key"))
                     .then_some(spec.prompt_cache_key)
                     .flatten(),
+                cache_control: omit("cache_control").then_some(cache_control).flatten(),
                 extra_json: Some(FilteredExtraMap {
                     map: extra_map,
                     strip_prev_id_and_store: !allow_prev_id,
@@ -545,6 +570,7 @@ impl LlmProvider for OpenAiCompatProvider {
                 tool_choice: spec.tool_choice,
                 reasoning: spec.reasoning,
                 prompt_cache_key: allow_cache_key.then_some(spec.prompt_cache_key).flatten(),
+                cache_control,
                 extra_json: None,
             };
             if let Some(extra_json) = &ctx.options.extra_json
@@ -779,6 +805,8 @@ struct ResponseCreateRequestBytesRef<'a> {
     reasoning: Option<&'a crate::responses::ResponseReasoning>,
     #[serde(skip_serializing_if = "Option::is_none")]
     prompt_cache_key: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_control: Option<CacheControlRef>,
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     extra_json: Option<FilteredExtraMap<'a>>,
 }
@@ -792,6 +820,85 @@ mod tests {
     use crate::providers::adapter::ProviderResponsesContext;
     use crate::providers::credentials::ProviderCredentials;
     use crate::providers::model_ref::ModelRef;
+
+    fn openrouter_bodies(model: &str, options: &ChatOptions) -> Vec<Value> {
+        let mut creds = ProviderCredentials::new();
+        creds.insert_key(ProviderId::OpenRouter, "or-test");
+        let model_ref = ModelRef {
+            provider: ProviderId::OpenRouter,
+            capability: None,
+            model: model.into(),
+            raw: format!("openrouter:{model}"),
+        };
+        let provider = OpenAiCompatProvider::new(ProviderId::OpenRouter);
+        let messages = [ChatMessage::text("user", "hi")];
+        let ctx = ProviderRequestContext {
+            model_ref: &model_ref,
+            credentials: &creds,
+            messages: &messages,
+            tools: None,
+            chat_tools: None,
+            chat_tools_raw: None,
+            stream: false,
+            options,
+        };
+        let input = crate::responses::ResponseInput::Text("hi".into());
+        let structured = provider.build_responses_request_bytes(&ProviderResponsesBytesContext {
+            model_ref: &model_ref,
+            credentials: &creds,
+            body: ProviderResponsesBody::Structured(
+                crate::providers::adapter::ResponseRequestSpec {
+                    input: &input,
+                    instructions: Some("base"),
+                    tools: None,
+                    previous_response_id: None,
+                    tool_choice: None,
+                    reasoning: None,
+                    prompt_cache_key: None,
+                },
+            ),
+            messages: &messages,
+            tools: None,
+            stream: false,
+            options,
+        });
+        let body = json!({"input": "hi"});
+        let value = provider.build_responses_request(&ProviderResponsesContext {
+            model_ref: &model_ref,
+            credentials: &creds,
+            body: &body,
+            messages: &messages,
+            tools: None,
+            stream: false,
+            options,
+        });
+        vec![
+            provider.build_chat_request(&ctx).body,
+            serde_json::from_slice(&provider.build_chat_request_bytes(&ctx).body).or_fail(),
+            serde_json::from_slice(&structured.body).or_fail(),
+            value.body,
+        ]
+    }
+
+    #[test]
+    fn openrouter_claude_requests_enable_prompt_caching() {
+        let mut options = ChatOptions {
+            system_prompt_blocks: Some(vec![SystemPromptBlock::cached("base")]),
+            ..Default::default()
+        };
+        for extra in [None, Some(json!({"top_k": 40}))] {
+            options.extra_json = extra;
+            for body in openrouter_bodies("anthropic/claude-sonnet-4", &options) {
+                assert_eq!(body["cache_control"], json!({"type": "ephemeral"}));
+            }
+            for body in openrouter_bodies("openai/gpt-5", &options) {
+                assert!(body.get("cache_control").is_none());
+            }
+        }
+        for body in openrouter_bodies("anthropic/claude-sonnet-4", &ChatOptions::default()) {
+            assert!(body.get("cache_control").is_none());
+        }
+    }
 
     #[test]
     fn xai_chat_request_sets_conv_id_header_and_cache_key() {

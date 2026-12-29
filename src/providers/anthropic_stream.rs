@@ -47,20 +47,52 @@ struct AnthropicSseMessage {
 #[derive(Debug, Deserialize)]
 struct AnthropicSseUsage {
     #[serde(default)]
-    input_tokens: u32,
+    input_tokens: Option<u32>,
     #[serde(default)]
-    output_tokens: u32,
+    output_tokens: Option<u32>,
     #[serde(default)]
     cache_read_input_tokens: Option<u32>,
+    #[serde(default)]
+    cache_creation_input_tokens: Option<u32>,
 }
 
 impl AnthropicSseUsage {
     fn into_proto_usage(self) -> proto::Usage {
         crate::usage::usage_from_breakdown(crate::usage::UsageBreakdown {
-            prompt_tokens: self.input_tokens,
-            completion_tokens: self.output_tokens,
+            prompt_tokens: super::anthropic::full_input_tokens(
+                self.input_tokens.unwrap_or(0),
+                self.cache_read_input_tokens,
+                self.cache_creation_input_tokens,
+            ),
+            completion_tokens: self.output_tokens.unwrap_or(0),
             total_tokens: None,
             cached_tokens: self.cache_read_input_tokens.filter(|&n| n > 0),
+            reasoning_tokens: None,
+        })
+    }
+
+    /// `message_delta` often carries only `output_tokens`, so keep the start counts.
+    fn merge_into(self, start: Option<proto::Usage>) -> proto::Usage {
+        let Some(start) = start else {
+            return self.into_proto_usage();
+        };
+        let prompt_tokens = match self.input_tokens {
+            Some(input) => super::anthropic::full_input_tokens(
+                input,
+                self.cache_read_input_tokens,
+                self.cache_creation_input_tokens,
+            )
+            .max(start.prompt_tokens),
+            None => start.prompt_tokens,
+        };
+        crate::usage::usage_from_breakdown(crate::usage::UsageBreakdown {
+            prompt_tokens,
+            completion_tokens: self.output_tokens.unwrap_or(start.completion_tokens),
+            total_tokens: None,
+            cached_tokens: self
+                .cache_read_input_tokens
+                .filter(|&n| n > 0)
+                .or(start.cached_tokens),
             reasoning_tokens: None,
         })
     }
@@ -182,7 +214,7 @@ impl AnthropicStreamAccumulator {
                     self.finish_reason = Some(sr.into_owned());
                 }
                 if let Some(u) = ev.usage {
-                    self.usage = Some(u.into_proto_usage());
+                    self.usage = Some(u.merge_into(self.usage));
                 }
             }
             "message_stop" => {
@@ -230,7 +262,7 @@ impl AnthropicStreamAccumulator {
             }
             "message_delta" => {
                 if let Some(u) = ev.usage {
-                    *usage = Some(u.into_proto_usage());
+                    *usage = Some(u.merge_into(*usage));
                 }
             }
             _ => {}
@@ -434,6 +466,25 @@ mod tests {
     use super::*;
 
     use crate::fixture::Fixture as _;
+
+    #[test]
+    fn message_delta_usage_merges_with_message_start() {
+        let start = r#"{"type":"message_start","message":{"usage":{"input_tokens":10,"cache_read_input_tokens":80,"cache_creation_input_tokens":5,"output_tokens":1}}}"#;
+        let delta = r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}}"#;
+        let mut acc = AnthropicStreamAccumulator::new();
+        let mut streamed = None;
+        for frame in [start, delta] {
+            acc.apply_sse_data(frame).or_fail();
+            AnthropicStreamAccumulator::apply_usage_from_sse_data(&mut streamed, frame).or_fail();
+        }
+        for usage in [acc.into_round_outcome().usage, streamed] {
+            let usage = usage.or_fail_with("usage");
+            assert_eq!(usage.prompt_tokens, 95);
+            assert_eq!(usage.cached_tokens, Some(80));
+            assert_eq!(usage.completion_tokens, 7);
+            assert_eq!(usage.total_tokens, 102);
+        }
+    }
 
     #[test]
     fn interleaved_thinking_keeps_each_signature_and_redacted_block() {

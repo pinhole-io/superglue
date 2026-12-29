@@ -547,3 +547,48 @@ async fn responses_stream_boundary_injects_message_and_resets_chain() {
         "round 2 input must include steered message: {round2_input:?}"
     );
 }
+
+#[tokio::test]
+async fn responses_stream_answer_after_tool_cap_closes_without_tools() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .respond_with(|req: &wiremock::Request| {
+            let body: serde_json::Value = serde_json::from_slice(&req.body).or_fail();
+            let sse = if body.get("tools").is_some() {
+                tool_round_sse()
+            } else {
+                text_round_sse()
+            };
+            ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream")
+        })
+        .mount(&server)
+        .await;
+
+    let http = HttpClient::new(ClientConfig::default()).or_fail();
+    let reg = ToolRegistry::new();
+    reg.register(Arc::new(EchoTool)).await.or_fail();
+    let opts = superglue::chat::ChatOptions {
+        base_url: server.uri(),
+        api_key: secrecy::SecretString::from("sk-test".to_string()),
+        model: "openai:mock".into(),
+        max_tool_rounds: 1,
+        answer_after_tool_cap: true,
+        ..Default::default()
+    };
+
+    let out = stream_complete_with_tools(
+        &http,
+        &reg,
+        &HookRegistry::new(),
+        &GuardrailRegistry::new(),
+        vec![ChatMessage::text("user", "go")],
+        &opts,
+        StreamCallbacks::new(|_| {}, |_| {}),
+    )
+    .await
+    .or_fail();
+
+    assert_eq!(out.content, "done");
+    assert_eq!(out.rounds, 2);
+}

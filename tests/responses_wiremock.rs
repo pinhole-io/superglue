@@ -309,3 +309,43 @@ async fn responses_streams_lead_user_input_with_turn_context() {
     );
     assert_turn_context_sent(&server).await;
 }
+
+#[tokio::test]
+async fn responses_answer_after_tool_cap_closes_without_tools() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .respond_with(|req: &wiremock::Request| {
+            let body: serde_json::Value = serde_json::from_slice(&req.body).or_fail();
+            let reply = if body.get("tools").is_some() {
+                tool_call_response()
+            } else {
+                final_after_tool()
+            };
+            ResponseTemplate::new(200).set_body_json(reply)
+        })
+        .mount(&server)
+        .await;
+
+    let reg = ToolRegistry::new();
+    reg.register(Arc::new(EchoTool)).await.or_fail();
+    let options = ChatOptions {
+        max_tool_rounds: 1,
+        answer_after_tool_cap: true,
+        ..opts(server.uri())
+    };
+
+    let out = complete_with_tools(
+        &http_client(),
+        &reg,
+        &HookRegistry::new(),
+        &GuardrailRegistry::new(),
+        "use echo",
+        &options,
+    )
+    .await
+    .or_fail();
+
+    assert_eq!(out.content.as_deref(), Some("done"));
+    assert_eq!(out.rounds, 2);
+}

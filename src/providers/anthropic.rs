@@ -25,6 +25,8 @@ use super::rate_limit::RateLimitKey;
 
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 const CACHE_CONTROL_EPHEMERAL: &str = "ephemeral";
+/// Anthropic accepts at most four `cache_control` breakpoints in one request.
+const MAX_CACHE_BREAKPOINTS: usize = 4;
 
 #[derive(Debug, Clone, Copy)]
 pub struct AnthropicProvider;
@@ -75,9 +77,11 @@ impl LlmProvider for AnthropicProvider {
     fn build_chat_request(&self, ctx: &ProviderRequestContext<'_>) -> ProviderRequest {
         let (url, headers, wire_model, rate_limit_key) = self.build_chat_meta(ctx);
 
-        let (legacy_system, messages) = map_messages(ctx.messages);
+        let (legacy_system, mut messages) = map_messages(ctx.messages);
         let max_tokens = ctx.options.max_completion_tokens.unwrap_or(4096);
-        let cache_tools = should_cache_tools(ctx);
+        let cache = CachePlan::new(ctx);
+        let cached_message = cache.message && mark_last_message(&mut messages);
+        let system_budget = cache.system_budget(cached_message);
 
         let mut body = json!({
             "model": wire_model,
@@ -85,12 +89,12 @@ impl LlmProvider for AnthropicProvider {
             "messages": messages,
         });
 
-        if let Some(system) = build_system_payload(ctx, legacy_system.as_deref()) {
+        if let Some(system) = build_system_payload(ctx, legacy_system.as_deref(), system_budget) {
             body["system"] = system;
         }
 
         if let Some(specs) = ctx.tools {
-            body["tools"] = json!(build_tools(specs, cache_tools));
+            body["tools"] = json!(build_tools(specs, cache.tools));
         }
 
         if ctx.stream {
@@ -137,12 +141,13 @@ impl LlmProvider for AnthropicProvider {
         }
 
         let (url, headers, wire_model, rate_limit_key) = self.build_chat_meta(ctx);
-        let (legacy_system, messages) = map_messages_ref(ctx.messages);
+        let (legacy_system, mut messages) = map_messages_ref(ctx.messages);
         let max_tokens = ctx.options.max_completion_tokens.unwrap_or(4096);
-        let cache_tools = should_cache_tools(ctx);
+        let cache = CachePlan::new(ctx);
+        let cached_message = cache.message && mark_last_message_ref(&mut messages);
 
-        let system = build_system_ref(ctx, legacy_system);
-        let tools = ctx.tools.map(|specs| build_tools_ref(specs, cache_tools));
+        let system = build_system_ref(ctx, legacy_system, cache.system_budget(cached_message));
+        let tools = ctx.tools.map(|specs| build_tools_ref(specs, cache.tools));
         let stream = ctx.stream.then_some(true);
         let temperature = anthropic_supports_sampling_params(&ctx.model_ref.model)
             .then_some(ctx.options.temperature)
@@ -215,7 +220,7 @@ impl LlmProvider for AnthropicProvider {
         };
         let mut req = self.build_chat_request(&chat_ctx);
         if let Some(sys) = instructions {
-            req.body["system"] = json!(sys);
+            req.body["system"] = responses_system(ctx.options, sys, req.body["system"].take());
         }
         req
     }
@@ -367,14 +372,125 @@ struct AnthropicUsage {
 }
 
 fn usage_from_anthropic(u: AnthropicUsage) -> crate::proto::Usage {
-    let _cache_creation = u.cache_creation_input_tokens;
     crate::usage::usage_from_breakdown(crate::usage::UsageBreakdown {
-        prompt_tokens: u.input_tokens,
+        prompt_tokens: full_input_tokens(
+            u.input_tokens,
+            u.cache_read_input_tokens,
+            u.cache_creation_input_tokens,
+        ),
         completion_tokens: u.output_tokens,
         total_tokens: None,
         cached_tokens: u.cache_read_input_tokens.filter(|&n| n > 0),
         reasoning_tokens: None,
     })
+}
+
+/// Anthropic reports `input_tokens` without cache reads and writes.
+pub(super) fn full_input_tokens(input: u32, read: Option<u32>, written: Option<u32>) -> u32 {
+    input
+        .saturating_add(read.unwrap_or(0))
+        .saturating_add(written.unwrap_or(0))
+}
+
+struct CachePlan {
+    tools: bool,
+    message: bool,
+}
+
+impl CachePlan {
+    fn new(ctx: &ProviderRequestContext<'_>) -> Self {
+        // A caller that sets the top-level breakpoint manages caching itself.
+        let caller_managed = ctx
+            .options
+            .extra_json
+            .as_ref()
+            .is_some_and(|extra| extra.get("cache_control").is_some());
+        Self {
+            tools: should_cache_tools(ctx),
+            message: caching_on(ctx.options) && !caller_managed,
+        }
+    }
+
+    fn system_budget(&self, cached_message: bool) -> usize {
+        MAX_CACHE_BREAKPOINTS - usize::from(self.tools) - usize::from(cached_message)
+    }
+}
+
+pub(super) fn has_cached_blocks(options: &crate::chat::ChatOptions) -> bool {
+    options
+        .system_prompt_blocks
+        .as_ref()
+        .is_some_and(|blocks| blocks.iter().any(|b| b.cache && !b.text.is_empty()))
+}
+
+fn caching_on(options: &crate::chat::ChatOptions) -> bool {
+    has_cached_blocks(options)
+        || (options.system_prompt_blocks.is_none() && options.system_prompt.is_some())
+}
+
+/// How many leading cached system blocks lose their marker to fit `budget`.
+fn dropped_system_markers(blocks: &[SystemPromptBlock], budget: usize) -> usize {
+    blocks
+        .iter()
+        .filter(|b| b.cache && !b.text.is_empty())
+        .count()
+        .saturating_sub(budget)
+}
+
+/// Anthropic rejects a marker on an empty text block or on a thinking block.
+fn accepts_marker(block: &Value) -> bool {
+    match block["type"].as_str() {
+        Some("text") => block["text"].as_str().is_some_and(|t| !t.is_empty()),
+        Some("thinking" | "redacted_thinking") | None => false,
+        Some(_) => true,
+    }
+}
+
+fn mark_blocks(blocks: &mut [Value]) -> bool {
+    let Some(block) = blocks.iter_mut().rev().find(|b| accepts_marker(b)) else {
+        return false;
+    };
+    block["cache_control"] = json!({"type": CACHE_CONTROL_EPHEMERAL});
+    true
+}
+
+fn mark_last_message(messages: &mut [Value]) -> bool {
+    let Some(last) = messages.last_mut() else {
+        return false;
+    };
+    let content = &mut last["content"];
+    if let Some(text) = content.as_str().filter(|t| !t.is_empty()) {
+        *content = json!([{ "type": "text", "text": text }]);
+    }
+    content
+        .as_array_mut()
+        .is_some_and(|blocks| mark_blocks(blocks))
+}
+
+/// Keep the cached system blocks when `instructions` starts with them.
+fn responses_system(options: &crate::chat::ChatOptions, instructions: &str, built: Value) -> Value {
+    if has_cached_blocks(options)
+        && let Value::Array(mut blocks) = built
+        && let Some(stable) = crate::chat::effective_system_prompt(options)
+        && let Some(rest) = instructions.strip_prefix(stable.as_str())
+    {
+        let count = options
+            .system_prompt_blocks
+            .iter()
+            .flatten()
+            .filter(|b| !b.text.is_empty())
+            .count();
+        if rest.is_empty() {
+            blocks.truncate(count);
+            return Value::Array(blocks);
+        }
+        if let Some(tail) = rest.strip_prefix("\n\n").filter(|t| !t.is_empty()) {
+            blocks.truncate(count);
+            blocks.push(json!({"type": "text", "text": tail}));
+            return Value::Array(blocks);
+        }
+    }
+    json!(instructions)
 }
 
 fn should_cache_tools(ctx: &ProviderRequestContext<'_>) -> bool {
@@ -390,9 +506,10 @@ fn should_cache_tools(ctx: &ProviderRequestContext<'_>) -> bool {
 fn build_system_payload(
     ctx: &ProviderRequestContext<'_>,
     legacy_system: Option<&str>,
+    budget: usize,
 ) -> Option<Value> {
     if let Some(blocks) = &ctx.options.system_prompt_blocks {
-        let mut payload = system_blocks_to_json(blocks);
+        let mut payload = system_blocks_to_json(blocks, budget);
         if let Some(text) = crate::chat::fallback_turn_context_row(ctx.options, ctx.messages) {
             payload.push(json!({"type": "text", "text": text}));
         }
@@ -412,7 +529,8 @@ fn build_system_payload(
     }
 }
 
-fn system_blocks_to_json(blocks: &[SystemPromptBlock]) -> Vec<Value> {
+fn system_blocks_to_json(blocks: &[SystemPromptBlock], budget: usize) -> Vec<Value> {
+    let mut dropped = dropped_system_markers(blocks, budget);
     blocks
         .iter()
         .filter(|b| !b.text.is_empty())
@@ -421,7 +539,9 @@ fn system_blocks_to_json(blocks: &[SystemPromptBlock]) -> Vec<Value> {
                 "type": "text",
                 "text": block.text,
             });
-            if block.cache {
+            if block.cache && dropped > 0 {
+                dropped -= 1;
+            } else if block.cache {
                 value["cache_control"] = json!({"type": CACHE_CONTROL_EPHEMERAL});
             }
             value
@@ -771,12 +891,12 @@ struct AnthropicThinkingRef {
 }
 
 #[derive(Serialize)]
-struct CacheControlRef {
+pub(super) struct CacheControlRef {
     #[serde(rename = "type")]
     kind: &'static str,
 }
 
-const EPHEMERAL_CACHE_CONTROL: CacheControlRef = CacheControlRef {
+pub(super) const EPHEMERAL_CACHE_CONTROL: CacheControlRef = CacheControlRef {
     kind: CACHE_CONTROL_EPHEMERAL,
 };
 
@@ -817,6 +937,68 @@ enum AnthropicWireContentRef<'a> {
     Text(&'a str),
     Blocks(Vec<AnthropicBlockRef<'a>>),
     Values(Vec<Value>),
+    Marked(MarkedBlocksRef<'a>),
+}
+
+/// Blocks of one message, where block `index` carries a cache breakpoint.
+struct MarkedBlocksRef<'a> {
+    blocks: Vec<AnthropicBlockRef<'a>>,
+    index: usize,
+}
+
+#[derive(Serialize)]
+struct MarkedBlockRef<'b, 'a> {
+    #[serde(flatten)]
+    block: &'b AnthropicBlockRef<'a>,
+    cache_control: CacheControlRef,
+}
+
+impl Serialize for MarkedBlocksRef<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = s.serialize_seq(Some(self.blocks.len()))?;
+        for (index, block) in self.blocks.iter().enumerate() {
+            if index == self.index {
+                seq.serialize_element(&MarkedBlockRef {
+                    block,
+                    cache_control: EPHEMERAL_CACHE_CONTROL,
+                })?;
+            } else {
+                seq.serialize_element(block)?;
+            }
+        }
+        seq.end()
+    }
+}
+
+fn mark_last_message_ref(messages: &mut [AnthropicMessageRef<'_>]) -> bool {
+    let Some(last) = messages.last_mut() else {
+        return false;
+    };
+    let blocks = match std::mem::replace(&mut last.content, AnthropicWireContentRef::Text("")) {
+        AnthropicWireContentRef::Text("") => return false,
+        AnthropicWireContentRef::Text(text) => vec![AnthropicBlockRef::Text {
+            text: Cow::Borrowed(text),
+        }],
+        AnthropicWireContentRef::Blocks(blocks) => blocks,
+        AnthropicWireContentRef::Values(mut values) => {
+            let marked = mark_blocks(&mut values);
+            last.content = AnthropicWireContentRef::Values(values);
+            return marked;
+        }
+        marked @ AnthropicWireContentRef::Marked(_) => {
+            last.content = marked;
+            return true;
+        }
+    };
+    let index = blocks
+        .iter()
+        .rposition(|b| !matches!(b, AnthropicBlockRef::Text { text } if text.is_empty()));
+    last.content = match index {
+        Some(index) => AnthropicWireContentRef::Marked(MarkedBlocksRef { blocks, index }),
+        None => AnthropicWireContentRef::Blocks(blocks),
+    };
+    index.is_some()
 }
 
 struct RawObjectOrEmpty<'a>(Option<&'a serde_json::value::RawValue>);
@@ -863,15 +1045,23 @@ enum AnthropicSourceRef<'a> {
 fn build_system_ref<'a>(
     ctx: &'a ProviderRequestContext<'a>,
     legacy_system: Option<Cow<'a, str>>,
+    budget: usize,
 ) -> Option<AnthropicSystemRef<'a>> {
     if let Some(blocks) = &ctx.options.system_prompt_blocks {
+        let mut dropped = dropped_system_markers(blocks, budget);
         let mut payload: Vec<AnthropicSystemBlockRef<'a>> = blocks
             .iter()
             .filter(|b| !b.text.is_empty())
-            .map(|block| AnthropicSystemBlockRef {
-                kind: "text",
-                text: &block.text,
-                cache_control: block.cache.then_some(EPHEMERAL_CACHE_CONTROL),
+            .map(|block| {
+                let cache = block.cache && dropped == 0;
+                if block.cache && dropped > 0 {
+                    dropped -= 1;
+                }
+                AnthropicSystemBlockRef {
+                    kind: "text",
+                    text: &block.text,
+                    cache_control: cache.then_some(EPHEMERAL_CACHE_CONTROL),
+                }
             })
             .collect();
         if let Some(text) = crate::chat::fallback_turn_context_row(ctx.options, ctx.messages) {
@@ -1167,7 +1357,7 @@ mod tests {
             SystemPromptBlock::cached("stable base"),
             SystemPromptBlock::uncached("dynamic tail"),
         ];
-        let payload = system_blocks_to_json(&blocks);
+        let payload = system_blocks_to_json(&blocks, MAX_CACHE_BREAKPOINTS);
         assert_eq!(payload.len(), 2);
         assert_eq!(
             payload[0]["cache_control"]["type"].as_str(),
@@ -1301,7 +1491,107 @@ mod tests {
             cache_read_input_tokens: Some(60),
         });
         assert_eq!(usage.cached_tokens, Some(60));
-        assert_eq!(usage.prompt_tokens, 100);
+        assert_eq!(usage.prompt_tokens, 240);
+        assert_eq!(usage.total_tokens, 250);
+    }
+
+    fn anthropic_fixture() -> (ProviderCredentials, ModelRef) {
+        let mut creds = ProviderCredentials::new();
+        creds.insert_key(ProviderId::Anthropic, "sk-ant-test");
+        let model_ref = ModelRef {
+            provider: ProviderId::Anthropic,
+            capability: None,
+            model: "claude-sonnet-4-20250514".into(),
+            raw: "anthropic:claude-sonnet-4-20250514".into(),
+        };
+        (creds, model_ref)
+    }
+
+    #[test]
+    fn build_request_marks_the_last_message_within_four_breakpoints() {
+        let (creds, model_ref) = anthropic_fixture();
+        let options = ChatOptions {
+            system_prompt_blocks: Some(
+                ["a", "b", "c", "d"].map(SystemPromptBlock::cached).to_vec(),
+            ),
+            ..Default::default()
+        };
+        let specs = [ToolSpec::new("echo", json!({"type": "object"}))];
+        let text = [ChatMessage::text("user", "hi")];
+        let mut result = ChatMessage::text("tool", "ok");
+        result.tool_call_id = Some("toolu_1".into());
+        let tool_tail = [ChatMessage::text("user", "hi"), result];
+        let provider = AnthropicProvider::new();
+        for messages in [&text[..], &tool_tail[..]] {
+            let ctx = ProviderRequestContext {
+                model_ref: &model_ref,
+                credentials: &creds,
+                messages,
+                tools: Some(&specs),
+                chat_tools: None,
+                chat_tools_raw: None,
+                stream: false,
+                options: &options,
+            };
+            let value = provider.build_chat_request(&ctx).body;
+            let bytes: Value =
+                serde_json::from_slice(&provider.build_chat_request_bytes(&ctx).body).or_fail();
+            assert_eq!(value, bytes);
+            let markers = value.to_string().matches("cache_control").count();
+            assert_eq!(markers, 4);
+            let content = value["messages"][0]["content"]
+                .as_array()
+                .or_fail_with("message blocks");
+            let last = content.last().or_fail_with("last block");
+            assert_eq!(last["cache_control"]["type"], CACHE_CONTROL_EPHEMERAL);
+            assert_eq!(
+                value["system"][3]["cache_control"]["type"],
+                CACHE_CONTROL_EPHEMERAL
+            );
+        }
+    }
+
+    #[test]
+    fn build_request_leaves_messages_unmarked_without_caching() {
+        let (creds, model_ref) = anthropic_fixture();
+        let options = ChatOptions::default();
+        let ctx = ProviderRequestContext {
+            model_ref: &model_ref,
+            credentials: &creds,
+            messages: &[ChatMessage::text("user", "hi")],
+            tools: None,
+            chat_tools: None,
+            chat_tools_raw: None,
+            stream: false,
+            options: &options,
+        };
+        let body = AnthropicProvider::new().build_chat_request(&ctx).body;
+        assert_eq!(body["messages"][0]["content"], "hi");
+    }
+
+    #[test]
+    fn responses_request_keeps_cached_system_blocks() {
+        let (creds, model_ref) = anthropic_fixture();
+        let options = ChatOptions {
+            system_prompt_blocks: Some(vec![SystemPromptBlock::cached("base")]),
+            ..Default::default()
+        };
+        for (instructions, extra) in [("base", None), ("base\n\nmind", Some("mind"))] {
+            let body = json!({ "instructions": instructions });
+            let ctx = ProviderResponsesContext {
+                model_ref: &model_ref,
+                credentials: &creds,
+                body: &body,
+                messages: &[ChatMessage::text("user", "hi")],
+                tools: None,
+                stream: false,
+                options: &options,
+            };
+            let req = AnthropicProvider::new().build_responses_request(&ctx);
+            let system = req.body["system"].as_array().or_fail_with("system blocks");
+            assert_eq!(system[0]["cache_control"]["type"], CACHE_CONTROL_EPHEMERAL);
+            assert_eq!(system.get(1).and_then(|b| b["text"].as_str()), extra);
+        }
     }
 
     #[test]
