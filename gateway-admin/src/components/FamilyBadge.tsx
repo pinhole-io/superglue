@@ -3,7 +3,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 import {
   FAMILY_DESCRIPTION,
   FAMILY_LABEL,
-  classifyModel,
+  modelFamilies,
   type ModelFamily,
 } from '../modelFamily'
 
@@ -14,19 +14,32 @@ const VARIANT: Record<ModelFamily, 'default' | 'secondary' | 'outline' | 'destru
   other: 'destructive',
 }
 
-export function FamilyBadge({ id, family }: { id?: string; family?: ModelFamily }) {
-  const resolved = family ?? (id ? classifyModel(id) : 'other')
+export function FamilyBadge({ family }: { family: ModelFamily }) {
   const tip =
-    resolved === 'other'
+    family === 'other'
       ? 'This pattern does not match a known family. Remove it if it is unused.'
-      : FAMILY_DESCRIPTION[resolved]
+      : FAMILY_DESCRIPTION[family]
 
   return (
     <Tooltip>
       <TooltipTrigger asChild>
-        <Badge variant={VARIANT[resolved]}>{FAMILY_LABEL[resolved]}</Badge>
+        <Badge variant={VARIANT[family]}>{FAMILY_LABEL[family]}</Badge>
       </TooltipTrigger>
       <TooltipContent>{tip}</TooltipContent>
     </Tooltip>
+  )
+}
+
+/** One badge per family, from an explicit list or from a model id. */
+export function FamilyBadges(
+  props: { families: readonly ModelFamily[] } | { id: string },
+) {
+  const families = 'families' in props ? props.families : modelFamilies(props.id)
+  return (
+    <div className="flex flex-wrap gap-1">
+      {families.map((family) => (
+        <FamilyBadge key={family} family={family} />
+      ))}
+    </div>
   )
 }

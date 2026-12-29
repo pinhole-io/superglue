@@ -2,13 +2,13 @@ import { useEffect, useMemo, useState } from 'react'
 import { api } from '../../api'
 import { routeSummary, shortId, userLabel } from '../../components/compactDisplay'
 import { ChipRow, RowActions } from '../../components/compactUi'
-import { FamilyBadge } from '../../components/FamilyBadge'
+import { FamilyBadges } from '../../components/FamilyBadge'
 import { UserSelect } from '../../components/GatewayEntitySelect'
 import { InfoTip } from '../../components/InfoTip'
 import { ModelPicker } from '../../components/ModelPicker'
 import { PageHeader } from '../../components/PageHeader'
 import { PaginatedTable } from '../../components/PaginatedTable'
-import { classifyModel } from '../../modelFamily'
+import { modelFamilies } from '../../modelFamily'
 import { navigate } from '../../router'
 import type { CreateKeyResponse, GatewayKey, GatewayProfile, GatewayUser } from '../../types'
 import { Alert, AlertDescription } from '@/components/ui/alert'
@@ -51,14 +51,8 @@ function expiresBadge(iso: string | null) {
 }
 
 function FamilyChips({ models }: { models: string[] }) {
-  const families = [...new Set(models.map(classifyModel))]
-  return (
-    <div className="flex flex-wrap gap-1">
-      {families.map((family) => (
-        <FamilyBadge key={family} family={family} />
-      ))}
-    </div>
-  )
+  const families = [...new Set(models.flatMap(modelFamilies))]
+  return <FamilyBadges families={families} />
 }
 
 export function GatewayKeysPage() {

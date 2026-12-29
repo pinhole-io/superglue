@@ -1,9 +1,9 @@
 import { useEffect, useState } from 'react'
 import { api } from '../../api'
-import { FamilyBadge } from '../../components/FamilyBadge'
+import { FamilyBadges } from '../../components/FamilyBadge'
 import { InfoTip } from '../../components/InfoTip'
 import { PageHeader } from '../../components/PageHeader'
-import { providerFamily, providerTooltip } from '../../modelFamily'
+import { providerFamilies, providerTooltip } from '../../modelFamily'
 import type { GatewayProviderStatus } from '../../types'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
@@ -170,7 +170,7 @@ export function GatewayProvidersPage() {
                     {p.kind === 'proxy' ? (
                       <Badge variant="secondary">Proxy</Badge>
                     ) : (
-                      <FamilyBadge family={providerFamily(p.id)} />
+                      <FamilyBadges families={providerFamilies(p.id)} />
                     )}
                   </TableCell>
                   <TableCell>

@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from 'react'
 import { ChipRow } from '../components/compactUi'
-import { FamilyBadge } from '../components/FamilyBadge'
+import { FamilyBadge, FamilyBadges } from '../components/FamilyBadge'
 import { InfoTip } from '../components/InfoTip'
 import { PageHeader } from '../components/PageHeader'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
@@ -147,6 +147,7 @@ export function StyleGuidePage() {
             <FamilyBadge family="system2" />
             <FamilyBadge family="embeddings" />
             <FamilyBadge family="other" />
+            <FamilyBadges id="openai:gpt-6-luna" />
             <ChipRow items={['openai:*', 'anthropic:*', 'typesafe:jev-latest']} />
           </CardContent>
         </Card>

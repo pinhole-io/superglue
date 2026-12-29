@@ -2,6 +2,16 @@
 
 export type ModelFamily = 'system1' | 'system2' | 'embeddings' | 'other'
 
+/** One or more families. A dual-family id serves both System 1 and System 2. */
+export type ModelFamilies = readonly [ModelFamily, ...ModelFamily[]]
+
+export type ProviderFamily = Exclude<ModelFamily, 'other' | 'embeddings'>
+
+/** Providers with an evaluation API. OpenAI serves it through Decisions. */
+export const SYSTEM1_PROVIDERS = ['typesafe', 'openai'] as const
+
+export type System1Provider = (typeof SYSTEM1_PROVIDERS)[number]
+
 export const SYSTEM2_PROVIDERS = [
   'openai',
   'anthropic',
@@ -38,7 +48,8 @@ export const FAMILY_LABEL: Record<ModelFamily, string> = {
 }
 
 export const FAMILY_DESCRIPTION: Record<Exclude<ModelFamily, 'other'>, string> = {
-  system1: 'TypeSafe evaluation via POST /v1/systemone. These models do not answer chat.',
+  system1:
+    'Evaluation via TypeSafe System One (POST /v1/systemone) and OpenAI Decisions (POST /v1/decisions).',
   system2: 'Chat and Responses via POST /v1/chat/completions and POST /v1/responses.',
   embeddings: 'Vector models via POST /v1/embeddings. The embedding: tag is required.',
 }
@@ -49,14 +60,26 @@ export function providerOf(id: string): string | null {
   return id.slice(0, colon).toLowerCase()
 }
 
-export function classifyModel(id: string): ModelFamily {
+export function modelFamilies(id: string): ModelFamilies {
   const trimmed = id.trim()
-  if (!trimmed) return 'other'
-  if (trimmed.includes(':embedding:')) return 'embeddings'
+  if (!trimmed) return ['other']
+  if (trimmed.includes(':embedding:')) return ['embeddings']
   const provider = providerOf(trimmed)
-  if (provider === 'typesafe') return 'system1'
-  if (provider && (SYSTEM2_PROVIDERS as readonly string[]).includes(provider)) return 'system2'
-  return 'other'
+  if (!provider || !(isSystem1Provider(provider) || isSystem2Provider(provider))) return ['other']
+  return providerFamilies(provider)
+}
+
+/**
+ * The single family that receives the spend of a model.
+ * Usage rows do not store the API, so a dual-family model counts as System 2.
+ */
+export function spendFamily(id: string): ModelFamily {
+  const families = modelFamilies(id)
+  return families.includes('system2') ? 'system2' : families[0]
+}
+
+export function isSystem1Provider(provider: string): provider is System1Provider {
+  return (SYSTEM1_PROVIDERS as readonly string[]).includes(provider)
 }
 
 export function isSystem2Provider(provider: string): provider is System2Provider {
@@ -65,6 +88,10 @@ export function isSystem2Provider(provider: string): provider is System2Provider
 
 export function isEmbeddingProvider(provider: string): provider is EmbeddingProvider {
   return (EMBEDDING_PROVIDERS as readonly string[]).includes(provider)
+}
+
+export function system1Wildcard(provider: System1Provider): string {
+  return `${provider}:*`
 }
 
 export function system2Wildcard(provider: System2Provider): string {
@@ -83,7 +110,7 @@ export function groupByFamily(ids: string[]): Record<ModelFamily, string[]> {
     other: [],
   }
   for (const id of ids) {
-    groups[classifyModel(id)].push(id)
+    for (const family of modelFamilies(id)) groups[family].push(id)
   }
   return groups
 }
@@ -103,8 +130,11 @@ export function providerLabel(provider: string): string {
   return labels[provider] ?? provider
 }
 
-export function providerFamily(providerId: string): Exclude<ModelFamily, 'other' | 'embeddings'> {
-  return providerId === 'typesafe' ? 'system1' : 'system2'
+export function providerFamilies(
+  providerId: string,
+): readonly [ProviderFamily, ...ProviderFamily[]] {
+  if (!isSystem1Provider(providerId)) return ['system2']
+  return isSystem2Provider(providerId) ? ['system1', 'system2'] : ['system1']
 }
 
 export function providerTooltip(providerId: string): string {
@@ -116,6 +146,7 @@ export function providerTooltip(providerId: string): string {
     case 'bedrock':
       return 'System 2 chat and Responses on the Bedrock OpenAI endpoint. Text embeddings use InvokeModel. The catalog lists foundation models and inference profiles. Auth is AWS_BEARER_TOKEN_BEDROCK.'
     case 'openai':
+      return 'System 2 chat and Responses. System 1 evaluation via POST /v1/decisions. Also supports POST /v1/audio/transcriptions.'
     case 'groq':
       return 'System 2 chat and Responses. Also supports POST /v1/audio/transcriptions.'
     default:

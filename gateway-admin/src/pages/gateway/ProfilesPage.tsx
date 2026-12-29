@@ -461,7 +461,7 @@ function RouteEditor({
         <Label>Route</Label>
         <InfoTip label="Profile route">
           Chat and Responses use these steps in order. The model in the request is ignored.
-          Embeddings, audio, and System One still use the model list above.
+          Embeddings, audio, and System 1 still use the model list above.
         </InfoTip>
       </div>
       {routes.map((step, index) => (

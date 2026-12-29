@@ -45,9 +45,12 @@ virtual key with `openai:*` and `anthropic:*`. The plaintext key is shown once.
 
 Key allowlists group models by family:
 
-- **System 1** — `typesafe:*` evaluation models via `POST /v1/systemone`
+- **System 1** — TypeSafe System One models (`typesafe:*`) via `POST /v1/systemone`, and OpenAI Decisions models (`openai:*`) via `POST /v1/decisions`
 - **System 2** — chat and Responses providers via `/v1/chat/completions` and `/v1/responses`
 - **Embeddings** — `provider:embedding:…` models via `POST /v1/embeddings`
+
+OpenAI belongs to System 1 and System 2. One OpenAI grant covers chat and Decisions.
+Usage rows do not store the API. The overview counts OpenAI spend under System 2.
 
 ## Dev
 

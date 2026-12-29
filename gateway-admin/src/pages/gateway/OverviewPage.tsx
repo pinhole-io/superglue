@@ -3,7 +3,7 @@ import { api } from '../../api'
 import { LinkButton } from '../../components/AppShell'
 import { FamilyBadge } from '../../components/FamilyBadge'
 import { PageHeader } from '../../components/PageHeader'
-import { classifyModel, groupByFamily, type ModelFamily } from '../../modelFamily'
+import { groupByFamily, spendFamily, type ModelFamily } from '../../modelFamily'
 import type { CaptureStatus, GatewayHealth, UsageSummary } from '../../types'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
@@ -54,7 +54,7 @@ function FamilySpend({ byModel }: { byModel: UsageSummary | null }) {
     }
     if (!byModel) return empty
     for (const group of byModel.groups) {
-      const family = classifyModel(group.key)
+      const family = spendFamily(group.key)
       if (family === 'other') continue
       empty[family] += group.cost_usd
     }
@@ -79,6 +79,9 @@ function FamilySpend({ byModel }: { byModel: UsageSummary | null }) {
             <div className="text-xs text-muted-foreground">
               {topByFamily[family].length} model pattern{topByFamily[family].length === 1 ? '' : 's'} in recent usage
             </div>
+            {family === 'system1' && (
+              <div className="text-xs text-muted-foreground">OpenAI spend counts under System 2.</div>
+            )}
           </CardContent>
         </Card>
       ))}

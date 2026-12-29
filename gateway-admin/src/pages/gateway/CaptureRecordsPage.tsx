@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../../api'
 import { LinkButton } from '../../components/AppShell'
 import { compactTime, shortId, userLabel } from '../../components/compactDisplay'
-import { FamilyBadge } from '../../components/FamilyBadge'
+import { FamilyBadges } from '../../components/FamilyBadge'
 import { UserSelect } from '../../components/GatewayEntitySelect'
 import { PageHeader } from '../../components/PageHeader'
 import { navigate } from '../../router'
@@ -169,7 +169,7 @@ export function GatewayCaptureRecordsPage() {
                   {r.model_resolved ?? r.model_requested}
                 </TableCell>
                 <TableCell>
-                  <FamilyBadge id={r.model_resolved ?? r.model_requested} />
+                  <FamilyBadges id={r.model_resolved ?? r.model_requested} />
                 </TableCell>
                 <TableCell>{r.api}</TableCell>
                 <TableCell>{r.stream ? 'yes' : 'no'}</TableCell>

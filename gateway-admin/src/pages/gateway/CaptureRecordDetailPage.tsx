@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { api } from '../../api'
 import { LinkButton } from '../../components/AppShell'
 import { compactTime, shortId } from '../../components/compactDisplay'
-import { FamilyBadge } from '../../components/FamilyBadge'
+import { FamilyBadges } from '../../components/FamilyBadge'
 import { PageHeader } from '../../components/PageHeader'
 import type { CaptureRecordDetail } from '../../types'
 import { Alert, AlertDescription } from '@/components/ui/alert'
@@ -118,7 +118,7 @@ export function GatewayCaptureRecordDetailPage({ requestId }: { requestId?: stri
         <Summary label="Cost" value={record.cost_usd != null ? `$${record.cost_usd.toFixed(4)}` : '—'} />
       </div>
       <div className="flex items-center gap-2">
-        <FamilyBadge id={model} />
+        <FamilyBadges id={model} />
       </div>
       {record.error && <Alert variant="destructive"><AlertDescription>{record.error}</AlertDescription></Alert>}
       <Card>

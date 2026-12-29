@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { api } from '../../api'
 import { compactTime, keyLabel, shortId, userLabel } from '../../components/compactDisplay'
-import { FamilyBadge } from '../../components/FamilyBadge'
+import { FamilyBadges } from '../../components/FamilyBadge'
 import { KeySelect, UserSelect } from '../../components/GatewayEntitySelect'
 import { InfoTip } from '../../components/InfoTip'
 import { PageHeader } from '../../components/PageHeader'
@@ -159,7 +159,7 @@ export function GatewayUsagePage() {
                 {byModel.groups.slice(0, 20).map((g) => (
                   <TableRow key={g.key}>
                     <TableCell title={g.key}>{g.key}</TableCell>
-                    <TableCell><FamilyBadge id={g.key} /></TableCell>
+                    <TableCell><FamilyBadges id={g.key} /></TableCell>
                     <TableCell>{g.requests}</TableCell>
                     <TableCell>${g.cost_usd.toFixed(4)}</TableCell>
                   </TableRow>
@@ -211,7 +211,7 @@ export function GatewayUsagePage() {
                       {u.key_id ? keyLabel(keyById[u.key_id], u.key_id) : '—'}
                     </TableCell>
                     <TableCell title={u.model}>{u.model}</TableCell>
-                    <TableCell><FamilyBadge id={u.model} /></TableCell>
+                    <TableCell><FamilyBadges id={u.model} /></TableCell>
                     <TableCell>{u.prompt_tokens}+{u.completion_tokens}</TableCell>
                     <TableCell>${u.cost_usd.toFixed(4)}</TableCell>
                     <TableCell className="font-mono" title={u.request_id ?? undefined}>
