@@ -12,6 +12,8 @@ SuperGlue talks to model providers, runs tool calling, streams tokens, and recor
 
 [Quick start](#quick-start) · [Install](#install) · [Providers](docs/multi-provider.md) · [Gateway](_docs/12-llm-gateway.md) · [Examples](examples/README.md) · [Design notes](_docs/README.md)
 
+Writing: [Keep one model loop, and let every language call it](https://blog.nyoung.dev/posts/put-the-model-loop-in-one-place/) · [Some model calls only need a decision, not a paragraph](https://blog.nyoung.dev/posts/some-model-calls-only-need-a-decision/)
+
 ## Contents
 
 - [Install](#install)
